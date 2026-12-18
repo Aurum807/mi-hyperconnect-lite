@@ -1,0 +1,7 @@
+# Build & release outputs
+MiHyperConnectLite.exe
+dist/
+backup/
+icons/
+*.log
+*.zip
