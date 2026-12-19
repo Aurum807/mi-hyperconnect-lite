@@ -26,12 +26,13 @@
 ### 方式一：直接下载 Release 一键包（无需配置环境）
 
 1. 确保电脑已安装官方 **小米互联服务**（Windows 版 `2.0.x`）。
-2. 前往 [**GitHub Releases**](https://github.com/Aurum807/mi-hyperconnect-lite/releases/latest) 下载最新的 `MiHyperConnectLite-v1.0.0-win64.zip`。
-3. 解压到任意固定目录（例如 `D:\Tools\MiHyperConnectLite`，解压后请勿随意移动该目录）。
+2. 前往 [**GitHub Releases**](https://github.com/Aurum807/mi-hyperconnect-lite/releases/latest) 下载最新的 `MiHyperConnectLite-v1.1.0-win64.zip`（完整变更见 [CHANGELOG.md](CHANGELOG.md)）。
+3. **先完整解压**到任意固定目录（例如 `D:\Tools\MiHyperConnectLite`，切勿直接在压缩包预览窗口内双击运行，解压后请勿随意移动该目录）。
 4. 双击运行 **`一键安装.bat`**。
-5. 安装完成后会自动打开浅色登录与状态界面：
-   - 若本机已登录小米账号，直接显示已就绪与在线设备数；
-   - 若尚未登录，点击「登录小米账号（原生 SSO）」或「打开原版小米互联完成扫码登录」即可。
+5. 安装完成后会自动打开浅色「账号与运行状态」界面：
+   - 若本机已登录小米账号，直接显示账号状态与在线设备数；
+   - 若尚未登录，点击 **「打开原版小米互联登录 / 扫码」** 在原版完成登录或切换账号（关闭原版后约 4 秒内自动接管）；
+   - 首次启用底层引擎时，请在确认已在原版阅读并同意隐私政策后勾选复选框，再点击 **「启用底层互传与剪贴板引擎」**。
 
 ### 方式二：从源码自行编译（零第三方依赖）
 
@@ -59,16 +60,27 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1
 ## 一键卸载与还原
 
 双击运行目录中的 **`一键卸载还原.bat`**，脚本会自动：
-1. 停止轻量版进程并注销开机自启计划任务；
-2. 清理自定义右键菜单与「发送到」快捷方式；
-3. 恢复原版小米互联右键菜单与开机自启，并重新启动原版 `hyperConnect.exe`。
+1. 停止轻量版进程（若小米电脑管家运行中则不会强杀其底层进程）并移除所有开机自启项（计划任务及 `HKCU\Run` 降级项）；
+2. 清理自定义右键菜单与「发送到」快捷方式，并无残留还原 `MiDropExtMenu`；
+3. 按安装前真实状态（兼容 v1.0.0 遗留的 `backup\hkcu_run.reg`）恢复原版小米互联开机自启配置。
+
+---
+
+## 常见问题排查
+
+- **提示未检测到官方底层组件 / 服务异常**：请确认已安装官方小米互联服务并至少打开过一次，检查系统服务 `micont_service` 与 `MiPcContinuityService` 是否正在运行。
+- **安装了小米电脑管家**：若检测到小米电脑管家正在运行或已启用互联接管标记，轻量版会自动避让以免争用通道；退出或卸载管家后会自动恢复。
+- **Win11 右键找不到「用小米互联发送」**：与原版一样位于第二层右键菜单（点击「显示更多选项」），也可直接使用「发送到 → 小米互联发送」。
+- **从 v1.0.0 升级**：解压新版本覆盖后重新运行 `一键安装.bat` 即可，旧版本备份的 `backup\hkcu_run.reg` 会自动保留用于卸载还原。
+- **查看诊断日志**：右键系统托盘图标 →「查看运行日志」，日志文件位于 `%LOCALAPPDATA%\mi-hyperconnect-lite\daemon.log`。
 
 ---
 
 ## 工作原理
 
-- `MiHyperConnectLite.exe` 监听小米互联原生命名管道 `\\.\pipe\miclaw-interconnect-generic-<md5(username)>`，以 4 字节大端长度前缀 + JSON-RPC 2.0 协议与官方原生进程 `MiPcContinuity.exe` 握手通信。
+- `MiHyperConnectLite.exe` 监听小米互联原生命名管道 `\\.\pipe\miclaw-interconnect-generic-<md5(username)>`（ACL 仅限当前用户 SID 访问），以 4 字节大端长度前缀 + JSON-RPC 2.0 协议与官方原生进程 `MiPcContinuity.exe` 握手通信。
 - 当 `hyperConnect.exe` 启动时，守护进程自动停止管道监听并释放独立 `MiPcContinuity.exe`，避免端口/管道冲突；当 `hyperConnect.exe` 退出后自动重新拉起接管。
+- 更多版本更新细节请参阅 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 免责声明
 
