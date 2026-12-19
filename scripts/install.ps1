@@ -112,7 +112,7 @@ function Find-HyperConnectInstall {
     return $null
 }
 
-Write-Host '=== 小米互联轻量版 v1.2.0 一键安装 ===' -ForegroundColor Cyan
+Write-Host '=== 小米互联轻量版 v1.3.0 一键安装 ===' -ForegroundColor Cyan
 
 # 0. 检查是否在临时目录或压缩包预览目录中运行
 $sysTemp = [System.IO.Path]::GetFullPath([System.IO.Path]::GetTempPath()).TrimEnd('\') + '\'
@@ -145,6 +145,14 @@ foreach ($svcName in @('micont_service', 'MiPcContinuityService')) {
 if (Test-XiaomiPcManagerConflict) {
     Write-Warning '检测到「小米电脑管家」正在运行或已启用互联接管标记，两者可能争用互联通道。轻量版启动后会自动避让管家进程。'
 }
+
+try {
+    $pubProfiles = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue | Where-Object { $_.NetworkCategory -eq 'Public' -and $_.IPv4Connectivity -ne 'Disconnected' })
+    if ($pubProfiles.Count -gt 0) {
+        $names = ($pubProfiles | ForEach-Object { "$($_.InterfaceAlias)($($_.Name))" }) -join '、'
+        Write-Warning "提示：当前网络 [$names] 为「公用网络」。若遇到手机/平板向电脑发文件连接超时，建议在 Windows 网络设置中切换为「专用网络」，或检查防火墙/杀毒软件是否放行了 MiPcContinuity.exe。"
+    }
+} catch {}
 
 # 3. 若尚未编译可执行文件，自动编译
 if (-not (Test-Path -LiteralPath $ExePath)) {
@@ -319,5 +327,5 @@ Write-Host '安装完成！' -ForegroundColor Green
 Write-Host '- 后台已启用：双向文件互传 + 跨设备剪贴板同步（文字/图片/文件）'
 Write-Host '- 右键任意文件/文件夹 -> 「用小米互联发送」或「发送到 -> 小米互联发送」'
 Write-Host '- 双击右下角托盘图标可随时打开账号与运行状态界面'
-Write-Host '- 若为全新安装，请在弹出的界面中按提示完成原版登录与隐私确认'
+Write-Host '- 若为全新安装，请在弹出的界面中按提示扫码登录并确认隐私政策（可点击「自定义文件存储路径」修改保存目录）'
 Write-Host '- 如需完整还原为安装前状态，运行「一键卸载还原.bat」即可'

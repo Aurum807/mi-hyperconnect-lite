@@ -9,6 +9,7 @@ using System.IO;
 using System.IO.Pipes;
 using System.Linq;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
@@ -28,8 +29,8 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("Aurum807")]
 [assembly: AssemblyProduct("小米互联轻量版 (Mi HyperConnect Lite)")]
 [assembly: AssemblyCopyright("Copyright © 2026 Aurum807 (MIT License)")]
-[assembly: AssemblyVersion("1.2.0.0")]
-[assembly: AssemblyFileVersion("1.2.0.0")]
+[assembly: AssemblyVersion("1.3.0.0")]
+[assembly: AssemblyFileVersion("1.3.0.0")]
 
 namespace MiHyperConnectLite
 {
@@ -57,7 +58,7 @@ namespace MiHyperConnectLite
     static class Program
     {
         public const string AppTitle = "小米互联轻量版";
-        public const string AppVersion = "1.2.0";
+        public const string AppVersion = "1.3.0";
         public const string SendQueuePipeName = "MiHyperConnectLite_SendQueue_v1";
         public const string YieldEventName = "Local\\MiHyperConnectLite_YieldEvent_v1";
         public const string ShowLoginEventName = "Local\\MiHyperConnectLite_ShowLogin_v1";
@@ -364,6 +365,196 @@ namespace MiHyperConnectLite
             return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
         }
 
+        public static string GetEffectiveReceiveDirectory(string customDir)
+        {
+            if (!string.IsNullOrWhiteSpace(customDir))
+            {
+                try
+                {
+                    string norm = Path.GetFullPath(customDir.Trim().Trim('"'));
+                    if (Directory.Exists(norm)) return norm;
+                }
+                catch { }
+            }
+            return GetReceiveDirectoryFromRegistry();
+        }
+
+        public static bool SetReceiveDirectoryInRegistry(string path)
+        {
+            try
+            {
+                using (var k = Registry.CurrentUser.CreateSubKey(@"SOFTWARE\MI\AIoT\MiDrop"))
+                {
+                    if (k == null) return false;
+                    k.SetValue("download_path", path, RegistryValueKind.String);
+                    return true;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static bool ValidateAndPrepareReceiveDir(string rawPath, out string normalized, out string error)
+        {
+            normalized = "";
+            error = "";
+            if (string.IsNullOrWhiteSpace(rawPath))
+            {
+                error = "请输入或选择有效的文件夹路径。";
+                return false;
+            }
+            string cleaned = rawPath.Trim().Trim('"');
+            if (cleaned.IndexOfAny(Path.GetInvalidPathChars()) >= 0)
+            {
+                error = "路径包含非法字符，请重新输入。";
+                return false;
+            }
+            if (!Path.IsPathRooted(cleaned))
+            {
+                error = "请使用完整绝对路径（例如 D:\\小米互联服务）。";
+                return false;
+            }
+            try
+            {
+                normalized = Path.GetFullPath(cleaned);
+                if (normalized.Length > 3)
+                    normalized = normalized.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            }
+            catch (Exception ex)
+            {
+                error = "路径格式无效：" + ex.Message;
+                return false;
+            }
+
+            try
+            {
+                string root = Path.GetPathRoot(normalized);
+                if (string.IsNullOrEmpty(root) || !Directory.Exists(root))
+                {
+                    error = "目标盘符不存在或不可访问：" + (root ?? normalized);
+                    return false;
+                }
+            }
+            catch (Exception ex)
+            {
+                error = "无法访问目标磁盘：" + ex.Message;
+                return false;
+            }
+
+            try
+            {
+                if (!Directory.Exists(normalized))
+                    Directory.CreateDirectory(normalized);
+            }
+            catch (Exception ex)
+            {
+                error = "创建目录失败（可能缺少权限）：" + ex.Message;
+                return false;
+            }
+
+            // 写入探针验证当前用户可写
+            string probe = Path.Combine(normalized, ".mi_lite_write_test_" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".tmp");
+            try
+            {
+                File.WriteAllText(probe, "ok", Encoding.UTF8);
+                File.Delete(probe);
+            }
+            catch (Exception ex)
+            {
+                try { if (File.Exists(probe)) File.Delete(probe); } catch { }
+                error = "目录不可写，请选择其他位置或检查权限：" + ex.Message;
+                return false;
+            }
+
+            return true;
+        }
+
+        public static string GetDriveFreeSpaceText(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return "";
+            try
+            {
+                string root = Path.GetPathRoot(Path.GetFullPath(path.Trim().Trim('"')));
+                if (string.IsNullOrEmpty(root)) return "";
+                var di = new DriveInfo(root);
+                if (!di.IsReady) return "磁盘未就绪";
+                return "磁盘可用 " + UiHelper.FormatBytes(di.AvailableFreeSpace);
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        public static string DetectSecuritySoftwareHint()
+        {
+            var found = new List<string>();
+            var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                { "avp", "卡巴斯基" },
+                { "avpui", "卡巴斯基" },
+                { "HipsTray", "火绒" },
+                { "360tray", "360安全卫士" },
+                { "QQPCTray", "腾讯电脑管家" }
+            };
+            foreach (var kv in map)
+            {
+                try
+                {
+                    var procs = Process.GetProcessesByName(kv.Key);
+                    bool running = procs.Length > 0;
+                    foreach (var p in procs) { try { p.Dispose(); } catch { } }
+                    if (running && !found.Contains(kv.Value))
+                        found.Add(kv.Value);
+                }
+                catch { }
+            }
+            return found.Count > 0 ? string.Join("/", found) : "";
+        }
+
+        public static string GetLocalNetworkSummary()
+        {
+            try
+            {
+                bool hasEth = false;
+                bool hasWifi = false;
+                foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                        ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
+                    bool hasIpv4 = false;
+                    try
+                    {
+                        foreach (var ua in ni.GetIPProperties().UnicastAddresses)
+                        {
+                            if (ua.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork &&
+                                !ua.Address.ToString().StartsWith("169.254.", StringComparison.Ordinal))
+                            {
+                                hasIpv4 = true;
+                                break;
+                            }
+                        }
+                    }
+                    catch { }
+                    if (!hasIpv4) continue;
+                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Wireless80211) hasWifi = true;
+                    else if (ni.NetworkInterfaceType == NetworkInterfaceType.Ethernet ||
+                             ni.NetworkInterfaceType == NetworkInterfaceType.GigabitEthernet) hasEth = true;
+                }
+                if (hasEth && hasWifi) return "以太网+Wi-Fi";
+                if (hasEth) return "以太网";
+                if (hasWifi) return "Wi-Fi";
+                return "未检测到局域网";
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
         public static bool IsXiaomiPcManagerConflictActive()
         {
             try
@@ -453,6 +644,7 @@ namespace MiHyperConnectLite
         public bool FirstRunPrompted = false;
         public bool PrivacyAcceptedInLite = false;
         public string DeviceId = "";
+        public string CustomReceiveDir = "";
     }
 
     static class StateStore
@@ -500,7 +692,14 @@ namespace MiHyperConnectLite
             try
             {
                 Directory.CreateDirectory(StateDir);
-                File.WriteAllText(StatePath, Json.Serialize(state), Encoding.UTF8);
+                string tmp = StatePath + ".tmp";
+                File.WriteAllText(tmp, Json.Serialize(state), Encoding.UTF8);
+                if (File.Exists(StatePath))
+                {
+                    try { File.Replace(tmp, StatePath, null); return; }
+                    catch { File.Delete(StatePath); }
+                }
+                File.Move(tmp, StatePath);
             }
             catch { }
         }
@@ -852,6 +1051,8 @@ namespace MiHyperConnectLite
         public long TotalSize = 0;
         public double Progress = 0.0;
         public string Status = "running";
+        public string ErrorCode = "";
+        public string ErrorMessage = "";
         public double SpeedBps = 0;
         public long LastSpeedBytes = 0;
         public DateTime LastSpeedTime = DateTime.UtcNow;
@@ -967,7 +1168,7 @@ namespace MiHyperConnectLite
             {
                 IsConnected = false;
                 var handler = OnConnectionChanged;
-                if (handler != null) handler(false);
+                if (handler != null) { try { handler(false); } catch { } }
             }
             foreach (var kv in _pendingRpcs.ToArray())
             {
@@ -1064,7 +1265,7 @@ namespace MiHyperConnectLite
 
         private void SendFrame(NamedPipeServerStream pipe, object obj)
         {
-            if (pipe == null || !pipe.IsConnected) return;
+            if (pipe == null) return;
             string json = _json.Serialize(obj);
             byte[] payload = Encoding.UTF8.GetBytes(json);
             byte[] frame = new byte[4 + payload.Length];
@@ -1076,11 +1277,15 @@ namespace MiHyperConnectLite
 
             lock (_writeLock)
             {
-                if (pipe.IsConnected)
+                try
                 {
-                    pipe.Write(frame, 0, frame.Length);
-                    pipe.Flush();
+                    if (pipe.IsConnected)
+                    {
+                        pipe.Write(frame, 0, frame.Length);
+                        pipe.Flush();
+                    }
                 }
+                catch (ObjectDisposedException) { }
             }
         }
 
@@ -1117,50 +1322,66 @@ namespace MiHyperConnectLite
                         ProtocolMismatch = false;
                     }
 
-                    SendFrame(pipe, new Dictionary<string, object>
+                    try
                     {
-                        { "jsonrpc", "2.0" },
-                        { "id", id },
-                        { "result", new Dictionary<string, object>
-                            {
-                                { "protocolVersion", "1.0.0" },
-                                { "serverName", "miclaw-node-server" },
-                                { "serverVersion", Program.AppVersion },
-                                { "capabilities", new[] { "binary-channel", "interconnect-hosted-tools" } }
+                        SendFrame(pipe, new Dictionary<string, object>
+                        {
+                            { "jsonrpc", "2.0" },
+                            { "id", id },
+                            { "result", new Dictionary<string, object>
+                                {
+                                    { "protocolVersion", "1.0.0" },
+                                    { "serverName", "miclaw-node-server" },
+                                    { "serverVersion", Program.AppVersion },
+                                    { "capabilities", new[] { "binary-channel", "interconnect-hosted-tools" } }
+                                }
                             }
-                        }
-                    });
+                        });
+                    }
+                    catch (Exception ex)
+                    {
+                        _log("PipeHost handshake reply failed: " + ex.Message);
+                        return;
+                    }
 
                     IsConnected = true;
                     var handler = OnConnectionChanged;
-                    if (handler != null) handler(true);
+                    if (handler != null) { try { handler(true); } catch { } }
                     return;
                 }
 
                 if (method == "interconnect.login" || method == "interconnect.logout")
                 {
+                    try
+                    {
+                        SendFrame(pipe, new Dictionary<string, object>
+                        {
+                            { "jsonrpc", "2.0" },
+                            { "id", id },
+                            { "result", new Dictionary<string, object>
+                                {
+                                    { "accepted", true },
+                                    { "message", "Account window opened" }
+                                }
+                            }
+                        });
+                    }
+                    catch { return; }
+                    var loginHandler = OnLoginRequested;
+                    if (loginHandler != null) { try { loginHandler(); } catch { } }
+                    return;
+                }
+
+                try
+                {
                     SendFrame(pipe, new Dictionary<string, object>
                     {
                         { "jsonrpc", "2.0" },
                         { "id", id },
-                        { "result", new Dictionary<string, object>
-                            {
-                                { "accepted", true },
-                                { "message", "Account window opened" }
-                            }
-                        }
+                        { "result", new Dictionary<string, object>() }
                     });
-                    var loginHandler = OnLoginRequested;
-                    if (loginHandler != null) loginHandler();
-                    return;
                 }
-
-                SendFrame(pipe, new Dictionary<string, object>
-                {
-                    { "jsonrpc", "2.0" },
-                    { "id", id },
-                    { "result", new Dictionary<string, object>() }
-                });
+                catch { }
                 return;
             }
 
@@ -1677,15 +1898,20 @@ namespace MiHyperConnectLite
         private readonly Action _stopOfficialAndTakeOver;
         private readonly Func<Task<int>> _refreshOnlineCount;
         private readonly Func<string> _getEnvironmentSummary;
+        private readonly Func<string> _getCurrentReceiveDir;
+        private readonly Func<string, bool, Task<string>> _applyReceiveDirAsync;
+        private readonly Action _requestReconnect;
         private readonly bool _initialPrivacyAccepted;
         private bool _allowClose = false;
         private bool _officialRunning = false;
         private bool _loggedIn = false;
+        private bool _disconnected = false;
         private int _refreshGen = 0;
         private CancellationTokenSource _qrCts;
         private DateTime _qrExpiresAtUtc = DateTime.MinValue;
         private readonly System.Windows.Forms.Timer _qrCountdownTimer;
 
+        private readonly Label _lblVer;
         private readonly Panel _statusPanel;
         private readonly PictureBox _picAvatar;
         private readonly Panel _statusBadge;
@@ -1695,6 +1921,8 @@ namespace MiHyperConnectLite
         private readonly Label _lblEnvInfo;
         private readonly CheckBox _chkPrivacy;
         private readonly Button _btnEnableEngine;
+        private readonly Label _lblPathPreview;
+        private readonly Button _btnOpenSavePath;
         private readonly Button _btnPrimary;
         private readonly Button _btnSecondaryLeft;
         private readonly Button _btnSecondaryRight;
@@ -1708,6 +1936,17 @@ namespace MiHyperConnectLite
         private readonly Label _lblQrCountdown;
         private readonly Button _btnQrRefresh;
         private readonly Button _btnQrBack;
+
+        private readonly Panel _savePathPanel;
+        private readonly Label _lblCurPath;
+        private readonly Label _lblCurFreeSpace;
+        private readonly TextBox _txtSavePath;
+        private readonly Label _lblPathValidation;
+        private readonly CheckBox _chkRestartOnSave;
+        private readonly Button _btnSavePath;
+        private readonly Button _btnOpenCurPath;
+        private readonly Button _btnPathBack;
+        private readonly Label _lblPathResult;
 
         private readonly Icon _ownedIcon;
         private readonly Font _fontTitle;
@@ -1755,7 +1994,10 @@ namespace MiHyperConnectLite
             Action openOfficialApp,
             Action stopOfficialAndTakeOver,
             Func<Task<int>> refreshOnlineCount,
-            Func<string> getEnvironmentSummary)
+            Func<string> getEnvironmentSummary,
+            Func<string> getCurrentReceiveDir,
+            Func<string, bool, Task<string>> applyReceiveDirAsync,
+            Action requestReconnect)
         {
             _localIconsDir = iconsDir;
             _deviceId = deviceId;
@@ -1768,6 +2010,9 @@ namespace MiHyperConnectLite
             _stopOfficialAndTakeOver = stopOfficialAndTakeOver;
             _refreshOnlineCount = refreshOnlineCount;
             _getEnvironmentSummary = getEnvironmentSummary;
+            _getCurrentReceiveDir = getCurrentReceiveDir;
+            _applyReceiveDirAsync = applyReceiveDirAsync;
+            _requestReconnect = requestReconnect;
             using (var g = Graphics.FromHwnd(IntPtr.Zero)) _dpi = g.DpiX / 96.0f;
 
             _fontTitle = new Font("Microsoft YaHei UI", 12f, FontStyle.Bold, GraphicsUnit.Point);
@@ -1787,7 +2032,7 @@ namespace MiHyperConnectLite
             ShowInTaskbar = true;
             Text = Program.AppTitle + " · 账号与状态";
             BackColor = Color.FromArgb(252, 253, 255);
-            Size = new Size(S(444), S(452));
+            Size = new Size(S(444), S(496));
             DoubleBuffered = true;
             KeyPreview = true;
             _ownedIcon = UiHelper.LoadAppIcon(iconsDir);
@@ -1803,13 +2048,13 @@ namespace MiHyperConnectLite
                 UseCompatibleTextRendering = false
             };
 
-            var lblVer = new Label
+            _lblVer = new Label
             {
                 Text = "v" + Program.AppVersion + " · 轻量后台版",
                 ForeColor = Color.FromArgb(120, 128, 140),
                 Font = _fontSub,
                 Location = new Point(S(22), S(43)),
-                Size = new Size(S(260), S(18)),
+                Size = new Size(S(320), S(18)),
                 UseCompatibleTextRendering = false
             };
 
@@ -1829,18 +2074,18 @@ namespace MiHyperConnectLite
             btnClose.FlatAppearance.MouseOverBackColor = Color.FromArgb(236, 240, 246);
             btnClose.Click += (s, e) => { CancelQrFlow(); Hide(); };
 
-            // === 视图 1：状态与操作 ===
+            // === 视图 1：第一页面（账号、运行状态与入口） ===
             _statusPanel = new Panel
             {
                 Location = new Point(0, S(68)),
-                Size = new Size(S(444), S(380)),
+                Size = new Size(S(444), S(420)),
                 BackColor = Color.Transparent
             };
 
             var card = new Panel
             {
                 Location = new Point(S(20), S(6)),
-                Size = new Size(S(404), S(132)),
+                Size = new Size(S(404), S(130)),
                 BackColor = Color.FromArgb(242, 246, 252)
             };
 
@@ -1937,7 +2182,7 @@ namespace MiHyperConnectLite
                 BackColor = Color.FromArgb(37, 118, 246),
                 FlatStyle = FlatStyle.Flat,
                 Font = _fontBtnBold,
-                Location = new Point(S(20), S(154)),
+                Location = new Point(S(20), S(148)),
                 Size = new Size(S(404), S(38)),
                 Cursor = Cursors.Hand,
                 TabStop = false
@@ -1946,7 +2191,7 @@ namespace MiHyperConnectLite
             _btnPrimary.FlatAppearance.MouseOverBackColor = Color.FromArgb(25, 103, 228);
             _btnPrimary.Click += async (s, e) => await OnPrimaryClickAsync();
 
-            // 次级按钮行：左侧「退出登录 / 扫码登录」 · 右侧「打开原版小米互联」
+            // 次级按钮行：左侧「退出登录 / 重试连接 / 扫码登录」 · 右侧「打开原版小米互联」
             _btnSecondaryLeft = new Button
             {
                 Text = "退出登录",
@@ -1954,7 +2199,7 @@ namespace MiHyperConnectLite
                 BackColor = Color.FromArgb(236, 240, 246),
                 FlatStyle = FlatStyle.Flat,
                 Font = _fontBody,
-                Location = new Point(S(20), S(202)),
+                Location = new Point(S(20), S(196)),
                 Size = new Size(S(196), S(32)),
                 Cursor = Cursors.Hand,
                 TabStop = false
@@ -1970,7 +2215,7 @@ namespace MiHyperConnectLite
                 BackColor = Color.FromArgb(236, 240, 246),
                 FlatStyle = FlatStyle.Flat,
                 Font = _fontBody,
-                Location = new Point(S(228), S(202)),
+                Location = new Point(S(228), S(196)),
                 Size = new Size(S(196), S(32)),
                 Cursor = Cursors.Hand,
                 TabStop = false
@@ -1991,7 +2236,7 @@ namespace MiHyperConnectLite
                 ForeColor = Color.FromArgb(64, 72, 84),
                 BackColor = Color.Transparent,
                 Font = _fontSmall,
-                Location = new Point(S(22), S(250)),
+                Location = new Point(S(22), S(240)),
                 Size = new Size(S(400), S(22)),
                 Checked = _initialPrivacyAccepted,
                 UseCompatibleTextRendering = false
@@ -2005,7 +2250,7 @@ namespace MiHyperConnectLite
                 BackColor = Color.FromArgb(236, 243, 255),
                 FlatStyle = FlatStyle.Flat,
                 Font = _fontBody,
-                Location = new Point(S(20), S(278)),
+                Location = new Point(S(20), S(266)),
                 Size = new Size(S(404), S(34)),
                 Cursor = Cursors.Hand,
                 Enabled = _initialPrivacyAccepted,
@@ -2015,13 +2260,41 @@ namespace MiHyperConnectLite
             _btnEnableEngine.FlatAppearance.MouseOverBackColor = Color.FromArgb(220, 233, 255);
             _btnEnableEngine.Click += async (s, e) => await OnEnableEngineClickAsync();
 
+            _lblPathPreview = new Label
+            {
+                Text = "接收文件保存位置：正在读取...",
+                ForeColor = Color.FromArgb(90, 99, 114),
+                Font = _fontSmall,
+                Location = new Point(S(22), S(310)),
+                Size = new Size(S(400), S(18)),
+                AutoEllipsis = true,
+                UseCompatibleTextRendering = false
+            };
+
+            _btnOpenSavePath = new Button
+            {
+                Text = "自定义文件存储路径 →",
+                ForeColor = Color.FromArgb(28, 86, 196),
+                BackColor = Color.FromArgb(255, 255, 255),
+                FlatStyle = FlatStyle.Flat,
+                Font = _fontBody,
+                Location = new Point(S(20), S(331)),
+                Size = new Size(S(404), S(34)),
+                Cursor = Cursors.Hand,
+                TabStop = false
+            };
+            _btnOpenSavePath.FlatAppearance.BorderSize = 1;
+            _btnOpenSavePath.FlatAppearance.BorderColor = Color.FromArgb(198, 214, 242);
+            _btnOpenSavePath.FlatAppearance.MouseOverBackColor = Color.FromArgb(234, 242, 255);
+            _btnOpenSavePath.Click += (s, e) => ShowSavePathStage();
+
             _lblTip = new Label
             {
-                Text = "说明：内置扫码登录直接对接小米账号官方接口，凭据使用 Windows DPAPI 本机加密保存，不接触或存储密码；关闭窗口后仍在托盘静默运行。",
+                Text = "说明：内置扫码登录直接对接小米账号官方接口，凭据使用 Windows DPAPI 本机加密保存；点击上方按钮可关闭当前页并进入自定义文件存储路径设置。",
                 ForeColor = Color.FromArgb(120, 128, 140),
                 Font = _fontSmall,
-                Location = new Point(S(20), S(322)),
-                Size = new Size(S(404), S(48)),
+                Location = new Point(S(20), S(373)),
+                Size = new Size(S(404), S(42)),
                 UseCompatibleTextRendering = false
             };
 
@@ -2031,13 +2304,15 @@ namespace MiHyperConnectLite
             _statusPanel.Controls.Add(_btnSecondaryRight);
             _statusPanel.Controls.Add(_chkPrivacy);
             _statusPanel.Controls.Add(_btnEnableEngine);
+            _statusPanel.Controls.Add(_lblPathPreview);
+            _statusPanel.Controls.Add(_btnOpenSavePath);
             _statusPanel.Controls.Add(_lblTip);
 
             // === 视图 2：内置官方扫码登录 ===
             _qrPanel = new Panel
             {
                 Location = new Point(0, S(68)),
-                Size = new Size(S(444), S(380)),
+                Size = new Size(S(444), S(420)),
                 BackColor = Color.Transparent,
                 Visible = false
             };
@@ -2047,7 +2322,7 @@ namespace MiHyperConnectLite
                 Text = "使用小米手机扫码登录",
                 ForeColor = Color.FromArgb(24, 28, 34),
                 Font = _fontCardTitle,
-                Location = new Point(S(20), S(8)),
+                Location = new Point(S(20), S(22)),
                 Size = new Size(S(404), S(24)),
                 TextAlign = ContentAlignment.MiddleCenter,
                 UseCompatibleTextRendering = false
@@ -2055,7 +2330,7 @@ namespace MiHyperConnectLite
 
             var qrCard = new Panel
             {
-                Location = new Point(S(117), S(40)),
+                Location = new Point(S(117), S(54)),
                 Size = new Size(S(210), S(210)),
                 BackColor = Color.White
             };
@@ -2083,7 +2358,7 @@ namespace MiHyperConnectLite
                 Text = "正在向小米账号获取登录二维码...",
                 ForeColor = Color.FromArgb(72, 80, 92),
                 Font = _fontBody,
-                Location = new Point(S(20), S(260)),
+                Location = new Point(S(20), S(274)),
                 Size = new Size(S(404), S(38)),
                 TextAlign = ContentAlignment.TopCenter,
                 UseCompatibleTextRendering = false
@@ -2094,7 +2369,7 @@ namespace MiHyperConnectLite
                 Text = "",
                 ForeColor = Color.FromArgb(132, 140, 152),
                 Font = _fontSmall,
-                Location = new Point(S(20), S(300)),
+                Location = new Point(S(20), S(314)),
                 Size = new Size(S(404), S(18)),
                 TextAlign = ContentAlignment.MiddleCenter,
                 UseCompatibleTextRendering = false
@@ -2107,7 +2382,7 @@ namespace MiHyperConnectLite
                 BackColor = Color.FromArgb(37, 118, 246),
                 FlatStyle = FlatStyle.Flat,
                 Font = _fontBody,
-                Location = new Point(S(92), S(326)),
+                Location = new Point(S(92), S(344)),
                 Size = new Size(S(126), S(34)),
                 Cursor = Cursors.Hand,
                 TabStop = false
@@ -2118,12 +2393,12 @@ namespace MiHyperConnectLite
 
             _btnQrBack = new Button
             {
-                Text = "返回状态页",
+                Text = "← 返回第一页",
                 ForeColor = Color.FromArgb(72, 80, 92),
                 BackColor = Color.FromArgb(236, 240, 246),
                 FlatStyle = FlatStyle.Flat,
                 Font = _fontBody,
-                Location = new Point(S(230), S(326)),
+                Location = new Point(S(230), S(344)),
                 Size = new Size(S(122), S(34)),
                 Cursor = Cursors.Hand,
                 TabStop = false
@@ -2139,22 +2414,286 @@ namespace MiHyperConnectLite
             _qrPanel.Controls.Add(_btnQrRefresh);
             _qrPanel.Controls.Add(_btnQrBack);
 
+            // === 视图 3：第二页面（自定义文件存储路径） ===
+            _savePathPanel = new Panel
+            {
+                Location = new Point(0, S(68)),
+                Size = new Size(S(444), S(420)),
+                BackColor = Color.Transparent,
+                Visible = false
+            };
+
+            var lblPathTitle = new Label
+            {
+                Text = "自定义接收文件存储路径",
+                ForeColor = Color.FromArgb(24, 28, 34),
+                Font = _fontCardTitle,
+                Location = new Point(S(20), S(6)),
+                Size = new Size(S(404), S(24)),
+                UseCompatibleTextRendering = false
+            };
+
+            var lblPathDesc = new Label
+            {
+                Text = "设置手机、平板发往本机的默认保存目录（与官方小米互联共享设置）",
+                ForeColor = Color.FromArgb(100, 108, 120),
+                Font = _fontSmall,
+                Location = new Point(S(20), S(32)),
+                Size = new Size(S(404), S(18)),
+                UseCompatibleTextRendering = false
+            };
+
+            var curPathCard = new Panel
+            {
+                Location = new Point(S(20), S(58)),
+                Size = new Size(S(404), S(62)),
+                BackColor = Color.FromArgb(242, 246, 252)
+            };
+
+            var lblCurTag = new Label
+            {
+                Text = "当前生效路径",
+                ForeColor = Color.FromArgb(37, 118, 246),
+                Font = _fontSub,
+                Location = new Point(S(14), S(9)),
+                Size = new Size(S(150), S(18)),
+                UseCompatibleTextRendering = false
+            };
+
+            _lblCurFreeSpace = new Label
+            {
+                Text = "",
+                ForeColor = Color.FromArgb(110, 118, 130),
+                Font = _fontSmall,
+                Location = new Point(S(170), S(9)),
+                Size = new Size(S(220), S(18)),
+                TextAlign = ContentAlignment.MiddleRight,
+                UseCompatibleTextRendering = false
+            };
+
+            _lblCurPath = new Label
+            {
+                Text = "",
+                ForeColor = Color.FromArgb(24, 28, 34),
+                Font = _fontBody,
+                Location = new Point(S(14), S(31)),
+                Size = new Size(S(376), S(22)),
+                AutoEllipsis = true,
+                UseCompatibleTextRendering = false
+            };
+
+            curPathCard.Controls.Add(lblCurTag);
+            curPathCard.Controls.Add(_lblCurFreeSpace);
+            curPathCard.Controls.Add(_lblCurPath);
+
+            var lblInputTag = new Label
+            {
+                Text = "选择或输入新的存储路径：",
+                ForeColor = Color.FromArgb(52, 60, 72),
+                Font = _fontBody,
+                Location = new Point(S(20), S(132)),
+                Size = new Size(S(404), S(18)),
+                UseCompatibleTextRendering = false
+            };
+
+            var txtBorder = new Panel
+            {
+                Location = new Point(S(20), S(154)),
+                Size = new Size(S(312), S(34)),
+                BackColor = Color.White
+            };
+            txtBorder.Paint += (s, e) =>
+            {
+                using (var pen = new Pen(Color.FromArgb(202, 212, 228), Math.Max(1f, _dpi)))
+                    e.Graphics.DrawRectangle(pen, 0, 0, txtBorder.Width - 1, txtBorder.Height - 1);
+            };
+
+            _txtSavePath = new TextBox
+            {
+                BorderStyle = BorderStyle.None,
+                BackColor = Color.White,
+                ForeColor = Color.FromArgb(24, 28, 34),
+                Font = _fontBody,
+                Location = new Point(S(9), S(8)),
+                Size = new Size(S(294), S(18))
+            };
+            _txtSavePath.TextChanged += (s, e) => UpdatePathValidationPreview();
+            txtBorder.Controls.Add(_txtSavePath);
+
+            var btnBrowsePath = new Button
+            {
+                Text = "浏览...",
+                ForeColor = Color.FromArgb(40, 48, 60),
+                BackColor = Color.FromArgb(236, 240, 246),
+                FlatStyle = FlatStyle.Flat,
+                Font = _fontBody,
+                Location = new Point(S(340), S(154)),
+                Size = new Size(S(84), S(34)),
+                Cursor = Cursors.Hand,
+                TabStop = false
+            };
+            btnBrowsePath.FlatAppearance.BorderSize = 0;
+            btnBrowsePath.FlatAppearance.MouseOverBackColor = Color.FromArgb(220, 228, 240);
+            btnBrowsePath.Click += (s, e) => BrowseReceiveFolder();
+
+            _lblPathValidation = new Label
+            {
+                Text = "",
+                ForeColor = Color.FromArgb(100, 108, 120),
+                Font = _fontSmall,
+                Location = new Point(S(20), S(193)),
+                Size = new Size(S(404), S(18)),
+                AutoEllipsis = true,
+                UseCompatibleTextRendering = false
+            };
+
+            var lblPresetTag = new Label
+            {
+                Text = "快捷位置：",
+                ForeColor = Color.FromArgb(90, 99, 114),
+                Font = _fontSmall,
+                Location = new Point(S(20), S(218)),
+                Size = new Size(S(404), S(18)),
+                UseCompatibleTextRendering = false
+            };
+
+            string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            var presets = new List<KeyValuePair<string, string>>();
+            if (Directory.Exists(@"D:\"))
+                presets.Add(new KeyValuePair<string, string>("D:\\小米互联", @"D:\小米互联服务"));
+            else
+                presets.Add(new KeyValuePair<string, string>("C:\\小米互联", @"C:\小米互联服务"));
+            presets.Add(new KeyValuePair<string, string>("下载\\接收", Path.Combine(userProfile, @"Downloads\MiHyperConnect")));
+            presets.Add(new KeyValuePair<string, string>("桌面", Path.Combine(userProfile, "Desktop")));
+            presets.Add(new KeyValuePair<string, string>("下载目录", Path.Combine(userProfile, "Downloads")));
+
+            int presetW = S(95);
+            int presetGap = S(8);
+            for (int i = 0; i < presets.Count; i++)
+            {
+                string presetLabel = presets[i].Key;
+                string presetTarget = presets[i].Value;
+                var btnPreset = new Button
+                {
+                    Text = presetLabel,
+                    ForeColor = Color.FromArgb(52, 60, 72),
+                    BackColor = Color.FromArgb(241, 245, 251),
+                    FlatStyle = FlatStyle.Flat,
+                    Font = _fontSmall,
+                    Location = new Point(S(20) + i * (presetW + presetGap), S(240)),
+                    Size = new Size(presetW, S(28)),
+                    Cursor = Cursors.Hand,
+                    TabStop = false
+                };
+                btnPreset.FlatAppearance.BorderSize = 1;
+                btnPreset.FlatAppearance.BorderColor = Color.FromArgb(218, 226, 238);
+                btnPreset.FlatAppearance.MouseOverBackColor = Color.FromArgb(228, 236, 248);
+                btnPreset.Click += (s, e) => { _txtSavePath.Text = presetTarget; };
+                _savePathPanel.Controls.Add(btnPreset);
+            }
+
+            _chkRestartOnSave = new CheckBox
+            {
+                Text = "保存后自动重启底层互传引擎使其完全生效（推荐）",
+                ForeColor = Color.FromArgb(64, 72, 84),
+                BackColor = Color.Transparent,
+                Font = _fontSmall,
+                Location = new Point(S(22), S(280)),
+                Size = new Size(S(400), S(22)),
+                Checked = true,
+                UseCompatibleTextRendering = false
+            };
+
+            _btnSavePath = new Button
+            {
+                Text = "保存并应用路径",
+                ForeColor = Color.White,
+                BackColor = Color.FromArgb(37, 118, 246),
+                FlatStyle = FlatStyle.Flat,
+                Font = _fontBtnBold,
+                Location = new Point(S(20), S(310)),
+                Size = new Size(S(404), S(38)),
+                Cursor = Cursors.Hand,
+                TabStop = false
+            };
+            _btnSavePath.FlatAppearance.BorderSize = 0;
+            _btnSavePath.FlatAppearance.MouseOverBackColor = Color.FromArgb(25, 103, 228);
+            _btnSavePath.Click += async (s, e) => await OnSavePathClickAsync();
+
+            _btnOpenCurPath = new Button
+            {
+                Text = "打开当前目录",
+                ForeColor = Color.FromArgb(72, 80, 92),
+                BackColor = Color.FromArgb(236, 240, 246),
+                FlatStyle = FlatStyle.Flat,
+                Font = _fontBody,
+                Location = new Point(S(20), S(356)),
+                Size = new Size(S(196), S(32)),
+                Cursor = Cursors.Hand,
+                TabStop = false
+            };
+            _btnOpenCurPath.FlatAppearance.BorderSize = 0;
+            _btnOpenCurPath.FlatAppearance.MouseOverBackColor = Color.FromArgb(222, 228, 238);
+            _btnOpenCurPath.Click += (s, e) => OpenCurrentReceiveDirectory();
+
+            _btnPathBack = new Button
+            {
+                Text = "← 返回第一页",
+                ForeColor = Color.FromArgb(72, 80, 92),
+                BackColor = Color.FromArgb(236, 240, 246),
+                FlatStyle = FlatStyle.Flat,
+                Font = _fontBody,
+                Location = new Point(S(228), S(356)),
+                Size = new Size(S(196), S(32)),
+                Cursor = Cursors.Hand,
+                TabStop = false
+            };
+            _btnPathBack.FlatAppearance.BorderSize = 0;
+            _btnPathBack.FlatAppearance.MouseOverBackColor = Color.FromArgb(222, 228, 238);
+            _btnPathBack.Click += (s, e) => ShowStatusView(true);
+
+            _lblPathResult = new Label
+            {
+                Text = "",
+                ForeColor = Color.FromArgb(100, 108, 120),
+                Font = _fontSmall,
+                Location = new Point(S(20), S(395)),
+                Size = new Size(S(404), S(22)),
+                AutoEllipsis = true,
+                UseCompatibleTextRendering = false
+            };
+
+            _savePathPanel.Controls.Add(lblPathTitle);
+            _savePathPanel.Controls.Add(lblPathDesc);
+            _savePathPanel.Controls.Add(curPathCard);
+            _savePathPanel.Controls.Add(lblInputTag);
+            _savePathPanel.Controls.Add(txtBorder);
+            _savePathPanel.Controls.Add(btnBrowsePath);
+            _savePathPanel.Controls.Add(_lblPathValidation);
+            _savePathPanel.Controls.Add(lblPresetTag);
+            _savePathPanel.Controls.Add(_chkRestartOnSave);
+            _savePathPanel.Controls.Add(_btnSavePath);
+            _savePathPanel.Controls.Add(_btnOpenCurPath);
+            _savePathPanel.Controls.Add(_btnPathBack);
+            _savePathPanel.Controls.Add(_lblPathResult);
+
             Controls.Add(lblTitle);
-            Controls.Add(lblVer);
+            Controls.Add(_lblVer);
             Controls.Add(btnClose);
             Controls.Add(_statusPanel);
             Controls.Add(_qrPanel);
+            Controls.Add(_savePathPanel);
 
             KeyDown += (s, e) =>
             {
                 if (e.KeyCode == Keys.Escape)
                 {
-                    if (_qrPanel.Visible) ShowStatusView(false);
+                    if (_qrPanel.Visible || _savePathPanel.Visible) ShowStatusView(false);
                     else Hide();
                 }
             };
 
-            UiHelper.AttachWindowDrag(this, lblTitle, lblVer, _statusPanel, card, _lblAccountName, _lblAccountSub, _lblServiceInfo, _lblEnvInfo, _qrPanel, _lblQrTitle);
+            UiHelper.AttachWindowDrag(this, lblTitle, _lblVer, _statusPanel, card, _lblAccountName, _lblAccountSub, _lblServiceInfo, _lblEnvInfo, _lblPathPreview, _qrPanel, _lblQrTitle, _savePathPanel, lblPathTitle, lblPathDesc, curPathCard, lblCurTag, _lblCurFreeSpace, _lblCurPath, lblInputTag, lblPresetTag);
             UiHelper.SetRoundedRegion(this, S(12));
         }
 
@@ -2210,10 +2749,148 @@ namespace MiHyperConnectLite
             CancelQrFlow();
             if (IsDisposed) return;
             _qrPanel.Visible = false;
+            _savePathPanel.Visible = false;
             _statusPanel.Visible = true;
+            _lblVer.Text = "v" + Program.AppVersion + " · 轻量后台版";
+            Text = Program.AppTitle + " · 账号与状态";
+            UpdateSavePathPreview();
             if (refresh)
             {
                 var _ = RefreshStatusAsync();
+            }
+        }
+
+        public void ShowSavePathStage()
+        {
+            CancelQrFlow();
+            if (IsDisposed) return;
+            string cur = _getCurrentReceiveDir != null ? _getCurrentReceiveDir() : HyperConnectLocator.GetReceiveDirectoryFromRegistry();
+            _lblCurPath.Text = cur;
+            _lblCurFreeSpace.Text = HyperConnectLocator.GetDriveFreeSpaceText(cur);
+            _txtSavePath.Text = cur;
+            _lblPathResult.Text = "";
+            _lblPathResult.ForeColor = Color.FromArgb(100, 108, 120);
+            UpdatePathValidationPreview();
+
+            // 关闭/隐藏第一页面，切换进入自定义文件存储路径阶段
+            _statusPanel.Visible = false;
+            _qrPanel.Visible = false;
+            _savePathPanel.Visible = true;
+            _lblVer.Text = "v" + Program.AppVersion + " · 自定义文件存储路径";
+            Text = Program.AppTitle + " · 自定义文件存储路径";
+
+            if (!Visible)
+            {
+                CenterToScreen();
+                Show();
+            }
+            Activate();
+        }
+
+        private void UpdateSavePathPreview()
+        {
+            if (_lblPathPreview == null || _lblPathPreview.IsDisposed) return;
+            string cur = _getCurrentReceiveDir != null ? _getCurrentReceiveDir() : HyperConnectLocator.GetReceiveDirectoryFromRegistry();
+            _lblPathPreview.Text = "接收文件保存位置：" + cur;
+        }
+
+        private void UpdatePathValidationPreview()
+        {
+            if (_lblPathValidation == null || _lblPathValidation.IsDisposed) return;
+            string raw = (_txtSavePath.Text ?? "").Trim().Trim('"');
+            if (string.IsNullOrEmpty(raw))
+            {
+                _lblPathValidation.ForeColor = Color.FromArgb(180, 35, 24);
+                _lblPathValidation.Text = "请输入完整路径，或点击「浏览...」选择文件夹。";
+                return;
+            }
+            if (raw.IndexOfAny(Path.GetInvalidPathChars()) >= 0 || !Path.IsPathRooted(raw))
+            {
+                _lblPathValidation.ForeColor = Color.FromArgb(180, 35, 24);
+                _lblPathValidation.Text = "请输入有效的绝对路径（例如 D:\\小米互联服务）。";
+                return;
+            }
+            string free = HyperConnectLocator.GetDriveFreeSpaceText(raw);
+            bool exists = false;
+            try { exists = Directory.Exists(raw); } catch { }
+            _lblPathValidation.ForeColor = Color.FromArgb(90, 99, 114);
+            _lblPathValidation.Text = string.IsNullOrEmpty(free)
+                ? "请确认目标磁盘存在且可访问。"
+                : (exists ? ("目录已存在 · " + free) : ("保存时将自动创建该目录 · " + free));
+        }
+
+        private void BrowseReceiveFolder()
+        {
+            try
+            {
+                using (var dlg = new FolderBrowserDialog())
+                {
+                    dlg.Description = "选择接收手机、平板文件的默认存储文件夹";
+                    dlg.ShowNewFolderButton = true;
+                    string cur = (_txtSavePath.Text ?? "").Trim().Trim('"');
+                    if (!string.IsNullOrEmpty(cur) && Directory.Exists(cur))
+                        dlg.SelectedPath = cur;
+                    if (dlg.ShowDialog(this) == DialogResult.OK && !string.IsNullOrWhiteSpace(dlg.SelectedPath))
+                    {
+                        _txtSavePath.Text = dlg.SelectedPath;
+                        _lblPathResult.Text = "";
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _lblPathResult.ForeColor = Color.FromArgb(180, 35, 24);
+                _lblPathResult.Text = "打开文件夹选择器失败：" + ex.Message;
+            }
+        }
+
+        private void OpenCurrentReceiveDirectory()
+        {
+            try
+            {
+                string cur = _getCurrentReceiveDir != null ? _getCurrentReceiveDir() : HyperConnectLocator.GetReceiveDirectoryFromRegistry();
+                if (!Directory.Exists(cur)) Directory.CreateDirectory(cur);
+                Process.Start("explorer.exe", "\"" + cur + "\"");
+            }
+            catch (Exception ex)
+            {
+                _lblPathResult.ForeColor = Color.FromArgb(180, 35, 24);
+                _lblPathResult.Text = "打开目录失败：" + ex.Message;
+            }
+        }
+
+        private async Task OnSavePathClickAsync()
+        {
+            if (_applyReceiveDirAsync == null) return;
+            _btnSavePath.Enabled = false;
+            _btnPathBack.Enabled = false;
+            _lblPathResult.ForeColor = Color.FromArgb(37, 118, 246);
+            _lblPathResult.Text = "正在校验权限并同步至底层互联引擎...";
+            try
+            {
+                string msg = await _applyReceiveDirAsync(_txtSavePath.Text, _chkRestartOnSave.Checked);
+                if (IsDisposed) return;
+                string cur = _getCurrentReceiveDir != null ? _getCurrentReceiveDir() : HyperConnectLocator.GetReceiveDirectoryFromRegistry();
+                _lblCurPath.Text = cur;
+                _lblCurFreeSpace.Text = HyperConnectLocator.GetDriveFreeSpaceText(cur);
+                _txtSavePath.Text = cur;
+                UpdateSavePathPreview();
+                _lblPathResult.ForeColor = Color.FromArgb(22, 130, 74);
+                _lblPathResult.Text = msg;
+            }
+            catch (Exception ex)
+            {
+                if (IsDisposed) return;
+                _lblPathResult.ForeColor = Color.FromArgb(180, 35, 24);
+                _lblPathResult.Text = "保存失败：" + ex.Message;
+            }
+            finally
+            {
+                if (!IsDisposed)
+                {
+                    _btnSavePath.Enabled = true;
+                    _btnPathBack.Enabled = true;
+                }
             }
         }
 
@@ -2248,12 +2925,12 @@ namespace MiHyperConnectLite
                 _lblTip.Text = "正在结束原版小米互联并恢复轻量版接管...";
                 try
                 {
-                if (_stopOfficialAndTakeOver != null)
-                {
-                    await Task.Run(() => _stopOfficialAndTakeOver());
-                }
-                await Task.Delay(1000);
-                await RefreshStatusAsync();
+                    if (_stopOfficialAndTakeOver != null)
+                    {
+                        await Task.Run(() => _stopOfficialAndTakeOver());
+                    }
+                    await Task.Delay(1000);
+                    await RefreshStatusAsync();
                 }
                 finally
                 {
@@ -2266,6 +2943,22 @@ namespace MiHyperConnectLite
 
         private async Task OnSecondaryLeftClickAsync()
         {
+            if (_disconnected && !_officialRunning)
+            {
+                _btnSecondaryLeft.Enabled = false;
+                _lblTip.Text = "正在尝试重新连接底层互联引擎...";
+                try
+                {
+                    if (_requestReconnect != null) _requestReconnect();
+                    await Task.Delay(1200);
+                    await RefreshStatusAsync();
+                }
+                finally
+                {
+                    if (!IsDisposed) _btnSecondaryLeft.Enabled = true;
+                }
+                return;
+            }
             if (_loggedIn && !_officialRunning)
             {
                 _btnSecondaryLeft.Enabled = false;
@@ -2299,7 +2992,10 @@ namespace MiHyperConnectLite
             var ct = cts.Token;
 
             _statusPanel.Visible = false;
+            _savePathPanel.Visible = false;
             _qrPanel.Visible = true;
+            _lblVer.Text = "v" + Program.AppVersion + " · 扫码登录";
+            Text = Program.AppTitle + " · 扫码登录";
             _btnQrRefresh.Enabled = false;
             _lblQrStatus.Text = "正在向小米账号获取登录二维码...";
             _lblQrCountdown.Text = "";
@@ -2399,6 +3095,7 @@ namespace MiHyperConnectLite
             {
                 if (_getEnvironmentSummary != null)
                     _lblEnvInfo.Text = _getEnvironmentSummary();
+                UpdateSavePathPreview();
 
                 AccountInfo info;
                 try
@@ -2410,17 +3107,20 @@ namespace MiHyperConnectLite
                     if (IsDisposed || myGen != _refreshGen) return;
                     _officialRunning = false;
                     _loggedIn = false;
+                    _disconnected = true;
                     _statusBadge.BackColor = Color.FromArgb(229, 72, 77);
                     _lblAccountName.Text = "未连接到底层互联服务";
                     _lblAccountSub.Text = ex.Message;
                     _lblServiceInfo.Text = "请确认已安装原版小米互联且系统服务已启动";
                     _btnPrimary.Text = "扫码登录小米账号";
                     _btnSecondaryLeft.Text = "重试连接";
+                    _btnSecondaryLeft.Enabled = true;
                     SetAvatarBitmap(UiHelper.CreateCircularAvatar(null, "", S(42)));
                     return;
                 }
 
                 if (IsDisposed || myGen != _refreshGen) return;
+                _disconnected = false;
                 ApplyAccountInfo(info);
 
                 if (info.LoggedIn && !info.OfficialAppRunning && !info.ConflictActive && _refreshOnlineCount != null)
@@ -2994,12 +3694,20 @@ namespace MiHyperConnectLite
                         : ("小米互联 · 来自 " + (string.IsNullOrEmpty(visibleItems[0].DeviceName) ? "小米设备" : visibleItems[0].DeviceName)))
                     : string.Format("小米互联 · {0} 项文件传输", items.Count));
 
-            int rowH = S(80);
-            int totalH = S(42) + visibleItems.Count * rowH;
+            int totalH = S(42);
+            var rowHeights = new int[visibleItems.Count];
+            for (int i = 0; i < visibleItems.Count; i++)
+            {
+                var it = visibleItems[i];
+                bool hasLongErr = (it.Status == "failed" || it.Status == "rejected" || it.Status == "cancelled") &&
+                                  !string.IsNullOrEmpty(it.ErrorMessage);
+                rowHeights[i] = hasLongErr ? S(104) : S(80);
+                totalH += rowHeights[i];
+            }
             if (Height != totalH)
             {
                 Height = totalH;
-                _container.Height = visibleItems.Count * rowH;
+                _container.Height = totalH - S(42);
                 UiHelper.SetRoundedRegion(this, S(10));
                 PositionBottomRight();
             }
@@ -3007,15 +3715,20 @@ namespace MiHyperConnectLite
             _container.SuspendLayout();
             UiHelper.ClearAndDisposeControls(_container);
 
+            int curY = 0;
             for (int i = 0; i < visibleItems.Count; i++)
             {
                 var item = visibleItems[i];
+                int rowH = rowHeights[i];
+                bool hasLongErr = (item.Status == "failed" || item.Status == "rejected" || item.Status == "cancelled") &&
+                                  !string.IsNullOrEmpty(item.ErrorMessage);
                 var row = new Panel
                 {
-                    Location = new Point(0, i * rowH),
+                    Location = new Point(0, curY),
                     Size = new Size(_container.Width, rowH - S(6)),
                     BackColor = Color.FromArgb(241, 244, 249)
                 };
+                curY += rowH;
 
                 string titlePrefix = visibleItems.Count > 1
                     ? (item.Direction == "send" ? "[发] " : "[收] ")
@@ -3062,9 +3775,9 @@ namespace MiHyperConnectLite
                 }
                 else if (item.Status == "waitingPeerConfirm") detail = "等待对方确认...";
                 else if (item.Status == "pending") detail = "正在连接设备...";
-                else if (item.Status == "cancelled") detail = "已取消";
-                else if (item.Status == "rejected") detail = "对方已拒绝";
-                else if (item.Status == "failed") detail = "传输失败";
+                else if (item.Status == "cancelled") detail = !string.IsNullOrEmpty(item.ErrorMessage) ? item.ErrorMessage : "已取消";
+                else if (item.Status == "rejected") detail = !string.IsNullOrEmpty(item.ErrorMessage) ? item.ErrorMessage : "对方已拒绝";
+                else if (item.Status == "failed") detail = !string.IsNullOrEmpty(item.ErrorMessage) ? item.ErrorMessage : "传输失败";
                 else
                 {
                     double pct = Math.Round(p * 100.0, 1);
@@ -3077,10 +3790,10 @@ namespace MiHyperConnectLite
                 var lblDetail = new Label
                 {
                     Text = detail,
-                    ForeColor = Color.FromArgb(100, 108, 120),
+                    ForeColor = hasLongErr ? Color.FromArgb(180, 35, 24) : Color.FromArgb(100, 108, 120),
                     Font = _fontDetail,
-                    Location = new Point(S(10), S(46)),
-                    Size = new Size(row.Width - S(104), S(20)),
+                    Location = new Point(S(10), S(45)),
+                    Size = hasLongErr ? new Size(row.Width - S(20), S(46)) : new Size(row.Width - S(104), S(20)),
                     AutoEllipsis = true,
                     UseCompatibleTextRendering = false
                 };
@@ -3602,6 +4315,14 @@ namespace MiHyperConnectLite
         private string _cachedReceiveDir = "";
         private DateTime _yieldUntil = DateTime.MinValue;
         private DateTime _lastContinuityStart = DateTime.MinValue;
+        private DateTime _lastDisconnectUtc = DateTime.MinValue;
+        private DateTime _continuityNextRetryUtc = DateTime.MinValue;
+        private int _continuityRetryCount = 0;
+        private int _pipeConnGen = 0;
+        private bool _lastCoreServiceOk = true;
+        private string _lastNetworkSummary = "";
+        private string _lastErrorHint = "";
+        private DateTime _lastTransferFailToastUtc = DateTime.MinValue;
         private DateTime _lastPopupRender = DateTime.MinValue;
         private bool _popupDirty = false;
 
@@ -3624,10 +4345,11 @@ namespace MiHyperConnectLite
             _savedAccount = AccountStore.Load();
             _daemonLogFile = Path.Combine(StateStore.StateDir, "daemon.log");
 
-            _cachedReceiveDir = HyperConnectLocator.GetReceiveDirectoryFromRegistry();
+            _cachedReceiveDir = HyperConnectLocator.GetEffectiveReceiveDirectory(_state.CustomReceiveDir);
+            if (!string.IsNullOrWhiteSpace(_state.CustomReceiveDir) && Directory.Exists(_cachedReceiveDir))
+                HyperConnectLocator.SetReceiveDirectoryInRegistry(_cachedReceiveDir);
 
-            _popup = new ProgressPopupForm(HandleCancelTransfer, () =>
-                !string.IsNullOrEmpty(_cachedReceiveDir) ? _cachedReceiveDir : HyperConnectLocator.GetReceiveDirectoryFromRegistry());
+            _popup = new ProgressPopupForm(HandleCancelTransfer, GetCurrentReceiveDirectory);
             var h1 = _popup.Handle;
             _popup.HideSilent();
 
@@ -3648,7 +4370,18 @@ namespace MiHyperConnectLite
                 LaunchOfficialHyperConnect,
                 StopOfficialAndTakeOver,
                 async () => (await FetchOnlineDevicesAsync()).Count(d => d.Online && d.CanFileTransfer),
-                GetEnvironmentSummary);
+                GetEnvironmentSummary,
+                GetCurrentReceiveDirectory,
+                ApplyReceiveDirectoryAsync,
+                () =>
+                {
+                    if (!_conflictActive && !_wasHyperRunning)
+                    {
+                        _continuityNextRetryUtc = DateTime.MinValue;
+                        _pipeHost.Start();
+                        EnsureContinuityConnectedAsync(true, false);
+                    }
+                });
             var h3 = _loginForm.Handle;
             _loginForm.Hide();
 
@@ -3709,6 +4442,23 @@ namespace MiHyperConnectLite
             }
         }
 
+        private string GetCurrentReceiveDirectory()
+        {
+            return HyperConnectLocator.GetEffectiveReceiveDirectory(
+                !string.IsNullOrEmpty(_state.CustomReceiveDir) ? _state.CustomReceiveDir : _cachedReceiveDir);
+        }
+
+        private bool HasActiveTransfer()
+        {
+            foreach (var kv in _transfers.ToArray())
+            {
+                string st = kv.Value.Status;
+                if (st == "running" || st == "pending" || st == "waitingPeerConfirm")
+                    return true;
+            }
+            return false;
+        }
+
         private string GetEnvironmentSummary()
         {
             if (_conflictActive) return "检测到小米电脑管家冲突，轻量版已自动避让";
@@ -3717,7 +4467,12 @@ namespace MiHyperConnectLite
             string svc = HyperConnectLocator.CheckCoreServices(out allOk);
             string exe = HyperConnectLocator.FindContinuityExe();
             if (string.IsNullOrEmpty(exe)) return "未找到官方小米互联组件 · 请先安装官方版本";
-            return svc;
+            if (!allOk) return svc;
+            string net = !string.IsNullOrEmpty(_lastNetworkSummary) ? _lastNetworkSummary : HyperConnectLocator.GetLocalNetworkSummary();
+            string baseInfo = string.IsNullOrEmpty(net) ? svc : (svc + " · " + net);
+            if (!string.IsNullOrEmpty(_lastErrorHint))
+                return "最近异常：" + _lastErrorHint;
+            return baseInfo;
         }
 
         private void UpdateTrayTooltip()
@@ -3727,7 +4482,9 @@ namespace MiHyperConnectLite
                 string text = Program.AppTitle;
                 if (_conflictActive) text += "（已避让小米电脑管家）";
                 else if (_wasHyperRunning) text += "（原版运行中）";
-                else text += "（文件互传+剪贴板）";
+                else if (!_lastCoreServiceOk) text += "（系统服务异常）";
+                else if (_pipeHost != null && _pipeHost.IsConnected) text += "（已就绪 · 互传+剪贴板）";
+                else text += "（正在连接引擎...）";
                 if (text.Length > 63) text = text.Substring(0, 63);
                 _trayIcon.Text = text;
             }
@@ -3742,6 +4499,9 @@ namespace MiHyperConnectLite
 
             var mAccount = new ToolStripMenuItem("账号与运行状态...");
             mAccount.Click += (s, e) => _loginForm.ShowAndRefresh();
+
+            var mSavePath = new ToolStripMenuItem("自定义文件存储路径...");
+            mSavePath.Click += (s, e) => _loginForm.ShowSavePathStage();
 
             var mOfficial = new ToolStripMenuItem("打开原版小米互联服务");
             mOfficial.Click += (s, e) => LaunchOfficialHyperConnect();
@@ -3774,6 +4534,7 @@ namespace MiHyperConnectLite
             mExit.Click += (s, e) => ExitDaemon();
 
             menu.Items.Add(mAccount);
+            menu.Items.Add(mSavePath);
             menu.Items.Add(mOfficial);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(mLog);
@@ -4176,25 +4937,51 @@ namespace MiHyperConnectLite
             }
         }
 
-        private void EnsureContinuityConnectedAsync(bool restartIfUnconnected)
+        private void EnsureContinuityConnectedAsync(bool restartIfUnconnected, bool forceRestart = false)
         {
             if (_exiting || _conflictActive || _wasHyperRunning) return;
+            if (!forceRestart && DateTime.UtcNow < _continuityNextRetryUtc) return;
             if (Interlocked.CompareExchange(ref _startingContinuity, 1, 0) != 0) return;
 
             Task.Run(async () =>
             {
                 try
                 {
+                    bool servicesOk;
+                    string svcMsg = HyperConnectLocator.CheckCoreServices(out servicesOk);
+                    if (servicesOk != _lastCoreServiceOk)
+                    {
+                        _lastCoreServiceOk = servicesOk;
+                        WriteLog("Core services status changed: " + svcMsg);
+                        _uiCtx.Post(_ => UpdateTrayTooltip(), null);
+                    }
+                    if (!servicesOk)
+                    {
+                        _continuityNextRetryUtc = DateTime.UtcNow.AddSeconds(15);
+                        return;
+                    }
+
                     var procs = Process.GetProcessesByName("MiPcContinuity");
                     int procCount = procs.Length;
                     foreach (var pr in procs) { try { pr.Dispose(); } catch { } }
 
-                    if (procCount > 0 && !_pipeHost.IsConnected && restartIfUnconnected && (DateTime.UtcNow - _lastContinuityStart).TotalSeconds > 15)
+                    DateTime now = DateTime.UtcNow;
+                    bool staleOrphan = procCount > 0 && !_pipeHost.IsConnected &&
+                        ((now - _lastContinuityStart).TotalSeconds > 18 ||
+                         (_lastDisconnectUtc > DateTime.MinValue && (now - _lastDisconnectUtc).TotalSeconds > 18));
+
+                    if (forceRestart || (procCount > 0 && !_pipeHost.IsConnected && ((restartIfUnconnected && (now - _lastContinuityStart).TotalSeconds > 10) || staleOrphan)))
                     {
-                        WriteLog("Restarting MiPcContinuity.exe to bind immediately to PipeHost.");
+                        WriteLog(forceRestart
+                            ? "Restarting MiPcContinuity.exe to apply updated settings."
+                            : "Restarting unconnected MiPcContinuity.exe to bind cleanly to PipeHost.");
                         KillStandaloneContinuity();
-                        await Task.Delay(400);
-                        procCount = 0;
+                        for (int w = 0; w < 25; w++)
+                        {
+                            if (!IsProcessRunning("MiPcContinuity")) break;
+                            await Task.Delay(100);
+                        }
+                        procCount = IsProcessRunning("MiPcContinuity") ? 1 : 0;
                     }
 
                     if (procCount == 0 && !_exiting && !_wasHyperRunning && !_conflictActive)
@@ -4215,17 +5002,22 @@ namespace MiHyperConnectLite
                             using (var p = Process.Start(psi))
                             {
                                 _lastContinuityStart = DateTime.UtcNow;
-                                WriteLog(string.Format("Started MiPcContinuity.exe with PipeHost (PID={0})", p != null ? p.Id : -1));
+                                _continuityRetryCount = Math.Min(_continuityRetryCount + 1, 5);
+                                int backoffSec = Math.Min(60, 5 * (1 << Math.Max(0, _continuityRetryCount - 1)));
+                                _continuityNextRetryUtc = _lastContinuityStart.AddSeconds(forceRestart ? 5 : backoffSec);
+                                WriteLog(string.Format("Started MiPcContinuity.exe with PipeHost (PID={0}, attempt={1})", p != null ? p.Id : -1, _continuityRetryCount));
                             }
                         }
                         else
                         {
+                            _continuityNextRetryUtc = DateTime.UtcNow.AddSeconds(30);
                             WriteLog("ERROR: MiPcContinuity.exe not found on this machine.");
                         }
                     }
                 }
                 catch (Exception ex)
                 {
+                    _continuityNextRetryUtc = DateTime.UtcNow.AddSeconds(10);
                     WriteLog("ERROR starting MiPcContinuity.exe: " + ex.Message);
                 }
                 finally
@@ -4302,19 +5094,28 @@ namespace MiHyperConnectLite
 
         private async void HandlePipeConnectionChanged(bool connected)
         {
+            int myGen = Interlocked.Increment(ref _pipeConnGen);
             try
             {
                 WriteLog("PipeHost connection state: " + connected);
                 if (_exiting) return;
                 if (!connected)
                 {
+                    _lastDisconnectUtc = DateTime.UtcNow;
                     _confirmForm.DismissActive();
+                    UpdateTrayTooltip();
                     return;
                 }
+
+                _continuityRetryCount = 0;
+                _continuityNextRetryUtc = DateTime.MinValue;
+                _lastDisconnectUtc = DateTime.MinValue;
+                UpdateTrayTooltip();
 
                 // 1. 若用户此前已在轻量版显式确认隐私政策，重连时同步启用底层运行时
                 if (_state.PrivacyAcceptedInLite)
                 {
+                    if (_exiting || myGen != _pipeConnGen || !_pipeHost.IsConnected) return;
                     try
                     {
                         await _pipeHost.CallRpcAsync("interconnect.acceptPrivacyConsent", new Dictionary<string, object>
@@ -4331,12 +5132,14 @@ namespace MiHyperConnectLite
                 }
 
                 // 2. 若本机保存有 DPAPI 加密的小米账号，重连时自动同步至底层引擎
+                if (_exiting || myGen != _pipeConnGen || !_pipeHost.IsConnected) return;
                 if (_savedAccount != null && _savedAccount.IsValid)
                 {
                     await SyncSavedAccountToPipeAsync();
                 }
 
                 // 3. 开启跨设备剪贴板同步
+                if (_exiting || myGen != _pipeConnGen || !_pipeHost.IsConnected) return;
                 try
                 {
                     var clipRes = await _pipeHost.CallRpcAsync("interconnect.setFeatureSetting", new Dictionary<string, object>
@@ -4351,22 +5154,62 @@ namespace MiHyperConnectLite
                     WriteLog("RPC setFeatureSetting(crossDeviceClipboardEnabled) warning: " + ex.Message);
                 }
 
-                // 4. 缓存原生接收目录
+                // 4. 同步自定义接收目录（若已配置），并缓存原生接收目录（兼容 settings 嵌套结构）
+                if (_exiting || myGen != _pipeConnGen || !_pipeHost.IsConnected) return;
+                if (!string.IsNullOrWhiteSpace(_state.CustomReceiveDir))
+                {
+                    string norm, err;
+                    if (HyperConnectLocator.ValidateAndPrepareReceiveDir(_state.CustomReceiveDir, out norm, out err))
+                    {
+                        HyperConnectLocator.SetReceiveDirectoryInRegistry(norm);
+                        _cachedReceiveDir = norm;
+                        await PushReceiveDirToPipeAsync(norm);
+                    }
+                }
+
+                if (_exiting || myGen != _pipeConnGen || !_pipeHost.IsConnected) return;
                 try
                 {
                     var feat = await _pipeHost.CallRpcAsync("interconnect.getFeatureSettings", new Dictionary<string, object>(), 5000) as Dictionary<string, object>;
-                    if (feat != null)
+                    string dir = ExtractReceiveDirFromFeatureSettings(feat);
+                    if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
+                        _cachedReceiveDir = dir;
+                }
+                catch { }
+
+                // 5. 获取底层网络可用状态摘要（只读诊断，避免刚启动时误报未就绪）
+                if (_exiting || myGen != _pipeConnGen || !_pipeHost.IsConnected) return;
+                try
+                {
+                    var netRes = await _pipeHost.CallRpcAsync("interconnect.getNetworkStatus", new Dictionary<string, object>(), 4000) as Dictionary<string, object>;
+                    string localHint = HyperConnectLocator.GetLocalNetworkSummary();
+                    if (netRes != null)
                     {
-                        string dir = GetStr(feat, "fileTransferSaveDirectory", GetStr(feat, "downloadPath", ""));
-                        if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
-                            _cachedReceiveDir = dir;
+                        bool lanOk = ValueHelper.GetBool(netRes, "lanAvailable", false);
+                        bool wifiOk = ValueHelper.GetBool(netRes, "wifi", false);
+                        if (lanOk) _lastNetworkSummary = "局域网就绪（" + (string.IsNullOrEmpty(localHint) ? (wifiOk ? "Wi-Fi" : "以太网") : localHint) + "）";
+                        else if (!string.IsNullOrEmpty(localHint) && localHint != "未检测到局域网") _lastNetworkSummary = "网络：" + localHint;
+                        else _lastNetworkSummary = "未检测到可用局域网";
+                    }
+                    else if (!string.IsNullOrEmpty(localHint))
+                    {
+                        _lastNetworkSummary = "网络：" + localHint;
                     }
                 }
                 catch { }
 
-                // 5. 预热设备列表（不在每次重连时强行弹窗打扰用户）
+                // 6. 预热设备列表（不在每次重连时强行弹窗打扰用户）
+                if (_exiting || myGen != _pipeConnGen || !_pipeHost.IsConnected) return;
                 try { await FetchOnlineDevicesAsync(); } catch { }
 
+                if (_loginForm.Visible && myGen == _pipeConnGen)
+                {
+                    await _loginForm.RefreshStatusAsync();
+                }
+
+                // 7. 原生 MiPcContinuity 的 GetUserInfo/GetServiceToken 约需 1~2 秒异步返回，延迟补刷一次状态
+                await Task.Delay(1800);
+                if (_exiting || myGen != _pipeConnGen || !_pipeHost.IsConnected) return;
                 if (_loginForm.Visible)
                 {
                     await _loginForm.RefreshStatusAsync();
@@ -4376,6 +5219,84 @@ namespace MiHyperConnectLite
             {
                 WriteLog("HandlePipeConnectionChanged error: " + ex.Message);
             }
+        }
+
+        private static string ExtractReceiveDirFromFeatureSettings(Dictionary<string, object> feat)
+        {
+            if (feat == null) return "";
+            var nested = feat.ContainsKey("settings") ? feat["settings"] as Dictionary<string, object> : null;
+            if (nested != null)
+            {
+                string d1 = GetStr(nested, "fileTransferSaveDirectory", GetStr(nested, "downloadPath", ""));
+                if (!string.IsNullOrEmpty(d1)) return d1;
+            }
+            return GetStr(feat, "fileTransferSaveDirectory", GetStr(feat, "downloadPath", ""));
+        }
+
+        private async Task PushReceiveDirToPipeAsync(string normalizedDir)
+        {
+            if (!_pipeHost.IsConnected || string.IsNullOrEmpty(normalizedDir)) return;
+            foreach (var key in new[] { "fileTransferSaveDirectory", "downloadPath" })
+            {
+                try
+                {
+                    await _pipeHost.CallRpcAsync("interconnect.setFeatureSetting", new Dictionary<string, object>
+                    {
+                        { "key", key },
+                        { "value", normalizedDir }
+                    }, 5000);
+                }
+                catch (Exception ex)
+                {
+                    WriteLog("RPC setFeatureSetting(" + key + ") warning: " + ex.Message);
+                }
+            }
+        }
+
+        private async Task<string> ApplyReceiveDirectoryAsync(string rawPath, bool restartContinuity)
+        {
+            string normalized, err;
+            if (!HyperConnectLocator.ValidateAndPrepareReceiveDir(rawPath, out normalized, out err))
+                throw new Exception(err);
+
+            _state.CustomReceiveDir = normalized;
+            StateStore.Save(_state);
+            _cachedReceiveDir = normalized;
+            bool regOk = HyperConnectLocator.SetReceiveDirectoryInRegistry(normalized);
+            WriteLog(string.Format("Custom receive directory saved: {0} (regOk={1})", normalized, regOk));
+
+            if (_pipeHost.IsConnected)
+                await PushReceiveDirToPipeAsync(normalized);
+
+            if (restartContinuity && !_wasHyperRunning && !_conflictActive && !HasActiveTransfer())
+            {
+                int prevGen = Volatile.Read(ref _pipeConnGen);
+                _continuityNextRetryUtc = DateTime.MinValue;
+                EnsureContinuityConnectedAsync(true, true);
+                for (int i = 0; i < 32; i++)
+                {
+                    await Task.Delay(250);
+                    if (_pipeHost.IsConnected && Volatile.Read(ref _pipeConnGen) > prevGen) break;
+                }
+                if (_pipeHost.IsConnected && Volatile.Read(ref _pipeConnGen) > prevGen)
+                {
+                    try
+                    {
+                        var feat = await _pipeHost.CallRpcAsync("interconnect.getFeatureSettings", new Dictionary<string, object>(), 4000) as Dictionary<string, object>;
+                        string actual = ExtractReceiveDirFromFeatureSettings(feat);
+                        if (!string.IsNullOrEmpty(actual)) _cachedReceiveDir = actual;
+                    }
+                    catch { }
+                    return "已保存并重启底层引擎，新接收路径已生效。";
+                }
+                return "已保存新路径，底层引擎正在重连中...";
+            }
+
+            if (HasActiveTransfer())
+                return "已保存并通知引擎；因当前正在传输，建议传输完成后再重启生效。";
+            if (_wasHyperRunning)
+                return "已保存路径；原版小米互联运行中，切回轻量版后自动生效。";
+            return "已保存新接收路径并写入注册表。";
         }
 
         private async Task<string> AcceptPrivacyConsentAsync()
@@ -4433,6 +5354,20 @@ namespace MiHyperConnectLite
 
             var res = await _pipeHost.CallRpcAsync("interconnect.getAccountStatus", new Dictionary<string, object>(), 5000) as Dictionary<string, object>;
             var info = ParseAccountInfo(res);
+
+            // 原生刚启动时 GetUserInfo/GetServiceToken 仍在异步加载，最多短暂等待 2.5s 避免误判未登录
+            int waitTries = 0;
+            while (!info.LoggedIn && (_savedAccount == null || !_savedAccount.IsValid) &&
+                   waitTries < 5 && _pipeHost.IsConnected &&
+                   (DateTime.UtcNow - _lastContinuityStart).TotalSeconds < 5.0)
+            {
+                waitTries++;
+                await Task.Delay(500);
+                if (!_pipeHost.IsConnected) break;
+                res = await _pipeHost.CallRpcAsync("interconnect.getAccountStatus", new Dictionary<string, object>(), 5000) as Dictionary<string, object>;
+                info = ParseAccountInfo(res);
+            }
+
             WriteLog(string.Format("AccountStatus check: loggedIn={0}, tokenAvailable={1}, hasUserId={2}, hasSavedDpapi={3}",
                 info.LoggedIn, info.TokenAvailable, !string.IsNullOrEmpty(info.UserId), _savedAccount != null && _savedAccount.IsValid));
 
@@ -4615,20 +5550,37 @@ namespace MiHyperConnectLite
             }
         }
 
-        private void ShowTransientError(string msg, string devName, string fileName)
+        private void ShowTransientError(string msg, string devName, string fileName, string direction = "send", string errorCode = "")
         {
+            _lastTransferFailToastUtc = DateTime.UtcNow;
             string opId = "err-" + Guid.NewGuid().ToString("N").Substring(0, 8);
             _transfers[opId] = new TransferItem
             {
                 OperationId = opId,
-                Direction = "send",
+                Direction = string.IsNullOrEmpty(direction) ? "send" : direction,
                 DeviceName = devName,
-                FileName = fileName + " (" + msg + ")",
+                FileName = fileName,
+                ErrorCode = errorCode,
+                ErrorMessage = msg,
                 Status = "failed",
                 FinishedAt = DateTime.UtcNow,
                 LastUpdate = DateTime.UtcNow
             };
             MarkPopupDirty(true);
+        }
+
+        private string FormatTransferConnectError(string errCode, string errInfo, string direction, string peerType)
+        {
+            string peerLabel = peerType == "pad" ? "平板" : (peerType == "phone" ? "手机" : "对端设备");
+            string avHint = HyperConnectLocator.DetectSecuritySoftwareHint();
+            if (errCode == "1000000")
+            {
+                string extra = !string.IsNullOrEmpty(avHint) ? ("，以及 " + avHint + " / 防火墙是否拦截 MiPcContinuity 入站") : "，以及防火墙/杀毒软件是否放行 MiPcContinuity";
+                return string.Format("与{0}建立数据通道超时 (1000000)：请确认双方同一局域网、对端亮屏解锁{1}", peerLabel, extra);
+            }
+            string detail = !string.IsNullOrEmpty(errInfo) && errInfo != "unknown" ? errInfo : "连接失败";
+            if (!string.IsNullOrEmpty(errCode)) detail += " (" + errCode + ")";
+            return (direction == "receive" ? "接收" : "发送") + detail;
         }
 
         private async void HandleCancelTransfer(TransferItem item)
@@ -4753,6 +5705,19 @@ namespace MiHyperConnectLite
                 {
                     item.FinishedAt = now;
                     _confirmForm.DismissIfMatches(opId);
+                    if (st == "completed")
+                    {
+                        _lastErrorHint = "";
+                    }
+                    else if (st == "failed")
+                    {
+                        string ec = GetStr(p, "errorCode", "");
+                        string em = GetStr(p, "errorMessage", GetStr(p, "reason", GetStr(p, "error", "")));
+                        if (!string.IsNullOrEmpty(ec)) item.ErrorCode = ec;
+                        if (!string.IsNullOrEmpty(em)) item.ErrorMessage = em;
+                        _lastTransferFailToastUtc = now;
+                        if (!string.IsNullOrEmpty(em)) _lastErrorHint = em;
+                    }
                 }
                 else if (st == "running")
                 {
@@ -4760,6 +5725,57 @@ namespace MiHyperConnectLite
                 }
 
                 MarkPopupDirty(newTerminal);
+            }
+            else if (topic == "interconnect.analytics.transferConnectResult")
+            {
+                bool ok = ValueHelper.GetBool(p, "success", true);
+                if (!ok)
+                {
+                    string dir = GetStr(p, "direction", "receive");
+                    string peerType = GetStr(p, "peerType", "");
+                    string ec = GetStr(p, "errorCode", "");
+                    string ei = GetStr(p, "errorInformation", "");
+                    string msg = FormatTransferConnectError(ec, ei, dir, peerType);
+                    WriteLog(string.Format("Transfer connect failed: dir={0}, peer={1}, code={2}, info={3}", dir, peerType, ec, ei));
+                    _lastErrorHint = (ec == "1000000") ? "最近连接超时(1000000)，请查局域网/亮屏/防火墙" : msg;
+                    if ((DateTime.UtcNow - _lastTransferFailToastUtc).TotalSeconds >= 2.0)
+                    {
+                        string peerLabel = peerType == "pad" ? "平板" : (peerType == "phone" ? "手机" : "附近设备");
+                        ShowTransientError(msg, peerLabel, dir == "receive" ? "接收文件连接失败" : "发送文件连接失败", dir, ec);
+                    }
+                }
+            }
+            else if (topic == "interconnect.analytics.transferResult")
+            {
+                bool ok = ValueHelper.GetBool(p, "success", true);
+                string st = GetStr(p, "status", "");
+                if (!ok || string.Equals(st, "failed", StringComparison.OrdinalIgnoreCase))
+                {
+                    string ec = GetStr(p, "errorCode", "");
+                    string ei = GetStr(p, "errorInformation", GetStr(p, "errorMessage", GetStr(p, "reason", "")));
+                    string dir = GetStr(p, "direction", "receive");
+                    WriteLog(string.Format("Transfer result failed: dir={0}, code={1}, info={2}", dir, ec, ei));
+                    if ((DateTime.UtcNow - _lastTransferFailToastUtc).TotalSeconds >= 2.0)
+                    {
+                        string msg = !string.IsNullOrEmpty(ei) ? ei : ("传输未完成" + (!string.IsNullOrEmpty(ec) ? " (" + ec + ")" : ""));
+                        _lastErrorHint = msg;
+                        ShowTransientError(msg, "小米设备", dir == "receive" ? "文件接收失败" : "文件发送失败", dir, ec);
+                    }
+                }
+            }
+            else if (topic == "interconnect.nativeError")
+            {
+                string msg = GetStr(p, "message", GetStr(p, "error", "底层互联组件报告异常"));
+                WriteLog("Native error event: " + msg);
+                _lastErrorHint = msg;
+                ShowTransientError(msg, "底层引擎", "互传服务异常", "receive", GetStr(p, "code", ""));
+            }
+            else if (topic == "interconnect.permissionRequired")
+            {
+                string perm = GetStr(p, "permission", GetStr(p, "message", "需要系统权限"));
+                WriteLog("Permission required event: " + perm);
+                _lastErrorHint = "权限提示：" + perm;
+                ShowTransientError("请检查权限或隐私授权：" + perm, "系统提示", "需要授权", "receive", "");
             }
             else if (topic == "interconnect.sendFileListConfirmed")
             {
@@ -4841,7 +5857,8 @@ namespace MiHyperConnectLite
                 }
                 else if ((it.Status == "failed" || it.Status == "cancelled" || it.Status == "rejected") && it.FinishedAt.HasValue)
                 {
-                    if ((now - it.FinishedAt.Value).TotalSeconds >= 2.5)
+                    double el = (now - it.FinishedAt.Value).TotalSeconds;
+                    if ((!mouseOver && el >= 7.0) || el >= 16.0)
                     {
                         TransferItem dummy;
                         if (_transfers.TryRemove(kv.Key, out dummy)) removedAny = true;

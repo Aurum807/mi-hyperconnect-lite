@@ -2,6 +2,28 @@
 
 本项目遵循语义化版本规范，记录每个版本的修复、改进与兼容性说明。
 
+## [v1.3.0] - 2026-12-19
+
+### 新增特性
+- **自定义文件存储路径界面（双阶段页面流转）**：
+  - 在第一页面（账号与运行状态页）显示当前接收文件保存位置，并新增 **「自定义文件存储路径 →」** 按钮；点击后会关闭第一页面，平滑切换进入独立的浅色「自定义文件存储路径」设置阶段（同时支持托盘菜单「自定义文件存储路径...」直达及 `Esc` /「← 返回第一页」）。
+  - 提供当前生效路径与磁盘可用空间展示、手动输入 + 系统文件夹浏览（`FolderBrowserDialog`）、快捷位置预设（`D:\小米互联服务`、`下载\接收`、`桌面`、`下载目录`）、目录创建与写入权限实时探针校验，以及一键打开当前目录。
+  - 保存时同时写入 `state.json`、`HKCU\SOFTWARE\MI\AIoT\MiDrop\download_path` 注册表项并同步调用官方 `interconnect.setFeatureSetting`（`fileTransferSaveDirectory` 与 `downloadPath`）；默认勾选保存后自动平滑重启底层 `MiPcContinuity.exe`（若无传输在进行）并校验回读，确保与原版小米互联共享且立即生效。
+- **互传连接失败可见性与排障提示**：
+  - 新增监听 `interconnect.analytics.transferConnectResult`、`interconnect.analytics.transferResult`、`interconnect.nativeError` 与 `interconnect.permissionRequired` 事件；当手机/平板建连失败（如 Lyra 数据通道握手超时 `errorCode=1000000`）时，不再静默无提示，而是弹出加高换行、清晰可读的浅色失败卡片（延长展示至 7 秒，悬停可达 16 秒）。
+  - 针对 `1000000` 超时自动给出具体排查建议（同局域网、对端亮屏解锁，以及本机运行中的杀毒软件/防火墙如卡巴斯基、火绒等是否拦截 `MiPcContinuity.exe` 入站端口）。
+  - 新增只读网络摘要（`interconnect.getNetworkStatus` + 本机网卡状态），在状态页与 `install.ps1` 安装时对「公用网络」给出温和排查提醒（不擅自修改防火墙或安全软件）。
+
+### 稳定性加固（独立于原版主程序运行）
+- **后台看门狗与指数退避重连**：`EnsureContinuityConnectedAsync` 自动检测 `micont_service` / `MiPcContinuityService` 健康状态（服务停止时不再空转重启）；对未连接的孤立 `MiPcContinuity.exe`（>18 秒）执行温和重启，重启前轮询等待旧进程彻底退出（最长 2.5 秒），并采用 5s→10s→20s→40s→60s 指数退避，连接成功后清零。
+- **管道重连并发防护与状态恢复**：为 `HandlePipeConnectionChanged` 增加代际号 `_pipeConnGen` 防止断线重连竞态；每次重连自动恢复隐私同意、账号同步、跨设备剪贴板与自定义接收路径；兼容解析 `getFeatureSettings` 的嵌套 `settings` 对象结构；为 `InterconnectPipeHost` 补充握手异常与 `ObjectDisposedException` 防护。
+- **修复「重试连接」按钮逻辑缺陷**：修正 `AccountLoginForm` 在底层未连接状态下点击「重试连接」却误打开扫码登录页的问题，改为真实触发后台重连并刷新状态。
+- **修复刚启动时账号状态误报未登录**：原生 `MiPcContinuity.exe` 启动后约需 1~2 秒异步完成 `GetUserInfo`，现自动短暂等待重试并在握手后补刷一次状态，消除首屏闪烁。
+- **原子状态持久化**：`StateStore.Save` 改用临时文件 `.tmp` + `File.Replace` 原子写入，防止异常退出导致 `state.json` 损坏。
+- **托盘状态细化**：系统托盘悬停提示实时反映「已就绪 / 正在连接引擎 / 系统服务异常 / 原版运行中 / 已避让管家」。
+
+---
+
 ## [v1.2.0] - 2026-12-19
 
 ### 新增特性
