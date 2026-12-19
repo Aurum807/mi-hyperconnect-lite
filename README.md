@@ -21,7 +21,7 @@
 
 <p align="center">
   <img alt="Windows 10/11" src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D4?logo=windows&logoColor=white">
-  <img alt="RAM ~90MB" src="https://img.shields.io/badge/RAM-~90%20MB%20(-600%20MB)-16A34A">
+  <img alt="RAM ~90MB" src="https://img.shields.io/badge/RAM-~90%20MB%20(%E2%88%92600%20MB)-16A34A">
   <img alt="Zero Dependencies" src="https://img.shields.io/badge/Dependencies-Zero%20(.NET%204.x)-2563EB">
   <img alt="Release v1.4.1" src="https://img.shields.io/badge/Release-v1.4.1-6366F1">
   <img alt="MIT License" src="https://img.shields.io/badge/License-MIT-0EA5E9">
