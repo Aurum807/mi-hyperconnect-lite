@@ -29,8 +29,8 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("Aurum807")]
 [assembly: AssemblyProduct("小米互联轻量版 (Mi HyperConnect Lite)")]
 [assembly: AssemblyCopyright("Copyright © 2026 Aurum807 (MIT License)")]
-[assembly: AssemblyVersion("1.3.0.0")]
-[assembly: AssemblyFileVersion("1.3.0.0")]
+[assembly: AssemblyVersion("1.3.1.0")]
+[assembly: AssemblyFileVersion("1.3.1.0")]
 
 namespace MiHyperConnectLite
 {
@@ -58,7 +58,7 @@ namespace MiHyperConnectLite
     static class Program
     {
         public const string AppTitle = "小米互联轻量版";
-        public const string AppVersion = "1.3.0";
+        public const string AppVersion = "1.3.1";
         public const string SendQueuePipeName = "MiHyperConnectLite_SendQueue_v1";
         public const string YieldEventName = "Local\\MiHyperConnectLite_YieldEvent_v1";
         public const string ShowLoginEventName = "Local\\MiHyperConnectLite_ShowLogin_v1";
@@ -3701,7 +3701,7 @@ namespace MiHyperConnectLite
                 var it = visibleItems[i];
                 bool hasLongErr = (it.Status == "failed" || it.Status == "rejected" || it.Status == "cancelled") &&
                                   !string.IsNullOrEmpty(it.ErrorMessage);
-                rowHeights[i] = hasLongErr ? S(104) : S(80);
+                rowHeights[i] = hasLongErr ? S(112) : S(80);
                 totalH += rowHeights[i];
             }
             if (Height != totalH)
@@ -3793,7 +3793,7 @@ namespace MiHyperConnectLite
                     ForeColor = hasLongErr ? Color.FromArgb(180, 35, 24) : Color.FromArgb(100, 108, 120),
                     Font = _fontDetail,
                     Location = new Point(S(10), S(45)),
-                    Size = hasLongErr ? new Size(row.Width - S(20), S(46)) : new Size(row.Width - S(104), S(20)),
+                    Size = hasLongErr ? new Size(row.Width - S(20), S(54)) : new Size(row.Width - S(104), S(20)),
                     AutoEllipsis = true,
                     UseCompatibleTextRendering = false
                 };
@@ -5571,12 +5571,13 @@ namespace MiHyperConnectLite
 
         private string FormatTransferConnectError(string errCode, string errInfo, string direction, string peerType)
         {
-            string peerLabel = peerType == "pad" ? "平板" : (peerType == "phone" ? "手机" : "对端设备");
             string avHint = HyperConnectLocator.DetectSecuritySoftwareHint();
             if (errCode == "1000000")
             {
-                string extra = !string.IsNullOrEmpty(avHint) ? ("，以及 " + avHint + " / 防火墙是否拦截 MiPcContinuity 入站") : "，以及防火墙/杀毒软件是否放行 MiPcContinuity";
-                return string.Format("与{0}建立数据通道超时 (1000000)：请确认双方同一局域网、对端亮屏解锁{1}", peerLabel, extra);
+                string line1 = "建连超时(1000000)：请查对端代理/VPN 是否绕过局域网、同网且亮屏";
+                if (!string.IsNullOrEmpty(avHint))
+                    return line1 + "\r\n若仍失败，请查 " + avHint + " / 防火墙是否放行入站";
+                return line1;
             }
             string detail = !string.IsNullOrEmpty(errInfo) && errInfo != "unknown" ? errInfo : "连接失败";
             if (!string.IsNullOrEmpty(errCode)) detail += " (" + errCode + ")";
@@ -5737,7 +5738,7 @@ namespace MiHyperConnectLite
                     string ei = GetStr(p, "errorInformation", "");
                     string msg = FormatTransferConnectError(ec, ei, dir, peerType);
                     WriteLog(string.Format("Transfer connect failed: dir={0}, peer={1}, code={2}, info={3}", dir, peerType, ec, ei));
-                    _lastErrorHint = (ec == "1000000") ? "最近连接超时(1000000)，请查局域网/亮屏/防火墙" : msg;
+                    _lastErrorHint = (ec == "1000000") ? "最近建连超时(1000000)，请查对端代理/VPN绕过局域网" : msg;
                     if ((DateTime.UtcNow - _lastTransferFailToastUtc).TotalSeconds >= 2.0)
                     {
                         string peerLabel = peerType == "pad" ? "平板" : (peerType == "phone" ? "手机" : "附近设备");

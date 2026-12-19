@@ -29,7 +29,7 @@
 ### 方式一：直接下载 Release 一键包（无需配置环境）
 
 1. 确保电脑已安装官方 **小米互联服务**（Windows 版 `2.0.x`）。
-2. 前往 [**GitHub Releases**](https://github.com/Aurum807/mi-hyperconnect-lite/releases/latest) 下载最新的 `MiHyperConnectLite-v1.3.0-win64.zip`（完整变更见 [CHANGELOG.md](CHANGELOG.md)）。
+2. 前往 [**GitHub Releases**](https://github.com/Aurum807/mi-hyperconnect-lite/releases/latest) 下载最新的 `MiHyperConnectLite-v1.3.1-win64.zip`（完整变更见 [CHANGELOG.md](CHANGELOG.md)）。
 3. **解除锁定并完整解压**：下载后若 Windows 提示「已保护你的电脑 / SmartScreen」，可先对 `.zip` 文件 **右键 → 属性 → 勾选底部「解除锁定」→ 确定**（或直接点击弹窗「更多信息 → 仍要运行」），再完整解压到固定目录（例如 `D:\Tools\MiHyperConnectLite`，切勿在压缩包预览窗口内直接运行）。
 4. 双击运行 **`一键安装.bat`**。
 5. 安装完成后会自动打开浅色「账号与运行状态」界面：
@@ -73,10 +73,11 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1
 
 - **Windows 弹出「已保护你的电脑 / Microsoft Defender SmartScreen」**：由于本项目为个人开源软件、暂未购买付费代码签名证书，浏览器下载的压缩包带网络标记（`Zone.Identifier`）会触发系统默认提示。你可以：对 `.zip` 右键属性勾选「解除锁定」后再解压，或点击「更多信息 → 仍要运行」；也可选择上方「方式二」在本机用 `scripts\build.ps1` 直接编译（无网络标记）。每个 Release 均附带 **SHA256** 校验值供核对。
 - **平板或手机发文件到电脑失败 / 提示连接超时 (`1000000`)**：
-  1. 确认电脑与平板/手机处于同一局域网（同一路由器，关闭访客网络或 AP 隔离），且传输建立期间对端保持**亮屏解锁**。
-  2. 检查 Windows 网络类型：若当前以太网/Wi-Fi 为「公用网络」，建议在 Windows 设置中改为「专用网络」。
-  3. 若安装有 **卡巴斯基、火绒、360** 等第三方杀毒软件/防火墙，请确认其未拦截 `MiPcContinuity.exe` 的入站 TCP 高位端口（传输数据通道需要接收对端主动回连）。
-  4. 可在托盘菜单点击「查看运行日志」或检查 `C:\ProgramData\MI\AIoT\Log\smart_share_log.txt` 获取详细信息。
+  1. **首要检查对端代理 / VPN**：若手机或平板开启了代理/VPN，请开启 **「绕过局域网」**（对 `192.168.0.0/16` 直连），并将 **小米互传**（`com.miui.mishare.connectivity`）、**互联互通服务**（`com.xiaomi.mi_connect_service`）、**跨屏协同**（`com.xiaomi.mirror`）加入分应用绕过；可先临时断开代理测试确认。
+  2. 确认电脑与平板/手机处于同一局域网（同一路由器，关闭访客网络或 AP 隔离），且传输建立期间对端保持**亮屏解锁**。
+  3. 检查 Windows 网络类型：若当前以太网/Wi-Fi 为「公用网络」，建议在 Windows 设置中改为「专用网络」。
+  4. 若安装有 **卡巴斯基、火绒、360** 等第三方杀毒软件/防火墙，请确认其未拦截 `MiPcContinuity.exe` 的入站 TCP 高位端口（传输数据通道需要接收对端主动回连）。
+  5. 可在托盘菜单点击「查看运行日志」或检查 `C:\ProgramData\MI\AIoT\Log\smart_share_log.txt` 获取详细信息。
 - **提示未检测到官方底层组件 / 服务异常**：请确认已安装官方小米互联服务并至少打开过一次，检查系统服务 `micont_service` 与 `MiPcContinuityService` 是否正在运行。
 - **安装了小米电脑管家**：若检测到小米电脑管家正在运行或已启用互联接管标记，轻量版会自动避让以免争用通道；退出或卸载管家后会自动恢复。
 - **Win11 右键找不到「用小米互联发送」**：与原版一样位于第二层右键菜单（点击「显示更多选项」），也可直接使用「发送到 → 小米互联发送」。
