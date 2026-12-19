@@ -27,6 +27,10 @@
   <img alt="MIT License" src="https://img.shields.io/badge/License-MIT-0EA5E9">
 </p>
 
+<p align="center">
+  <b>反馈与建议</b>：使用过程中有任何问题、Bug 反馈或功能建议，欢迎发邮件至 <a href="mailto:lizijin542@gmail.com"><b>lizijin542@gmail.com</b></a>，或在 GitHub 提交 Issue。
+</p>
+
 > [!NOTE]
 > **官方来源与签名说明**：本项目仅通过 [GitHub Releases](https://github.com/Aurum807/mi-hyperconnect-lite/releases) 发布，无任何第三方下载站。由于为个人开源项目、暂未购买付费代码签名证书，浏览器下载的压缩包可能会触发 Windows SmartScreen 提示；下载后可右键 `.zip` 属性勾选「解除锁定」或点击「更多信息 → 仍要运行」，每个 Release 均附带 **SHA256** 校验值供核对，也可直接运行 `scripts\build.ps1` 本机零依赖编译。
 
