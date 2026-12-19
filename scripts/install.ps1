@@ -112,7 +112,7 @@ function Find-HyperConnectInstall {
     return $null
 }
 
-Write-Host '=== 小米互联轻量版 v1.3.2 一键安装 ===' -ForegroundColor Cyan
+Write-Host '=== 小米互联轻量版 v1.3.3 一键安装 ===' -ForegroundColor Cyan
 
 # 0. 检查是否在临时目录或压缩包预览目录中运行
 $sysTemp = [System.IO.Path]::GetFullPath([System.IO.Path]::GetTempPath()).TrimEnd('\') + '\'

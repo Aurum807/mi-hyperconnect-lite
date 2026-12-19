@@ -2,6 +2,18 @@
 
 本项目遵循语义化版本规范，记录每个版本的修复、改进与兼容性说明。
 
+## [v1.3.3] - 2026-12-19
+
+### 体验优化
+- **显示真实小米账号昵称与头像**：
+  - 针对原生 `interconnect.getAccountStatus` 不返回昵称与头像的限制，新增只读解析本机官方 `smart_share_log` 的 `[Account] GetUserInfo success` 字段（仅提取 `name` 与官方 HTTPS `icon`，不接触或记录任何 `token`），让已通过原版登录的用户也能直接看到真实昵称与圆形头像。
+  - 修复 `AccountLoginForm.UpdateAvatar` 只读本地缓存不主动下载的问题：当本地尚无缓存且头像地址为小米官方 HTTPS 域名（`.mi-img.com` / `.xiaomi.com` 等）时，自动异步下载缓存至 `%LOCALAPPDATA%\mi-hyperconnect-lite\icons\` 并即时刷新为圆形头像；未加载完成前显示昵称首字圆标。
+- **新增「开机自动启动」与「在系统托盘显示图标」开关**：
+  - 在启动页与「自定义文件存储路径」窗口中均同步提供 **开机自动启动（默认开启）** 与 **在系统托盘显示图标（默认开启）** 两个实时开关；
+  - 隐藏托盘图标后仍可通过双击 `MiHyperConnectLite.exe` 或 `打开登录界面.bat` 随时唤起窗口；关闭开机自启会同时清理 `HKCU\Run` 与计划任务 `MiHyperConnectLite`。
+
+---
+
 ## [v1.3.2] - 2026-12-19
 
 ### 修复与交互改进

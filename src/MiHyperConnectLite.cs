@@ -29,8 +29,8 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("Aurum807")]
 [assembly: AssemblyProduct("小米互联轻量版 (Mi HyperConnect Lite)")]
 [assembly: AssemblyCopyright("Copyright © 2026 Aurum807 (MIT License)")]
-[assembly: AssemblyVersion("1.3.2.0")]
-[assembly: AssemblyFileVersion("1.3.2.0")]
+[assembly: AssemblyVersion("1.3.3.0")]
+[assembly: AssemblyFileVersion("1.3.3.0")]
 
 namespace MiHyperConnectLite
 {
@@ -65,7 +65,7 @@ namespace MiHyperConnectLite
     static class Program
     {
         public const string AppTitle = "小米互联轻量版";
-        public const string AppVersion = "1.3.2";
+        public const string AppVersion = "1.3.3";
         public const string SendQueuePipeName = "MiHyperConnectLite_SendQueue_v1";
         public const string YieldEventName = "Local\\MiHyperConnectLite_YieldEvent_v1";
         public const string ShowLoginEventName = "Local\\MiHyperConnectLite_ShowLogin_v1";
@@ -521,6 +521,73 @@ namespace MiHyperConnectLite
             return found.Count > 0 ? string.Join("/", found) : "";
         }
 
+        public static bool IsAllowedXiaomiAvatarUrl(string url)
+        {
+            if (string.IsNullOrWhiteSpace(url)) return false;
+            Uri uri;
+            if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out uri)) return false;
+            if (!string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase)) return false;
+            string host = (uri.Host ?? "").ToLowerInvariant();
+            return host.EndsWith(".mi-img.com", StringComparison.Ordinal) ||
+                   host.EndsWith(".xiaomi.com", StringComparison.Ordinal) ||
+                   host.EndsWith(".xiaomi.net", StringComparison.Ordinal) ||
+                   host.EndsWith(".mi.com", StringComparison.Ordinal);
+        }
+
+        private static readonly Regex RxNativeUserInfo = new Regex(
+            @"\[Account\]\s+GetUserInfo\s+success\b.*?\bname:\s*([^,\r\n]*),\s*icon:\s*([^,\r\n]*)",
+            RegexOptions.Compiled);
+
+        public static bool ReadNativeAccountProfile(out string displayName, out string avatarUrl)
+        {
+            displayName = "";
+            avatarUrl = "";
+            string[] files = new[]
+            {
+                @"C:\ProgramData\MI\AIoT\Log\smart_share_log.txt",
+                @"C:\ProgramData\MI\AIoT\Log\smart_share_log_1.txt"
+            };
+            foreach (var file in files)
+            {
+                if (!File.Exists(file)) continue;
+                try
+                {
+                    var lines = new List<string>();
+                    using (var fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                    {
+                        const long maxTail = 512L * 1024L;
+                        if (fs.Length > maxTail) fs.Seek(fs.Length - maxTail, SeekOrigin.Begin);
+                        using (var sr = new StreamReader(fs, Encoding.UTF8, true, 4096, true))
+                        {
+                            string line;
+                            while ((line = sr.ReadLine()) != null)
+                            {
+                                if (line.IndexOf("[Account] GetUserInfo success", StringComparison.Ordinal) >= 0)
+                                    lines.Add(line);
+                            }
+                        }
+                    }
+                    for (int i = lines.Count - 1; i >= 0; i--)
+                    {
+                        var m = RxNativeUserInfo.Match(lines[i]);
+                        if (!m.Success) continue;
+                        string n = (m.Groups[1].Value ?? "").Trim();
+                        string u = (m.Groups[2].Value ?? "").Trim();
+                        if (string.Equals(n, "null", StringComparison.OrdinalIgnoreCase)) n = "";
+                        if (!IsAllowedXiaomiAvatarUrl(u)) u = "";
+                        if (!string.IsNullOrEmpty(n) || !string.IsNullOrEmpty(u))
+                        {
+                            displayName = n;
+                            avatarUrl = u;
+                            return true;
+                        }
+                    }
+                }
+                catch { }
+            }
+            return false;
+        }
+
         public static string GetLocalNetworkSummary()
         {
             try
@@ -646,12 +713,98 @@ namespace MiHyperConnectLite
         }
     }
 
+    static class AutoStartHelper
+    {
+        private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        private const string RunValueName = "MiHyperConnectLite";
+        private const string TaskName = "MiHyperConnectLite";
+
+        public static bool IsTaskRegistered()
+        {
+            try
+            {
+                var psi = new ProcessStartInfo
+                {
+                    FileName = "schtasks.exe",
+                    Arguments = "/Query /TN \"" + TaskName + "\"",
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+                using (var p = Process.Start(psi))
+                {
+                    if (p == null) return false;
+                    if (!p.WaitForExit(2500)) { try { p.Kill(); } catch { } return false; }
+                    return p.ExitCode == 0;
+                }
+            }
+            catch { return false; }
+        }
+
+        private static void DeleteScheduledTaskQuietly()
+        {
+            try
+            {
+                var psi = new ProcessStartInfo
+                {
+                    FileName = "schtasks.exe",
+                    Arguments = "/Delete /TN \"" + TaskName + "\" /F",
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+                using (var p = Process.Start(psi))
+                {
+                    if (p != null && !p.WaitForExit(2500)) { try { p.Kill(); } catch { } }
+                }
+            }
+            catch { }
+        }
+
+        public static bool SetEnabled(bool enable, string exePath)
+        {
+            try
+            {
+                if (enable)
+                {
+                    if (string.IsNullOrEmpty(exePath) || !File.Exists(exePath)) return false;
+                    // 若计划任务已存在，避免重复创建 Run 项
+                    if (IsTaskRegistered()) return true;
+                    using (var key = Registry.CurrentUser.CreateSubKey(RunKeyPath))
+                    {
+                        if (key == null) return false;
+                        key.SetValue(RunValueName, "\"" + exePath + "\"", RegistryValueKind.String);
+                    }
+                    return true;
+                }
+                else
+                {
+                    using (var key = Registry.CurrentUser.OpenSubKey(RunKeyPath, true))
+                    {
+                        if (key != null && key.GetValue(RunValueName) != null)
+                            key.DeleteValue(RunValueName, false);
+                    }
+                    DeleteScheduledTaskQuietly();
+                    return true;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+    }
+
     class AppState
     {
         public bool FirstRunPrompted = false;
         public bool PrivacyAcceptedInLite = false;
         public string DeviceId = "";
         public string CustomReceiveDir = "";
+        public bool AutoStartEnabled = true;
+        public bool ShowTrayIcon = true;
     }
 
     static class StateStore
@@ -1954,13 +2107,20 @@ namespace MiHyperConnectLite
         private readonly Func<string> _getCurrentReceiveDir;
         private readonly Action<string> _openSavePathStage;
         private readonly Action _requestReconnect;
+        private readonly Func<bool> _getAutoStart;
+        private readonly Action<bool> _setAutoStart;
+        private readonly Func<bool> _getShowTray;
+        private readonly Action<bool> _setShowTray;
         private readonly bool _initialPrivacyAccepted;
         private bool _allowClose = false;
         private bool _nativeRound = false;
         private bool _officialRunning = false;
         private bool _loggedIn = false;
         private bool _disconnected = false;
+        private bool _syncingPrefs = false;
         private int _refreshGen = 0;
+        private string _activeAvatarKey = "";
+        private string _downloadingAvatarKey = "";
         private CancellationTokenSource _qrCts;
         private DateTime _qrExpiresAtUtc = DateTime.MinValue;
         private readonly System.Windows.Forms.Timer _qrCountdownTimer;
@@ -1974,6 +2134,8 @@ namespace MiHyperConnectLite
         private readonly Label _lblServiceInfo;
         private readonly Label _lblEnvInfo;
         private readonly CheckBox _chkPrivacy;
+        private readonly CheckBox _chkAutoStart;
+        private readonly CheckBox _chkShowTray;
         private readonly Button _btnEnableEngine;
         private readonly Label _lblPathPreview;
         private readonly Button _btnOpenSavePath;
@@ -2040,7 +2202,11 @@ namespace MiHyperConnectLite
             Func<string> getEnvironmentSummary,
             Func<string> getCurrentReceiveDir,
             Action<string> openSavePathStage,
-            Action requestReconnect)
+            Action requestReconnect,
+            Func<bool> getAutoStart,
+            Action<bool> setAutoStart,
+            Func<bool> getShowTray,
+            Action<bool> setShowTray)
         {
             _localIconsDir = iconsDir;
             _deviceId = deviceId;
@@ -2056,6 +2222,10 @@ namespace MiHyperConnectLite
             _getCurrentReceiveDir = getCurrentReceiveDir;
             _openSavePathStage = openSavePathStage;
             _requestReconnect = requestReconnect;
+            _getAutoStart = getAutoStart;
+            _setAutoStart = setAutoStart;
+            _getShowTray = getShowTray;
+            _setShowTray = setShowTray;
             using (var g = Graphics.FromHwnd(IntPtr.Zero)) _dpi = g.DpiX / 96.0f;
 
             _fontTitle = new Font("Microsoft YaHei UI", 12f, FontStyle.Bold, GraphicsUnit.Point);
@@ -2075,7 +2245,7 @@ namespace MiHyperConnectLite
             ShowInTaskbar = true;
             Text = Program.AppTitle + " · 账号与状态";
             BackColor = Color.FromArgb(252, 253, 255);
-            Size = new Size(S(444), S(496));
+            Size = new Size(S(444), S(524));
             DoubleBuffered = true;
             KeyPreview = true;
             _ownedIcon = UiHelper.LoadAppIcon(iconsDir);
@@ -2121,7 +2291,7 @@ namespace MiHyperConnectLite
             _statusPanel = new Panel
             {
                 Location = new Point(0, S(68)),
-                Size = new Size(S(444), S(420)),
+                Size = new Size(S(444), S(448)),
                 BackColor = Color.Transparent
             };
 
@@ -2337,12 +2507,50 @@ namespace MiHyperConnectLite
             _btnOpenSavePath.Click += (s, e) => TransitionToSavePathWindow("");
             UiHelper.RoundControl(_btnOpenSavePath, S(8), Color.FromArgb(198, 214, 242));
 
+            _chkAutoStart = new CheckBox
+            {
+                Text = "开机自动启动",
+                ForeColor = Color.FromArgb(64, 72, 84),
+                BackColor = Color.Transparent,
+                Font = _fontSmall,
+                Location = new Point(S(22), S(373)),
+                Size = new Size(S(155), S(22)),
+                Checked = _getAutoStart != null ? _getAutoStart() : true,
+                UseCompatibleTextRendering = false
+            };
+            _chkAutoStart.CheckedChanged += (s, e) =>
+            {
+                if (_syncingPrefs) return;
+                if (_setAutoStart != null) _setAutoStart(_chkAutoStart.Checked);
+            };
+
+            _chkShowTray = new CheckBox
+            {
+                Text = "在系统托盘显示图标",
+                ForeColor = Color.FromArgb(64, 72, 84),
+                BackColor = Color.Transparent,
+                Font = _fontSmall,
+                Location = new Point(S(196), S(373)),
+                Size = new Size(S(224), S(22)),
+                Checked = _getShowTray != null ? _getShowTray() : true,
+                UseCompatibleTextRendering = false
+            };
+            _chkShowTray.CheckedChanged += (s, e) =>
+            {
+                if (_syncingPrefs) return;
+                if (_setShowTray != null) _setShowTray(_chkShowTray.Checked);
+                if (!_chkShowTray.Checked)
+                    _lblTip.Text = "已隐藏托盘图标；再次双击 MiHyperConnectLite.exe 或「打开登录界面.bat」即可唤起窗口。";
+                else
+                    _lblTip.Text = "已恢复在系统托盘显示图标。";
+            };
+
             _lblTip = new Label
             {
-                Text = "说明：内置扫码登录凭据以 Windows DPAPI 加密保存；点击上方任意「→」按钮将关闭当前启动页，进入独立的自定义文件存储路径窗口。",
+                Text = "说明：内置扫码凭据以 Windows DPAPI 加密保存；点击上方任意「→」按钮将关闭当前启动页，进入独立路径设置窗口。",
                 ForeColor = Color.FromArgb(120, 128, 140),
                 Font = _fontSmall,
-                Location = new Point(S(20), S(373)),
+                Location = new Point(S(20), S(400)),
                 Size = new Size(S(404), S(42)),
                 UseCompatibleTextRendering = false
             };
@@ -2355,13 +2563,15 @@ namespace MiHyperConnectLite
             _statusPanel.Controls.Add(_btnEnableEngine);
             _statusPanel.Controls.Add(_lblPathPreview);
             _statusPanel.Controls.Add(_btnOpenSavePath);
+            _statusPanel.Controls.Add(_chkAutoStart);
+            _statusPanel.Controls.Add(_chkShowTray);
             _statusPanel.Controls.Add(_lblTip);
 
             // === 视图 2：内置官方扫码登录 ===
             _qrPanel = new Panel
             {
                 Location = new Point(0, S(68)),
-                Size = new Size(S(444), S(420)),
+                Size = new Size(S(444), S(448)),
                 BackColor = Color.Transparent,
                 Visible = false
             };
@@ -2534,6 +2744,18 @@ namespace MiHyperConnectLite
                 try { cts.Cancel(); } catch { }
                 try { cts.Dispose(); } catch { }
             }
+        }
+
+        public void SyncPreferenceChecks(bool autoStart, bool showTray)
+        {
+            if (IsDisposed) return;
+            _syncingPrefs = true;
+            try
+            {
+                if (_chkAutoStart != null) _chkAutoStart.Checked = autoStart;
+                if (_chkShowTray != null) _chkShowTray.Checked = showTray;
+            }
+            finally { _syncingPrefs = false; }
         }
 
         private void ShowStatusView(bool refresh)
@@ -2874,29 +3096,87 @@ namespace MiHyperConnectLite
 
         private void UpdateAvatar(AccountInfo info)
         {
+            string keySource = !string.IsNullOrEmpty(info.UserId) ? info.UserId : (info.AvatarUrl ?? "");
+            string avatarFile = !string.IsNullOrEmpty(keySource) ? GetAvatarFileName(keySource) : "";
+            string localPath = (!string.IsNullOrEmpty(avatarFile) && !string.IsNullOrEmpty(_localIconsDir))
+                ? Path.Combine(_localIconsDir, avatarFile)
+                : "";
+            string currentKey = avatarFile + "|" + (info.AvatarUrl ?? "");
+            _activeAvatarKey = currentKey;
+
             Image raw = null;
+            bool hasLocalFile = false;
             try
             {
-                if (!string.IsNullOrEmpty(info.UserId) && !string.IsNullOrEmpty(_localIconsDir))
+                if (!string.IsNullOrEmpty(localPath) && File.Exists(localPath))
                 {
-                    string p = Path.Combine(_localIconsDir, GetAvatarFileName(info.UserId));
-                    if (File.Exists(p))
-                    {
-                        using (var fs = new FileStream(p, FileMode.Open, FileAccess.Read))
-                        using (var tmp = Image.FromStream(fs))
-                            raw = new Bitmap(tmp);
-                    }
+                    using (var fs = new FileStream(localPath, FileMode.Open, FileAccess.Read))
+                    using (var tmp = Image.FromStream(fs))
+                        raw = new Bitmap(tmp);
+                    hasLocalFile = true;
                 }
             }
             catch { }
+
+            string initial = !string.IsNullOrEmpty(info.DisplayName) ? info.DisplayName : "";
             try
             {
-                string initial = !string.IsNullOrEmpty(info.DisplayName) ? info.DisplayName : "";
                 SetAvatarBitmap(UiHelper.CreateCircularAvatar(raw, initial, S(42)));
             }
             finally
             {
                 if (raw != null) raw.Dispose();
+            }
+
+            // 本机尚无头像缓存时，异步从小米官方 HTTPS CDN 下载并缓存至本机
+            if (!hasLocalFile && !string.IsNullOrEmpty(localPath) &&
+                HyperConnectLocator.IsAllowedXiaomiAvatarUrl(info.AvatarUrl) &&
+                _downloadingAvatarKey != currentKey)
+            {
+                _downloadingAvatarKey = currentKey;
+                string targetUrl = info.AvatarUrl;
+                string targetPath = localPath;
+                string expectedKey = currentKey;
+                string fallbackInitial = initial;
+                var _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        using (var cts = new CancellationTokenSource(8000))
+                        using (var bmp = await XiaomiQrLoginClient.DownloadBitmapAsync(targetUrl, 8000, cts.Token))
+                        {
+                            if (bmp == null) return;
+                            try
+                            {
+                                string dir = Path.GetDirectoryName(targetPath);
+                                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                                bmp.Save(targetPath, System.Drawing.Imaging.ImageFormat.Png);
+                            }
+                            catch { }
+                            if (IsDisposed) return;
+                            var circle = UiHelper.CreateCircularAvatar(bmp, fallbackInitial, S(42));
+                            try
+                            {
+                                BeginInvoke(new Action(() =>
+                                {
+                                    if (!IsDisposed && _activeAvatarKey == expectedKey)
+                                        SetAvatarBitmap(circle);
+                                    else
+                                        circle.Dispose();
+                                }));
+                            }
+                            catch
+                            {
+                                circle.Dispose();
+                            }
+                        }
+                    }
+                    catch { }
+                    finally
+                    {
+                        if (_downloadingAvatarKey == expectedKey) _downloadingAvatarKey = "";
+                    }
+                });
             }
         }
 
@@ -2942,8 +3222,13 @@ namespace MiHyperConnectLite
         private readonly Func<string> _getCurrentReceiveDir;
         private readonly Func<string, bool, Task<string>> _applyReceiveDirAsync;
         private readonly Action _backToStartPage;
+        private readonly Func<bool> _getAutoStart;
+        private readonly Action<bool> _setAutoStart;
+        private readonly Func<bool> _getShowTray;
+        private readonly Action<bool> _setShowTray;
         private bool _allowClose = false;
         private bool _nativeRound = false;
+        private bool _syncingPrefs = false;
 
         private readonly Label _lblBanner;
         private readonly Label _lblCurPath;
@@ -2951,6 +3236,8 @@ namespace MiHyperConnectLite
         private readonly TextBox _txtSavePath;
         private readonly Label _lblPathValidation;
         private readonly CheckBox _chkRestartOnSave;
+        private readonly CheckBox _chkAutoStart;
+        private readonly CheckBox _chkShowTray;
         private readonly Button _btnSavePath;
         private readonly Button _btnOpenCurPath;
         private readonly Button _btnPathBack;
@@ -2984,11 +3271,19 @@ namespace MiHyperConnectLite
             string iconsDir,
             Func<string> getCurrentReceiveDir,
             Func<string, bool, Task<string>> applyReceiveDirAsync,
-            Action backToStartPage)
+            Action backToStartPage,
+            Func<bool> getAutoStart,
+            Action<bool> setAutoStart,
+            Func<bool> getShowTray,
+            Action<bool> setShowTray)
         {
             _getCurrentReceiveDir = getCurrentReceiveDir;
             _applyReceiveDirAsync = applyReceiveDirAsync;
             _backToStartPage = backToStartPage;
+            _getAutoStart = getAutoStart;
+            _setAutoStart = setAutoStart;
+            _getShowTray = getShowTray;
+            _setShowTray = setShowTray;
             using (var g = Graphics.FromHwnd(IntPtr.Zero)) _dpi = g.DpiX / 96.0f;
 
             _fontTitle = new Font("Microsoft YaHei UI", 12f, FontStyle.Bold, GraphicsUnit.Point);
@@ -3005,7 +3300,7 @@ namespace MiHyperConnectLite
             ShowInTaskbar = true;
             Text = Program.AppTitle + " · 自定义文件存储路径";
             BackColor = Color.FromArgb(252, 253, 255);
-            Size = new Size(S(444), S(496));
+            Size = new Size(S(444), S(524));
             DoubleBuffered = true;
             KeyPreview = true;
             _ownedIcon = UiHelper.LoadAppIcon(iconsDir);
@@ -3231,10 +3526,48 @@ namespace MiHyperConnectLite
                 ForeColor = Color.FromArgb(64, 72, 84),
                 BackColor = Color.Transparent,
                 Font = _fontSmall,
-                Location = new Point(S(22), S(356)),
+                Location = new Point(S(22), S(354)),
                 Size = new Size(S(400), S(22)),
                 Checked = true,
                 UseCompatibleTextRendering = false
+            };
+
+            _chkAutoStart = new CheckBox
+            {
+                Text = "开机自动启动",
+                ForeColor = Color.FromArgb(64, 72, 84),
+                BackColor = Color.Transparent,
+                Font = _fontSmall,
+                Location = new Point(S(22), S(380)),
+                Size = new Size(S(155), S(22)),
+                Checked = _getAutoStart != null ? _getAutoStart() : true,
+                UseCompatibleTextRendering = false
+            };
+            _chkAutoStart.CheckedChanged += (s, e) =>
+            {
+                if (_syncingPrefs) return;
+                if (_setAutoStart != null) _setAutoStart(_chkAutoStart.Checked);
+            };
+
+            _chkShowTray = new CheckBox
+            {
+                Text = "在系统托盘显示图标",
+                ForeColor = Color.FromArgb(64, 72, 84),
+                BackColor = Color.Transparent,
+                Font = _fontSmall,
+                Location = new Point(S(196), S(380)),
+                Size = new Size(S(224), S(22)),
+                Checked = _getShowTray != null ? _getShowTray() : true,
+                UseCompatibleTextRendering = false
+            };
+            _chkShowTray.CheckedChanged += (s, e) =>
+            {
+                if (_syncingPrefs) return;
+                if (_setShowTray != null) _setShowTray(_chkShowTray.Checked);
+                _lblPathResult.ForeColor = Color.FromArgb(100, 108, 120);
+                _lblPathResult.Text = _chkShowTray.Checked
+                    ? "已恢复在系统托盘显示图标。"
+                    : "已隐藏托盘图标；双击 EXE 或「打开登录界面.bat」可唤起窗口。";
             };
 
             _btnSavePath = new Button
@@ -3244,7 +3577,7 @@ namespace MiHyperConnectLite
                 BackColor = Color.FromArgb(37, 118, 246),
                 FlatStyle = FlatStyle.Flat,
                 Font = _fontBtnBold,
-                Location = new Point(S(20), S(384)),
+                Location = new Point(S(20), S(410)),
                 Size = new Size(S(404), S(38)),
                 Cursor = Cursors.Hand,
                 TabStop = false
@@ -3261,7 +3594,7 @@ namespace MiHyperConnectLite
                 BackColor = Color.FromArgb(236, 240, 246),
                 FlatStyle = FlatStyle.Flat,
                 Font = _fontBody,
-                Location = new Point(S(20), S(430)),
+                Location = new Point(S(20), S(456)),
                 Size = new Size(S(128), S(32)),
                 Cursor = Cursors.Hand,
                 TabStop = false
@@ -3278,7 +3611,7 @@ namespace MiHyperConnectLite
                 BackColor = Color.FromArgb(236, 240, 246),
                 FlatStyle = FlatStyle.Flat,
                 Font = _fontBody,
-                Location = new Point(S(158), S(430)),
+                Location = new Point(S(158), S(456)),
                 Size = new Size(S(128), S(32)),
                 Cursor = Cursors.Hand,
                 TabStop = false
@@ -3299,7 +3632,7 @@ namespace MiHyperConnectLite
                 BackColor = Color.FromArgb(236, 243, 255),
                 FlatStyle = FlatStyle.Flat,
                 Font = _fontBody,
-                Location = new Point(S(296), S(430)),
+                Location = new Point(S(296), S(456)),
                 Size = new Size(S(128), S(32)),
                 Cursor = Cursors.Hand,
                 TabStop = false
@@ -3314,7 +3647,7 @@ namespace MiHyperConnectLite
                 Text = "",
                 ForeColor = Color.FromArgb(100, 108, 120),
                 Font = _fontSmall,
-                Location = new Point(S(20), S(467)),
+                Location = new Point(S(20), S(494)),
                 Size = new Size(S(404), S(20)),
                 AutoEllipsis = true,
                 UseCompatibleTextRendering = false
@@ -3333,6 +3666,8 @@ namespace MiHyperConnectLite
             Controls.Add(_lblPathValidation);
             Controls.Add(lblPresetTag);
             Controls.Add(_chkRestartOnSave);
+            Controls.Add(_chkAutoStart);
+            Controls.Add(_chkShowTray);
             Controls.Add(_btnSavePath);
             Controls.Add(_btnOpenCurPath);
             Controls.Add(_btnPathBack);
@@ -3373,6 +3708,18 @@ namespace MiHyperConnectLite
             using (var path = UiHelper.CreateRoundedRect(new Rectangle(0, 0, Width - 1, Height - 1), S(12)))
             using (var pen = new Pen(Color.FromArgb(216, 222, 232), Math.Max(1f, _dpi)))
                 e.Graphics.DrawPath(pen, path);
+        }
+
+        public void SyncPreferenceChecks(bool autoStart, bool showTray)
+        {
+            if (IsDisposed) return;
+            _syncingPrefs = true;
+            try
+            {
+                if (_chkAutoStart != null) _chkAutoStart.Checked = autoStart;
+                if (_chkShowTray != null) _chkShowTray.Checked = showTray;
+            }
+            finally { _syncingPrefs = false; }
         }
 
         public void ShowStage(string banner)
@@ -4606,6 +4953,10 @@ namespace MiHyperConnectLite
             _savedAccount = AccountStore.Load();
             _daemonLogFile = Path.Combine(StateStore.StateDir, "daemon.log");
 
+            // 默认开启开机自启；启动时同步注册表启动项路径（若已存在计划任务则保持计划任务不重复写入）
+            if (_state.AutoStartEnabled)
+                AutoStartHelper.SetEnabled(true, Process.GetCurrentProcess().MainModule.FileName);
+
             _cachedReceiveDir = HyperConnectLocator.GetEffectiveReceiveDirectory(_state.CustomReceiveDir);
             if (!string.IsNullOrWhiteSpace(_state.CustomReceiveDir) && Directory.Exists(_cachedReceiveDir))
                 HyperConnectLocator.SetReceiveDirectoryInRegistry(_cachedReceiveDir);
@@ -4624,7 +4975,11 @@ namespace MiHyperConnectLite
                 _iconsDir,
                 GetCurrentReceiveDirectory,
                 ApplyReceiveDirectoryAsync,
-                ShowStartPage);
+                ShowStartPage,
+                () => _state.AutoStartEnabled,
+                SetAutoStartPreference,
+                () => _state.ShowTrayIcon,
+                SetShowTrayPreference);
             var h5 = _savePathForm.Handle;
             _savePathForm.Hide();
 
@@ -4650,7 +5005,11 @@ namespace MiHyperConnectLite
                         _pipeHost.Start();
                         EnsureContinuityConnectedAsync(true, false);
                     }
-                });
+                },
+                () => _state.AutoStartEnabled,
+                SetAutoStartPreference,
+                () => _state.ShowTrayIcon,
+                SetShowTrayPreference);
             var h3 = _loginForm.Handle;
             _loginForm.Hide();
 
@@ -4709,6 +5068,31 @@ namespace MiHyperConnectLite
                 StateStore.Save(_state);
                 _uiCtx.Post(_ => ShowStartPage(), null);
             }
+        }
+
+        private void SetAutoStartPreference(bool enable)
+        {
+            string exePath = Process.GetCurrentProcess().MainModule.FileName;
+            bool ok = AutoStartHelper.SetEnabled(enable, exePath);
+            _state.AutoStartEnabled = enable;
+            StateStore.Save(_state);
+            WriteLog(string.Format("Auto-start preference updated: enabled={0}, applied={1}", enable, ok));
+            SyncPreferenceUi();
+        }
+
+        private void SetShowTrayPreference(bool show)
+        {
+            _state.ShowTrayIcon = show;
+            StateStore.Save(_state);
+            if (_trayIcon != null) _trayIcon.Visible = show;
+            WriteLog("Tray icon visibility updated: visible=" + show);
+            SyncPreferenceUi();
+        }
+
+        private void SyncPreferenceUi()
+        {
+            try { if (_loginForm != null && !_loginForm.IsDisposed) _loginForm.SyncPreferenceChecks(_state.AutoStartEnabled, _state.ShowTrayIcon); } catch { }
+            try { if (_savePathForm != null && !_savePathForm.IsDisposed) _savePathForm.SyncPreferenceChecks(_state.AutoStartEnabled, _state.ShowTrayIcon); } catch { }
         }
 
         private void ShowStartPage()
@@ -4828,7 +5212,7 @@ namespace MiHyperConnectLite
                 Icon = _trayIconImg,
                 Text = Program.AppTitle + "（文件互传+剪贴板）",
                 ContextMenuStrip = menu,
-                Visible = true
+                Visible = _state.ShowTrayIcon
             };
             ni.DoubleClick += (s, e) => ShowStartPage();
             return ni;
@@ -5618,13 +6002,33 @@ namespace MiHyperConnectLite
             return "底层互传与剪贴板引擎已启用。";
         }
 
+        private static void EnrichAccountFromNativeLog(AccountInfo info)
+        {
+            if (info == null || !info.LoggedIn) return;
+            if (!string.IsNullOrEmpty(info.DisplayName) && !string.IsNullOrEmpty(info.AvatarUrl)) return;
+            string n, u;
+            if (HyperConnectLocator.ReadNativeAccountProfile(out n, out u))
+            {
+                if (string.IsNullOrEmpty(info.DisplayName) && !string.IsNullOrEmpty(n)) info.DisplayName = n;
+                if (string.IsNullOrEmpty(info.AvatarUrl) && !string.IsNullOrEmpty(u)) info.AvatarUrl = u;
+            }
+        }
+
         private async Task<AccountInfo> FetchAccountStatusAsync()
         {
             if (_conflictActive)
-                return new AccountInfo { ConflictActive = true, LoggedIn = (_savedAccount != null && _savedAccount.IsValid), UserId = _savedAccount != null ? _savedAccount.UserId : "", DisplayName = _savedAccount != null ? _savedAccount.NickName : "", StatusMessage = "检测到小米电脑管家运行中，已自动避让" };
+            {
+                var cInfo = new AccountInfo { ConflictActive = true, LoggedIn = (_savedAccount != null && _savedAccount.IsValid), UserId = _savedAccount != null ? _savedAccount.UserId : "", DisplayName = _savedAccount != null ? _savedAccount.NickName : "", AvatarUrl = _savedAccount != null ? _savedAccount.AvatarUrl : "", StatusMessage = "检测到小米电脑管家运行中，已自动避让" };
+                if (cInfo.LoggedIn) EnrichAccountFromNativeLog(cInfo);
+                return cInfo;
+            }
 
             if (_wasHyperRunning || IsProcessRunning("hyperConnect"))
-                return new AccountInfo { OfficialAppRunning = true, LoggedIn = (_savedAccount != null && _savedAccount.IsValid), UserId = _savedAccount != null ? _savedAccount.UserId : "", DisplayName = _savedAccount != null ? _savedAccount.NickName : "", StatusMessage = "原版小米互联运行中，轻量版已自动让出通道" };
+            {
+                var oInfo = new AccountInfo { OfficialAppRunning = true, LoggedIn = (_savedAccount != null && _savedAccount.IsValid), UserId = _savedAccount != null ? _savedAccount.UserId : "", DisplayName = _savedAccount != null ? _savedAccount.NickName : "", AvatarUrl = _savedAccount != null ? _savedAccount.AvatarUrl : "", StatusMessage = "原版小米互联运行中，轻量版已自动让出通道" };
+                if (oInfo.LoggedIn) EnrichAccountFromNativeLog(oInfo);
+                return oInfo;
+            }
 
             for (int i = 0; i < 15 && !_pipeHost.IsConnected; i++)
             {
@@ -5677,6 +6081,8 @@ namespace MiHyperConnectLite
                     info.DisplayName = _savedAccount.NickName;
                 if (string.IsNullOrEmpty(info.AvatarUrl)) info.AvatarUrl = _savedAccount.AvatarUrl;
             }
+            // 原生登录（非内置扫码）场景下，从本机官方日志安全补齐昵称与头像（仅读 name 与 icon，不接触 token）
+            EnrichAccountFromNativeLog(info);
             return info;
         }
 
