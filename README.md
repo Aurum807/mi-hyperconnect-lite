@@ -23,7 +23,7 @@
   <img alt="Windows 10/11" src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D4?logo=windows&logoColor=white">
   <img alt="RAM ~90MB" src="https://img.shields.io/badge/RAM-~90%20MB%20(-600%20MB)-16A34A">
   <img alt="Zero Dependencies" src="https://img.shields.io/badge/Dependencies-Zero%20(.NET%204.x)-2563EB">
-  <img alt="Release v1.4.0" src="https://img.shields.io/badge/Release-v1.4.0-6366F1">
+  <img alt="Release v1.4.1" src="https://img.shields.io/badge/Release-v1.4.1-6366F1">
   <img alt="MIT License" src="https://img.shields.io/badge/License-MIT-0EA5E9">
 </p>
 
@@ -100,7 +100,7 @@
 ### 方式一：下载 Release 一键包（无需配置环境）
 
 1. 确保电脑已安装官方 **小米互联服务**（Windows 版 `2.0.x`）。
-2. 前往 [**GitHub Releases**](https://github.com/Aurum807/mi-hyperconnect-lite/releases/latest) 下载最新的 **`MiHyperConnectLite-v1.4.0-win64.zip`**（完整变更见 [CHANGELOG.md](CHANGELOG.md)）。
+2. 前往 [**GitHub Releases**](https://github.com/Aurum807/mi-hyperconnect-lite/releases/latest) 下载最新的 **`MiHyperConnectLite-v1.4.1-win64.zip`**（完整变更见 [CHANGELOG.md](CHANGELOG.md)）。
 3. **解除锁定并完整解压**：右键 `.zip` 文件 → **属性 → 勾选底部「解除锁定」→ 确定**，再完整解压到固定目录（例如 `D:\Tools\MiHyperConnectLite`，切勿在压缩包预览窗口内直接运行）。
 4. 双击运行 **`一键安装.bat`**。
 5. 按照三步向导完成配置即可：

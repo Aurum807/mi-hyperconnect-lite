@@ -29,8 +29,8 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("Aurum807")]
 [assembly: AssemblyProduct("小米互联轻量版 (Mi HyperConnect Lite)")]
 [assembly: AssemblyCopyright("Copyright © 2026 Aurum807 (MIT License)")]
-[assembly: AssemblyVersion("1.4.0.0")]
-[assembly: AssemblyFileVersion("1.4.0.0")]
+[assembly: AssemblyVersion("1.4.1.0")]
+[assembly: AssemblyFileVersion("1.4.1.0")]
 
 namespace MiHyperConnectLite
 {
@@ -65,7 +65,7 @@ namespace MiHyperConnectLite
     static class Program
     {
         public const string AppTitle = "小米互联轻量版";
-        public const string AppVersion = "1.4.0";
+        public const string AppVersion = "1.4.1";
         public const string SendQueuePipeName = "MiHyperConnectLite_SendQueue_v1";
         public const string YieldEventName = "Local\\MiHyperConnectLite_YieldEvent_v1";
         public const string ShowLoginEventName = "Local\\MiHyperConnectLite_ShowLogin_v1";
@@ -1180,7 +1180,7 @@ namespace MiHyperConnectLite
             if (data == null) return null;
             object listObj;
             if (!data.TryGetValue("list", out listObj)) return null;
-            var list = listObj as System.Collections.ArrayList;
+            var list = listObj as System.Collections.IList;
             if (list == null || list.Count == 0) return null;
             var item = list[0] as Dictionary<string, object>;
             if (item == null) return null;

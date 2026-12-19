@@ -2,6 +2,13 @@
 
 本项目遵循语义化版本规范，记录每个版本的修复、改进与兼容性说明。
 
+## [v1.4.1] - 2026-12-19
+
+### 紧急修复
+- 修复 `XiaomiQrLoginClient.FetchUserProfileAsync` 将 `JavaScriptSerializer.DeserializeObject` 返回的 `object[]` 强转为 `ArrayList` 导致 `usersCard` 结果始终为空、头像无法自动下载的问题（改用 `System.Collections.IList` 兼容）。
+
+---
+
 ## [v1.4.0] - 2026-12-19
 
 ### 重大更新与修复
