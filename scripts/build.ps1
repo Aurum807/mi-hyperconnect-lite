@@ -29,7 +29,8 @@ $cscArgs = @(
     '/reference:System.Drawing.dll',
     '/reference:System.Core.dll',
     '/reference:System.Web.Extensions.dll',
-    '/reference:System.ServiceProcess.dll'
+    '/reference:System.ServiceProcess.dll',
+    '/reference:System.Security.dll'
 )
 
 if (Test-Path -LiteralPath $IconFile) {

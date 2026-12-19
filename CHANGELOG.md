@@ -2,6 +2,25 @@
 
 本项目遵循语义化版本规范，记录每个版本的修复、改进与兼容性说明。
 
+## [v1.2.0] - 2026-12-19
+
+### 新增特性
+- **内置官方小米账号扫码登录模块**：
+  - 移植官方小米互联 `native-login.ts` 的纯 HTTPS 扫码登录协议（`account.xiaomi.com/longPolling/loginUrl`，`sid=miclaw`），无需再跳转原版 Electron 窗口即可直接在浅色界面内显示二维码、倒计时并轮询登录结果。
+  - 登录成功后立即通过 **Windows DPAPI (`CurrentUser`)** 将账号凭据加密持久化至 `%LOCALAPPDATA%\mi-hyperconnect-lite\account.dat`（磁盘零明文 Token，不接触或存储密码），并在启动、重连及启用引擎时自动调用 `interconnect.syncAccount` 同步至底层 `MiPcContinuity.exe`。
+  - 支持一键「切换账号（内置扫码）」与「退出登录」（同时清除本机 DPAPI 凭据、本地头像缓存并同步通知底层退出）。
+- **本机图标自动提取缓存 + 原创矢量重绘设备图标**：
+  - 启动时自动从本机已安装的官方小米互联目录提取 `midrop_logo.ico` 缓存至 `%LOCALAPPDATA%\mi-hyperconnect-lite\icons\`（即使未通过 `install.ps1` 直接双击 EXE 也能正常显示本机图标；开源仓库与 Release 包不包含任何官方版权素材）。
+  - 全面重绘 128×128 高 DPI 抗锯齿矢量设备图标（手机 / 平板 / 笔记本，区分我的设备蓝色与附近设备灰蓝色），并在账号状态卡片中支持本机缓存圆形头像或矢量默认头像。
+
+### 问题修复与体验改进
+- **修复原版运行期间误报「未连接到底层互联服务」**：打开原版小米互联后，`FetchAccountStatusAsync()` 现在会优先识别让权状态并展示柔和蓝色提示「原版小米互联运行中 · 轻量版已主动让出通道」，同时提供一键 **「结束原版并切回轻量版」** 按钮（后台异步执行不卡 UI）。
+- **运行态联动刷新**：当检测到原版 `hyperConnect.exe` 启动或退出时，若状态窗口处于打开状态会自动刷新显示；补充非敏感诊断日志记录 `getAccountStatus` 状态字段。
+- **TLS 1.2 显式启用**：启动时强制开启 `SecurityProtocolType.Tls12`，保证旧版 Windows 10 环境下稳定访问小米账号 HTTPS 接口。
+- **构建依赖与文档**：`build.ps1` 新增 `/reference:System.Security.dll`；`README.md` 补充 Windows SmartScreen「未签名软件」提示说明与解压前「解除锁定」指引。
+
+---
+
 ## [v1.1.0] - 2026-12-19
 
 针对全新电脑安装场景与官方小米互联服务底层（`MiSmartShareDLL.dll` / `app.asar`）进行了 **5 轮全面审计与修复**，显著提升稳定性、兼容性与安全性。

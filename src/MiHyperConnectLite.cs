@@ -8,6 +8,7 @@ using System.Globalization;
 using System.IO;
 using System.IO.Pipes;
 using System.Linq;
+using System.Net;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
@@ -27,8 +28,8 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("Aurum807")]
 [assembly: AssemblyProduct("小米互联轻量版 (Mi HyperConnect Lite)")]
 [assembly: AssemblyCopyright("Copyright © 2026 Aurum807 (MIT License)")]
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyFileVersion("1.2.0.0")]
 
 namespace MiHyperConnectLite
 {
@@ -56,7 +57,7 @@ namespace MiHyperConnectLite
     static class Program
     {
         public const string AppTitle = "小米互联轻量版";
-        public const string AppVersion = "1.1.0";
+        public const string AppVersion = "1.2.0";
         public const string SendQueuePipeName = "MiHyperConnectLite_SendQueue_v1";
         public const string YieldEventName = "Local\\MiHyperConnectLite_YieldEvent_v1";
         public const string ShowLoginEventName = "Local\\MiHyperConnectLite_ShowLogin_v1";
@@ -65,6 +66,15 @@ namespace MiHyperConnectLite
         [STAThread]
         static void Main(string[] args)
         {
+            try
+            {
+                ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+            }
+            catch
+            {
+                try { ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; } catch { }
+            }
+
             try
             {
                 if (!NativeMethods.SetProcessDpiAwarenessContext(NativeMethods.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
@@ -442,6 +452,7 @@ namespace MiHyperConnectLite
     {
         public bool FirstRunPrompted = false;
         public bool PrivacyAcceptedInLite = false;
+        public string DeviceId = "";
     }
 
     static class StateStore
@@ -453,6 +464,11 @@ namespace MiHyperConnectLite
             get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "mi-hyperconnect-lite"); }
         }
 
+        public static string LocalIconsDir
+        {
+            get { return Path.Combine(StateDir, "icons"); }
+        }
+
         private static string StatePath
         {
             get { return Path.Combine(StateDir, "state.json"); }
@@ -460,17 +476,23 @@ namespace MiHyperConnectLite
 
         public static AppState Load()
         {
+            AppState st = null;
             try
             {
                 if (File.Exists(StatePath))
                 {
                     string txt = File.ReadAllText(StatePath, Encoding.UTF8);
-                    var st = Json.Deserialize<AppState>(txt);
-                    if (st != null) return st;
+                    st = Json.Deserialize<AppState>(txt);
                 }
             }
             catch { }
-            return new AppState();
+            if (st == null) st = new AppState();
+            if (string.IsNullOrWhiteSpace(st.DeviceId))
+            {
+                st.DeviceId = "pc-" + Guid.NewGuid().ToString("N").Substring(0, 16);
+                Save(st);
+            }
+            return st;
         }
 
         public static void Save(AppState state)
@@ -484,12 +506,325 @@ namespace MiHyperConnectLite
         }
     }
 
+    class StoredAccount
+    {
+        public string UserId = "";
+        public string CUserId = "";
+        public string PassToken = "";
+        public string NickName = "";
+        public string AvatarUrl = "";
+        public long SavedAtUtcMs = 0;
+
+        public bool IsValid
+        {
+            get { return !string.IsNullOrWhiteSpace(UserId) && !string.IsNullOrWhiteSpace(PassToken); }
+        }
+    }
+
+    /// <summary>
+    /// 使用 Windows DPAPI (CurrentUser) 加密保存扫码登录凭据，磁盘无明文 Token
+    /// </summary>
+    static class AccountStore
+    {
+        private static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
+        private static readonly byte[] Entropy = Encoding.UTF8.GetBytes("MiHyperConnectLite.Account.v1");
+
+        private static string AccountPath
+        {
+            get { return Path.Combine(StateStore.StateDir, "account.dat"); }
+        }
+
+        public static StoredAccount Load()
+        {
+            try
+            {
+                if (!File.Exists(AccountPath)) return null;
+                byte[] cipher = File.ReadAllBytes(AccountPath);
+                if (cipher == null || cipher.Length == 0) return null;
+                byte[] plain = ProtectedData.Unprotect(cipher, Entropy, DataProtectionScope.CurrentUser);
+                string txt = Encoding.UTF8.GetString(plain);
+                var acc = Json.Deserialize<StoredAccount>(txt);
+                return (acc != null && acc.IsValid) ? acc : null;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        public static bool Save(StoredAccount account)
+        {
+            if (account == null || !account.IsValid) return false;
+            try
+            {
+                Directory.CreateDirectory(StateStore.StateDir);
+                account.SavedAtUtcMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                byte[] plain = Encoding.UTF8.GetBytes(Json.Serialize(account));
+                byte[] cipher = ProtectedData.Protect(plain, Entropy, DataProtectionScope.CurrentUser);
+                File.WriteAllBytes(AccountPath, cipher);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static void Clear()
+        {
+            try
+            {
+                if (File.Exists(AccountPath)) File.Delete(AccountPath);
+            }
+            catch { }
+        }
+    }
+
+    class QrSession
+    {
+        public string PollUrl = "";
+        public string QrTips = "";
+        public Bitmap QrImage = null;
+        public int TimeoutSeconds = 300;
+        public int IntervalSeconds = 1;
+        public DateTime ExpiresAtUtc = DateTime.UtcNow.AddMinutes(5);
+    }
+
+    class QrPollResult
+    {
+        public string Status = "pending"; // pending | success | cancelled | expired | failed
+        public string Message = "";
+        public StoredAccount Account = null;
+    }
+
+    /// <summary>
+    /// 移植自官方小米互联 native-login.ts 的纯 HTTPS 扫码登录客户端（不接触或保存密码）
+    /// </summary>
+    static class XiaomiQrLoginClient
+    {
+        private static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = 4 * 1024 * 1024 };
+
+        private static string BuildUserAgent()
+        {
+            try
+            {
+                var v = Environment.OSVersion.Version;
+                return string.Format(CultureInfo.InvariantCulture, "miNative PC/Normal Windows/{0}.{1} SDKV/1.0.0 L/zh_CN", v.Major, v.Minor);
+            }
+            catch
+            {
+                return "miNative PC/Normal Windows/10.0 SDKV/1.0.0 L/zh_CN";
+            }
+        }
+
+        private static Dictionary<string, object> ParseXiaomiJson(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return null;
+            string s = raw.Trim();
+            const string prefix = "&&&START&&&";
+            if (s.StartsWith(prefix, StringComparison.Ordinal))
+                s = s.Substring(prefix.Length);
+            return Json.DeserializeObject(s) as Dictionary<string, object>;
+        }
+
+        private static string NonEmptyStr(Dictionary<string, object> d, string key)
+        {
+            object v;
+            if (d != null && d.TryGetValue(key, out v) && v != null)
+            {
+                string s = Convert.ToString(v, CultureInfo.InvariantCulture).Trim();
+                if (!string.IsNullOrEmpty(s)) return s;
+            }
+            return null;
+        }
+
+        public static async Task<QrSession> CreateSessionAsync(string deviceId, CancellationToken ct)
+        {
+            string url = "https://account.xiaomi.com/longPolling/loginUrl?sid=miclaw&_json=true&_hasLogo=true&_locale=zh_CN&deviceId="
+                + Uri.EscapeDataString(string.IsNullOrWhiteSpace(deviceId) ? "pc-lite" : deviceId);
+
+            string body = await HttpGetStringAsync(url, 15000, ct);
+            var obj = ParseXiaomiJson(body);
+            if (obj == null) throw new Exception("二维码接口返回异常");
+
+            int code = obj.ContainsKey("code") ? ValueHelper.ToInt32(obj["code"], -1) : -1;
+            string qrUrl = NonEmptyStr(obj, "qr");
+            string pollUrl = NonEmptyStr(obj, "sl") ?? NonEmptyStr(obj, "lp") ?? NonEmptyStr(obj, "loginUrl");
+            if (code != 0 || string.IsNullOrEmpty(qrUrl) || string.IsNullOrEmpty(pollUrl))
+            {
+                string desc = NonEmptyStr(obj, "description") ?? NonEmptyStr(obj, "desc") ?? "创建登录二维码失败";
+                throw new Exception(desc);
+            }
+
+            int timeout = obj.ContainsKey("timeout") ? ValueHelper.ToInt32(obj["timeout"], 300) : 300;
+            if (timeout < 30 || timeout > 900) timeout = 300;
+            int interval = obj.ContainsKey("timeInterval") ? ValueHelper.ToInt32(obj["timeInterval"], 1) : 1;
+            if (interval < 1) interval = 1;
+            if (interval > 10) interval = 10;
+
+            Bitmap qrBmp = await DownloadBitmapAsync(qrUrl, 10000, ct);
+            return new QrSession
+            {
+                PollUrl = pollUrl,
+                QrTips = NonEmptyStr(obj, "qrTips") ?? "请使用小米手机或平板「设置 → 小米账号」扫码登录",
+                QrImage = qrBmp,
+                TimeoutSeconds = timeout,
+                IntervalSeconds = interval,
+                ExpiresAtUtc = DateTime.UtcNow.AddSeconds(timeout)
+            };
+        }
+
+        public static async Task<QrPollResult> PollOnceAsync(QrSession session, CancellationToken ct)
+        {
+            if (session == null || string.IsNullOrEmpty(session.PollUrl))
+                return new QrPollResult { Status = "expired", Message = "二维码已失效，请刷新后重试。" };
+            if (DateTime.UtcNow >= session.ExpiresAtUtc)
+                return new QrPollResult { Status = "expired", Message = "二维码已过期，请点击刷新二维码。" };
+
+            try
+            {
+                var req = (HttpWebRequest)WebRequest.Create(session.PollUrl);
+                req.Method = "GET";
+                req.Accept = "application/json, text/plain, */*";
+                req.UserAgent = BuildUserAgent();
+                req.Headers["Accept-Language"] = "zh-CN";
+                req.Timeout = 75000;
+                req.ReadWriteTimeout = 75000;
+
+                using (ct.Register(() => { try { req.Abort(); } catch { } }))
+                using (var resp = (HttpWebResponse)await Task.Factory.FromAsync<WebResponse>(req.BeginGetResponse, req.EndGetResponse, null))
+                using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                {
+                    string raw = await sr.ReadToEndAsync();
+                    var obj = ParseXiaomiJson(raw);
+                    if (obj == null)
+                        return new QrPollResult { Status = "pending", Message = "等待扫码确认中..." };
+
+                    int code = obj.ContainsKey("code") ? ValueHelper.ToInt32(obj["code"], -1) : -1;
+                    string passToken = NonEmptyStr(obj, "passToken") ?? ExtractCookie(resp.Headers, "passToken");
+                    string userId = NonEmptyStr(obj, "userId") ?? ExtractCookie(resp.Headers, "userId");
+                    if (code == 0 && !string.IsNullOrEmpty(passToken) && !string.IsNullOrEmpty(userId))
+                    {
+                        return new QrPollResult
+                        {
+                            Status = "success",
+                            Message = "扫码登录成功",
+                            Account = new StoredAccount
+                            {
+                                UserId = userId,
+                                CUserId = NonEmptyStr(obj, "cUserId") ?? ExtractCookie(resp.Headers, "cUserId") ?? "",
+                                PassToken = passToken,
+                                NickName = NonEmptyStr(obj, "nickName") ?? "",
+                                AvatarUrl = NonEmptyStr(obj, "icon") ?? ""
+                            }
+                        };
+                    }
+
+                    string msg = NonEmptyStr(obj, "description") ?? NonEmptyStr(obj, "desc") ?? "等待手机确认登录...";
+                    return new QrPollResult { Status = "pending", Message = msg };
+                }
+            }
+            catch (WebException wex)
+            {
+                if (ct.IsCancellationRequested)
+                    return new QrPollResult { Status = "cancelled", Message = "已取消扫码登录。" };
+                var httpResp = wex.Response as HttpWebResponse;
+                if (httpResp != null)
+                {
+                    int st = (int)httpResp.StatusCode;
+                    httpResp.Dispose();
+                    if (st == 403)
+                        return new QrPollResult { Status = "cancelled", Message = "已在手机端取消扫码登录。" };
+                    return new QrPollResult { Status = "pending", Message = "等待扫码确认中（HTTP " + st + "）" };
+                }
+                if (wex.Status == WebExceptionStatus.Timeout)
+                    return new QrPollResult { Status = "pending", Message = "等待扫码确认中..." };
+                return new QrPollResult { Status = "failed", Message = "网络暂不可用：" + wex.Message };
+            }
+            catch (Exception ex)
+            {
+                if (ct.IsCancellationRequested)
+                    return new QrPollResult { Status = "cancelled", Message = "已取消扫码登录。" };
+                return new QrPollResult { Status = "failed", Message = "轮询失败：" + ex.Message };
+            }
+        }
+
+        private static string ExtractCookie(WebHeaderCollection headers, string name)
+        {
+            if (headers == null) return null;
+            string[] setCookies = headers.GetValues("Set-Cookie");
+            if (setCookies == null) return null;
+            string prefix = name + "=";
+            foreach (var sc in setCookies)
+            {
+                if (string.IsNullOrEmpty(sc)) continue;
+                int idx = sc.IndexOf(prefix, StringComparison.OrdinalIgnoreCase);
+                if (idx >= 0)
+                {
+                    int start = idx + prefix.Length;
+                    int end = sc.IndexOf(';', start);
+                    string val = (end >= 0 ? sc.Substring(start, end - start) : sc.Substring(start)).Trim();
+                    if (!string.IsNullOrEmpty(val)) return val;
+                }
+            }
+            return null;
+        }
+
+        private static async Task<string> HttpGetStringAsync(string url, int timeoutMs, CancellationToken ct)
+        {
+            var req = (HttpWebRequest)WebRequest.Create(url);
+            req.Method = "GET";
+            req.Accept = "application/json, text/plain, */*";
+            req.UserAgent = BuildUserAgent();
+            req.Headers["Accept-Language"] = "zh-CN";
+            req.Timeout = timeoutMs;
+            req.ReadWriteTimeout = timeoutMs;
+            using (ct.Register(() => { try { req.Abort(); } catch { } }))
+            using (var resp = (HttpWebResponse)await Task.Factory.FromAsync<WebResponse>(req.BeginGetResponse, req.EndGetResponse, null))
+            using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                return await sr.ReadToEndAsync();
+        }
+
+        public static async Task<Bitmap> DownloadBitmapAsync(string url, int timeoutMs, CancellationToken ct)
+        {
+            if (string.IsNullOrWhiteSpace(url)) return null;
+            if (url.StartsWith("data:image/", StringComparison.OrdinalIgnoreCase))
+            {
+                int comma = url.IndexOf(',');
+                if (comma > 0)
+                {
+                    byte[] raw = Convert.FromBase64String(url.Substring(comma + 1));
+                    using (var ms = new MemoryStream(raw))
+                    using (var tmp = Image.FromStream(ms))
+                        return new Bitmap(tmp);
+                }
+            }
+            var req = (HttpWebRequest)WebRequest.Create(url);
+            req.Method = "GET";
+            req.UserAgent = BuildUserAgent();
+            req.Timeout = timeoutMs;
+            req.ReadWriteTimeout = timeoutMs;
+            using (ct.Register(() => { try { req.Abort(); } catch { } }))
+            using (var resp = (HttpWebResponse)await Task.Factory.FromAsync<WebResponse>(req.BeginGetResponse, req.EndGetResponse, null))
+            using (var ms = new MemoryStream())
+            {
+                await resp.GetResponseStream().CopyToAsync(ms);
+                ms.Position = 0;
+                using (var tmp = Image.FromStream(ms))
+                    return new Bitmap(tmp);
+            }
+        }
+    }
+
     class AccountInfo
     {
         public bool LoggedIn = false;
         public bool TokenAvailable = false;
+        public bool OfficialAppRunning = false;
+        public bool ConflictActive = false;
         public string UserId = "";
         public string DisplayName = "";
+        public string AvatarUrl = "";
         public string StatusMessage = "正在检测账号状态...";
     }
 
@@ -1087,58 +1422,203 @@ namespace MiHyperConnectLite
             try { c.Dispose(); } catch { }
         }
 
+        public static void EnsureLocalIconCache(string localIconsDir)
+        {
+            try
+            {
+                Directory.CreateDirectory(localIconsDir);
+                string dst = Path.Combine(localIconsDir, "midrop_logo.ico");
+                if (File.Exists(dst)) return;
+                string contExe = HyperConnectLocator.FindContinuityExe();
+                if (string.IsNullOrEmpty(contExe)) return;
+                string contDir = Path.GetDirectoryName(contExe);
+                string[] candidates = new[]
+                {
+                    Path.Combine(contDir, @"Assets\midrop_logo.ico"),
+                    Path.Combine(contDir, @"Assets\midrop\midrop_logo.ico")
+                };
+                foreach (var src in candidates)
+                {
+                    if (File.Exists(src))
+                    {
+                        File.Copy(src, dst, true);
+                        break;
+                    }
+                }
+            }
+            catch { }
+        }
+
         public static Bitmap CreateFallbackDeviceIcon(string kind, bool sameAccount)
         {
-            var bmp = new Bitmap(96, 96);
+            var bmp = new Bitmap(128, 128);
             using (var g = Graphics.FromImage(bmp))
             {
                 g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                 g.Clear(Color.Transparent);
 
-                Color accent = sameAccount ? Color.FromArgb(37, 118, 246) : Color.FromArgb(100, 112, 128);
-                Color bodyFill = Color.FromArgb(255, 255, 255);
-                Color screenFill = sameAccount ? Color.FromArgb(232, 241, 255) : Color.FromArgb(238, 241, 246);
+                Color accent = sameAccount ? Color.FromArgb(37, 118, 246) : Color.FromArgb(107, 119, 138);
+                Color accentLight = sameAccount ? Color.FromArgb(92, 160, 255) : Color.FromArgb(164, 174, 190);
+                Color screenTop = sameAccount ? Color.FromArgb(228, 241, 255) : Color.FromArgb(236, 240, 246);
+                Color screenBot = sameAccount ? Color.FromArgb(174, 211, 255) : Color.FromArgb(212, 219, 230);
+                Color frameTop = sameAccount ? Color.FromArgb(52, 64, 86) : Color.FromArgb(88, 97, 112);
+                Color frameBot = sameAccount ? Color.FromArgb(30, 38, 52) : Color.FromArgb(62, 69, 82);
 
-                using (var pen = new Pen(accent, 4f))
-                using (var bBody = new SolidBrush(bodyFill))
-                using (var bScr = new SolidBrush(screenFill))
+                using (var shadowBrush = new SolidBrush(Color.FromArgb(26, 20, 35, 60)))
+                using (var brBezel = new LinearGradientBrush(new Rectangle(0, 0, 128, 128), frameTop, frameBot, 60f))
+                using (var brScreen = new LinearGradientBrush(new Rectangle(0, 16, 128, 100), screenTop, screenBot, 90f))
+                using (var brAccent = new SolidBrush(accent))
+                using (var brGloss = new SolidBrush(Color.FromArgb(72, 255, 255, 255)))
+                using (var penAccent = new Pen(accentLight, 2.2f))
                 {
                     if (kind == "pad")
                     {
-                        var r = new Rectangle(14, 20, 68, 56);
-                        using (var p = CreateRoundedRect(r, 8)) { g.FillPath(bBody, p); g.DrawPath(pen, p); }
-                        g.FillRectangle(bScr, 22, 28, 52, 40);
+                        using (var sh = CreateRoundedRect(new Rectangle(18, 98, 92, 12), 6)) g.FillPath(shadowBrush, sh);
+                        var body = new Rectangle(14, 22, 100, 78);
+                        using (var p = CreateRoundedRect(body, 12)) g.FillPath(brBezel, p);
+                        var scr = new Rectangle(21, 29, 86, 64);
+                        using (var p = CreateRoundedRect(scr, 7))
+                        {
+                            g.FillPath(brScreen, p);
+                            g.SetClip(p);
+                            g.FillEllipse(brGloss, 10, 14, 78, 58);
+                            g.FillEllipse(brAccent, 68, 54, 46, 46);
+                            g.ResetClip();
+                        }
+                        using (var bBar = new SolidBrush(Color.FromArgb(140, 255, 255, 255)))
+                        using (var p = CreateRoundedRect(new Rectangle(50, 86, 28, 4), 2)) g.FillPath(bBar, p);
+                        g.FillEllipse(brAccent, 61, 24, 6, 4);
                     }
                     else if (kind == "pc")
                     {
-                        var r = new Rectangle(14, 18, 68, 46);
-                        using (var p = CreateRoundedRect(r, 6)) { g.FillPath(bBody, p); g.DrawPath(pen, p); }
-                        g.FillRectangle(bScr, 21, 25, 54, 32);
-                        g.DrawLine(pen, 36, 74, 60, 74);
-                        g.DrawLine(pen, 48, 64, 48, 74);
+                        using (var sh = CreateRoundedRect(new Rectangle(10, 98, 108, 11), 5)) g.FillPath(shadowBrush, sh);
+                        var lid = new Rectangle(18, 22, 92, 62);
+                        using (var p = CreateRoundedRect(lid, 8)) g.FillPath(brBezel, p);
+                        var scr = new Rectangle(24, 28, 80, 50);
+                        using (var p = CreateRoundedRect(scr, 4))
+                        {
+                            g.FillPath(brScreen, p);
+                            g.SetClip(p);
+                            g.FillEllipse(brGloss, 10, 16, 66, 46);
+                            g.FillEllipse(brAccent, 70, 46, 44, 44);
+                            g.ResetClip();
+                        }
+                        using (var pBase = CreateRoundedRect(new Rectangle(8, 84, 112, 10), 4))
+                        using (var brBase = new LinearGradientBrush(new Rectangle(8, 84, 112, 10), Color.FromArgb(228, 233, 242), Color.FromArgb(176, 186, 202), 90f))
+                            g.FillPath(brBase, pBase);
+                        using (var pNotch = CreateRoundedRect(new Rectangle(52, 84, 24, 4), 2))
+                        using (var brN = new SolidBrush(Color.FromArgb(145, 156, 174)))
+                            g.FillPath(brN, pNotch);
+                        g.DrawLine(penAccent, 32, 94, 96, 94);
                     }
                     else
                     {
-                        var r = new Rectangle(26, 12, 44, 72);
-                        using (var p = CreateRoundedRect(r, 9)) { g.FillPath(bBody, p); g.DrawPath(pen, p); }
-                        g.FillRectangle(bScr, 32, 22, 32, 50);
-                        using (var bDot = new SolidBrush(accent))
-                            g.FillEllipse(bDot, 45, 75, 6, 6);
+                        using (var sh = CreateRoundedRect(new Rectangle(36, 106, 56, 12), 6)) g.FillPath(shadowBrush, sh);
+                        var body = new Rectangle(34, 12, 60, 98);
+                        using (var p = CreateRoundedRect(body, 13)) g.FillPath(brBezel, p);
+                        var scr = new Rectangle(39, 17, 50, 88);
+                        using (var p = CreateRoundedRect(scr, 9))
+                        {
+                            g.FillPath(brScreen, p);
+                            g.SetClip(p);
+                            g.FillEllipse(brGloss, 24, 6, 58, 72);
+                            g.FillEllipse(brAccent, 52, 58, 52, 52);
+                            g.ResetClip();
+                        }
+                        using (var brPill = new SolidBrush(Color.FromArgb(30, 36, 46)))
+                        using (var p = CreateRoundedRect(new Rectangle(55, 22, 18, 5), 2))
+                            g.FillPath(brPill, p);
+                        using (var bBar = new SolidBrush(Color.FromArgb(180, 255, 255, 255)))
+                        using (var p = CreateRoundedRect(new Rectangle(53, 98, 22, 3), 1))
+                            g.FillPath(bBar, p);
                     }
                 }
             }
             return bmp;
         }
 
+        public static Bitmap CreateCircularAvatar(Image source, string initialText, int size)
+        {
+            var bmp = new Bitmap(size, size);
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.Clear(Color.Transparent);
+                using (var path = new GraphicsPath())
+                {
+                    path.AddEllipse(1, 1, size - 2, size - 2);
+                    g.SetClip(path);
+                    if (source != null)
+                    {
+                        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        g.DrawImage(source, 0, 0, size, size);
+                    }
+                    else
+                    {
+                        using (var br = new LinearGradientBrush(new Rectangle(0, 0, size, size), Color.FromArgb(218, 232, 255), Color.FromArgb(186, 212, 255), 45f))
+                            g.FillEllipse(br, 0, 0, size, size);
+                        if (!string.IsNullOrEmpty(initialText))
+                        {
+                            using (var f = new Font("Microsoft YaHei UI", Math.Max(10f, size * 0.42f), FontStyle.Bold, GraphicsUnit.Pixel))
+                            using (var brTxt = new SolidBrush(Color.FromArgb(37, 118, 246)))
+                            using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+                                g.DrawString(initialText.Substring(0, 1).ToUpperInvariant(), f, brTxt, new RectangleF(0, 0, size, size), sf);
+                        }
+                        else
+                        {
+                            using (var brIcon = new SolidBrush(Color.FromArgb(37, 118, 246)))
+                            {
+                                int hw = (int)(size * 0.34f);
+                                g.FillEllipse(brIcon, (size - hw) / 2, (int)(size * 0.24f), hw, hw);
+                                int bw = (int)(size * 0.62f);
+                                g.FillEllipse(brIcon, (size - bw) / 2, (int)(size * 0.62f), bw, (int)(size * 0.52f));
+                            }
+                        }
+                    }
+                    g.ResetClip();
+                    using (var pen = new Pen(Color.FromArgb(210, 222, 240), 1f))
+                        g.DrawEllipse(pen, 1, 1, size - 2, size - 2);
+                }
+            }
+            return bmp;
+        }
+
+        public static Bitmap CreateQrPlaceholderBitmap(int size, string label)
+        {
+            var bmp = new Bitmap(size, size);
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.Clear(Color.FromArgb(247, 249, 253));
+                using (var pen = new Pen(Color.FromArgb(216, 224, 236), 1.5f))
+                using (var path = CreateRoundedRect(new Rectangle(2, 2, size - 4, size - 4), 10))
+                {
+                    pen.DashStyle = DashStyle.Dash;
+                    g.DrawPath(pen, path);
+                }
+                using (var f = new Font("Microsoft YaHei UI", Math.Max(11f, size * 0.068f), FontStyle.Regular, GraphicsUnit.Pixel))
+                using (var br = new SolidBrush(Color.FromArgb(110, 120, 136)))
+                using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+                    g.DrawString(label ?? "", f, br, new RectangleF(12, 12, size - 24, size - 24), sf);
+            }
+            return bmp;
+        }
+
         public static Icon LoadAppIcon(string iconsDir)
         {
-            // 1. 优先尝试运行目录 icons\midrop_logo.ico（由 install.ps1 从用户本机官方安装提取）
-            try
+            // 1. 优先尝试运行目录或本地缓存 icons\midrop_logo.ico（由本机原版运行时提取，不随开源包分发）
+            string[] dirs = new[] { iconsDir, StateStore.LocalIconsDir };
+            foreach (var d in dirs)
             {
-                string icoPath = Path.Combine(iconsDir, "midrop_logo.ico");
-                if (File.Exists(icoPath)) return new Icon(icoPath);
+                try
+                {
+                    if (string.IsNullOrEmpty(d)) continue;
+                    string icoPath = Path.Combine(d, "midrop_logo.ico");
+                    if (File.Exists(icoPath)) return new Icon(icoPath);
+                }
+                catch { }
             }
-            catch { }
 
             // 2. 尝试 EXE 内嵌图标（原创矢量多分辨率图标）
             try
@@ -1182,20 +1662,32 @@ namespace MiHyperConnectLite
     }
 
     /// <summary>
-    /// 浅色账号与运行状态管理界面（清晰区分：原生引擎状态、隐私同意引导、原版扫码登录/退出切换）
+    /// 浅色账号与运行状态管理界面（内置官方 HTTPS 扫码登录 + DPAPI 加密持久化 + 切回轻量版 + 隐私同意引导）
     /// </summary>
     class AccountLoginForm : Form
     {
         private readonly float _dpi;
+        private readonly string _localIconsDir;
+        private readonly string _deviceId;
         private readonly Func<Task<AccountInfo>> _fetchAccount;
+        private readonly Func<StoredAccount, Task> _onQrLoginSuccess;
+        private readonly Func<Task> _onLogout;
         private readonly Func<Task<string>> _acceptPrivacy;
         private readonly Action _openOfficialApp;
+        private readonly Action _stopOfficialAndTakeOver;
         private readonly Func<Task<int>> _refreshOnlineCount;
         private readonly Func<string> _getEnvironmentSummary;
         private readonly bool _initialPrivacyAccepted;
         private bool _allowClose = false;
+        private bool _officialRunning = false;
+        private bool _loggedIn = false;
         private int _refreshGen = 0;
+        private CancellationTokenSource _qrCts;
+        private DateTime _qrExpiresAtUtc = DateTime.MinValue;
+        private readonly System.Windows.Forms.Timer _qrCountdownTimer;
 
+        private readonly Panel _statusPanel;
+        private readonly PictureBox _picAvatar;
         private readonly Panel _statusBadge;
         private readonly Label _lblAccountName;
         private readonly Label _lblAccountSub;
@@ -1203,11 +1695,21 @@ namespace MiHyperConnectLite
         private readonly Label _lblEnvInfo;
         private readonly CheckBox _chkPrivacy;
         private readonly Button _btnEnableEngine;
-        private readonly Button _btnOfficialLogin;
+        private readonly Button _btnPrimary;
+        private readonly Button _btnSecondaryLeft;
+        private readonly Button _btnSecondaryRight;
         private readonly Button _btnRefresh;
         private readonly Label _lblTip;
-        private readonly Icon _ownedIcon;
 
+        private readonly Panel _qrPanel;
+        private readonly PictureBox _picQr;
+        private readonly Label _lblQrTitle;
+        private readonly Label _lblQrStatus;
+        private readonly Label _lblQrCountdown;
+        private readonly Button _btnQrRefresh;
+        private readonly Button _btnQrBack;
+
+        private readonly Icon _ownedIcon;
         private readonly Font _fontTitle;
         private readonly Font _fontSub;
         private readonly Font _fontCardTitle;
@@ -1218,10 +1720,15 @@ namespace MiHyperConnectLite
 
         private int S(int px) { return (int)Math.Round(px * _dpi); }
 
-        public void AllowClose() { _allowClose = true; }
+        public void AllowClose()
+        {
+            _allowClose = true;
+            CancelQrFlow();
+        }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
+            CancelQrFlow();
             if (!_allowClose && e.CloseReason == CloseReason.UserClosing)
             {
                 e.Cancel = true;
@@ -1231,19 +1738,34 @@ namespace MiHyperConnectLite
             base.OnFormClosing(e);
         }
 
+        protected override void OnVisibleChanged(EventArgs e)
+        {
+            base.OnVisibleChanged(e);
+            if (!Visible) CancelQrFlow();
+        }
+
         public AccountLoginForm(
             string iconsDir,
+            string deviceId,
             bool initialPrivacyAccepted,
             Func<Task<AccountInfo>> fetchAccount,
+            Func<StoredAccount, Task> onQrLoginSuccess,
+            Func<Task> onLogout,
             Func<Task<string>> acceptPrivacy,
             Action openOfficialApp,
+            Action stopOfficialAndTakeOver,
             Func<Task<int>> refreshOnlineCount,
             Func<string> getEnvironmentSummary)
         {
+            _localIconsDir = iconsDir;
+            _deviceId = deviceId;
             _initialPrivacyAccepted = initialPrivacyAccepted;
             _fetchAccount = fetchAccount;
+            _onQrLoginSuccess = onQrLoginSuccess;
+            _onLogout = onLogout;
             _acceptPrivacy = acceptPrivacy;
             _openOfficialApp = openOfficialApp;
+            _stopOfficialAndTakeOver = stopOfficialAndTakeOver;
             _refreshOnlineCount = refreshOnlineCount;
             _getEnvironmentSummary = getEnvironmentSummary;
             using (var g = Graphics.FromHwnd(IntPtr.Zero)) _dpi = g.DpiX / 96.0f;
@@ -1256,13 +1778,16 @@ namespace MiHyperConnectLite
             _fontSmall = new Font("Microsoft YaHei UI", 8f, FontStyle.Regular, GraphicsUnit.Point);
             _fontClose = new Font("Segoe UI", 12f, FontStyle.Regular, GraphicsUnit.Point);
 
+            _qrCountdownTimer = new System.Windows.Forms.Timer { Interval = 1000 };
+            _qrCountdownTimer.Tick += (s, e) => UpdateQrCountdown();
+
             AutoScaleMode = AutoScaleMode.None;
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.CenterScreen;
             ShowInTaskbar = true;
             Text = Program.AppTitle + " · 账号与状态";
             BackColor = Color.FromArgb(252, 253, 255);
-            Size = new Size(S(440), S(408));
+            Size = new Size(S(444), S(452));
             DoubleBuffered = true;
             KeyPreview = true;
             _ownedIcon = UiHelper.LoadAppIcon(iconsDir);
@@ -1295,27 +1820,43 @@ namespace MiHyperConnectLite
                 BackColor = Color.FromArgb(252, 253, 255),
                 FlatStyle = FlatStyle.Flat,
                 Font = _fontClose,
-                Location = new Point(S(396), S(12)),
+                Location = new Point(S(400), S(12)),
                 Size = new Size(S(30), S(28)),
                 Cursor = Cursors.Hand,
                 TabStop = false
             };
             btnClose.FlatAppearance.BorderSize = 0;
             btnClose.FlatAppearance.MouseOverBackColor = Color.FromArgb(236, 240, 246);
-            btnClose.Click += (s, e) => Hide();
+            btnClose.Click += (s, e) => { CancelQrFlow(); Hide(); };
 
-            // 状态卡片
+            // === 视图 1：状态与操作 ===
+            _statusPanel = new Panel
+            {
+                Location = new Point(0, S(68)),
+                Size = new Size(S(444), S(380)),
+                BackColor = Color.Transparent
+            };
+
             var card = new Panel
             {
-                Location = new Point(S(20), S(74)),
-                Size = new Size(S(400), S(126)),
+                Location = new Point(S(20), S(6)),
+                Size = new Size(S(404), S(132)),
                 BackColor = Color.FromArgb(242, 246, 252)
+            };
+
+            _picAvatar = new PictureBox
+            {
+                Location = new Point(S(14), S(16)),
+                Size = new Size(S(42), S(42)),
+                SizeMode = PictureBoxSizeMode.Zoom,
+                BackColor = Color.Transparent,
+                Image = UiHelper.CreateCircularAvatar(null, "", S(42))
             };
 
             _statusBadge = new Panel
             {
-                Location = new Point(S(16), S(20)),
-                Size = new Size(S(10), S(10)),
+                Location = new Point(S(66), S(23)),
+                Size = new Size(S(9), S(9)),
                 BackColor = Color.FromArgb(180, 188, 200)
             };
             UiHelper.SetEllipseRegion(_statusBadge);
@@ -1325,8 +1866,8 @@ namespace MiHyperConnectLite
                 Text = "正在检测小米账号...",
                 ForeColor = Color.FromArgb(24, 28, 34),
                 Font = _fontCardTitle,
-                Location = new Point(S(34), S(14)),
-                Size = new Size(S(276), S(24)),
+                Location = new Point(S(80), S(16)),
+                Size = new Size(S(250), S(24)),
                 AutoEllipsis = true,
                 UseCompatibleTextRendering = false
             };
@@ -1338,7 +1879,7 @@ namespace MiHyperConnectLite
                 BackColor = Color.FromArgb(230, 236, 245),
                 FlatStyle = FlatStyle.Flat,
                 Font = _fontSub,
-                Location = new Point(S(330), S(14)),
+                Location = new Point(S(336), S(16)),
                 Size = new Size(S(54), S(24)),
                 Cursor = Cursors.Hand,
                 TabStop = false
@@ -1352,8 +1893,8 @@ namespace MiHyperConnectLite
                 Text = "连接小米互联原生服务中...",
                 ForeColor = Color.FromArgb(90, 99, 114),
                 Font = _fontBody,
-                Location = new Point(S(16), S(46)),
-                Size = new Size(S(368), S(20)),
+                Location = new Point(S(66), S(42)),
+                Size = new Size(S(324), S(20)),
                 AutoEllipsis = true,
                 UseCompatibleTextRendering = false
             };
@@ -1363,8 +1904,8 @@ namespace MiHyperConnectLite
                 Text = "双向文件互传 · 跨设备剪贴板（文字/图片/文件）",
                 ForeColor = Color.FromArgb(37, 118, 246),
                 Font = _fontSub,
-                Location = new Point(S(16), S(72)),
-                Size = new Size(S(368), S(20)),
+                Location = new Point(S(16), S(76)),
+                Size = new Size(S(372), S(20)),
                 AutoEllipsis = true,
                 UseCompatibleTextRendering = false
             };
@@ -1374,12 +1915,13 @@ namespace MiHyperConnectLite
                 Text = "",
                 ForeColor = Color.FromArgb(110, 118, 130),
                 Font = _fontSmall,
-                Location = new Point(S(16), S(96)),
-                Size = new Size(S(368), S(20)),
+                Location = new Point(S(16), S(100)),
+                Size = new Size(S(372), S(20)),
                 AutoEllipsis = true,
                 UseCompatibleTextRendering = false
             };
 
+            card.Controls.Add(_picAvatar);
             card.Controls.Add(_statusBadge);
             card.Controls.Add(_lblAccountName);
             card.Controls.Add(_btnRefresh);
@@ -1387,36 +1929,70 @@ namespace MiHyperConnectLite
             card.Controls.Add(_lblServiceInfo);
             card.Controls.Add(_lblEnvInfo);
 
-            // 主按钮：打开原版小米互联登录 / 扫码 / 切换或退出账号
-            _btnOfficialLogin = new Button
+            // 主按钮：内置扫码登录（或当原版运行中时一键切回轻量版）
+            _btnPrimary = new Button
             {
-                Text = "打开原版小米互联登录 / 扫码",
+                Text = "扫码登录小米账号",
                 ForeColor = Color.White,
                 BackColor = Color.FromArgb(37, 118, 246),
                 FlatStyle = FlatStyle.Flat,
                 Font = _fontBtnBold,
-                Location = new Point(S(20), S(216)),
-                Size = new Size(S(400), S(38)),
+                Location = new Point(S(20), S(154)),
+                Size = new Size(S(404), S(38)),
                 Cursor = Cursors.Hand,
                 TabStop = false
             };
-            _btnOfficialLogin.FlatAppearance.BorderSize = 0;
-            _btnOfficialLogin.FlatAppearance.MouseOverBackColor = Color.FromArgb(25, 103, 228);
-            _btnOfficialLogin.Click += (s, e) =>
+            _btnPrimary.FlatAppearance.BorderSize = 0;
+            _btnPrimary.FlatAppearance.MouseOverBackColor = Color.FromArgb(25, 103, 228);
+            _btnPrimary.Click += async (s, e) => await OnPrimaryClickAsync();
+
+            // 次级按钮行：左侧「退出登录 / 扫码登录」 · 右侧「打开原版小米互联」
+            _btnSecondaryLeft = new Button
             {
-                _lblTip.Text = "正在切换到原版小米互联。完成登录或退出后关闭原版窗口，轻量版将在约 4 秒内自动接管。";
+                Text = "退出登录",
+                ForeColor = Color.FromArgb(72, 80, 92),
+                BackColor = Color.FromArgb(236, 240, 246),
+                FlatStyle = FlatStyle.Flat,
+                Font = _fontBody,
+                Location = new Point(S(20), S(202)),
+                Size = new Size(S(196), S(32)),
+                Cursor = Cursors.Hand,
+                TabStop = false
+            };
+            _btnSecondaryLeft.FlatAppearance.BorderSize = 0;
+            _btnSecondaryLeft.FlatAppearance.MouseOverBackColor = Color.FromArgb(222, 228, 238);
+            _btnSecondaryLeft.Click += async (s, e) => await OnSecondaryLeftClickAsync();
+
+            _btnSecondaryRight = new Button
+            {
+                Text = "打开原版小米互联",
+                ForeColor = Color.FromArgb(72, 80, 92),
+                BackColor = Color.FromArgb(236, 240, 246),
+                FlatStyle = FlatStyle.Flat,
+                Font = _fontBody,
+                Location = new Point(S(228), S(202)),
+                Size = new Size(S(196), S(32)),
+                Cursor = Cursors.Hand,
+                TabStop = false
+            };
+            _btnSecondaryRight.FlatAppearance.BorderSize = 0;
+            _btnSecondaryRight.FlatAppearance.MouseOverBackColor = Color.FromArgb(222, 228, 238);
+            _btnSecondaryRight.Click += (s, e) =>
+            {
+                _lblTip.Text = "正在切换到原版小米互联。完成后可在上方一键「结束原版并切回轻量版」，或直接彻底退出原版。";
                 if (_openOfficialApp != null) _openOfficialApp();
+                var _ = RefreshStatusAsync();
             };
 
-            // 首次启用底层引擎（需用户显式勾选同意隐私协议）
+            // 隐私同意与启用引擎
             _chkPrivacy = new CheckBox
             {
-                Text = "我已在原版中阅读并同意小米互联服务隐私政策",
+                Text = "我已阅读并同意小米互联服务隐私政策",
                 ForeColor = Color.FromArgb(64, 72, 84),
                 BackColor = Color.Transparent,
                 Font = _fontSmall,
-                Location = new Point(S(22), S(268)),
-                Size = new Size(S(396), S(22)),
+                Location = new Point(S(22), S(250)),
+                Size = new Size(S(400), S(22)),
                 Checked = _initialPrivacyAccepted,
                 UseCompatibleTextRendering = false
             };
@@ -1429,8 +2005,8 @@ namespace MiHyperConnectLite
                 BackColor = Color.FromArgb(236, 243, 255),
                 FlatStyle = FlatStyle.Flat,
                 Font = _fontBody,
-                Location = new Point(S(20), S(296)),
-                Size = new Size(S(400), S(34)),
+                Location = new Point(S(20), S(278)),
+                Size = new Size(S(404), S(34)),
                 Cursor = Cursors.Hand,
                 Enabled = _initialPrivacyAccepted,
                 TabStop = false
@@ -1441,34 +2017,155 @@ namespace MiHyperConnectLite
 
             _lblTip = new Label
             {
-                Text = "说明：官方原生底层不提供独立弹窗登录/退出接口，扫码登录与账号切换请通过原版小米互联完成；关闭本窗口后轻量版仍在托盘后台静默运行。",
+                Text = "说明：内置扫码登录直接对接小米账号官方接口，凭据使用 Windows DPAPI 本机加密保存，不接触或存储密码；关闭窗口后仍在托盘静默运行。",
                 ForeColor = Color.FromArgb(120, 128, 140),
                 Font = _fontSmall,
-                Location = new Point(S(20), S(342)),
-                Size = new Size(S(400), S(54)),
+                Location = new Point(S(20), S(322)),
+                Size = new Size(S(404), S(48)),
                 UseCompatibleTextRendering = false
             };
+
+            _statusPanel.Controls.Add(card);
+            _statusPanel.Controls.Add(_btnPrimary);
+            _statusPanel.Controls.Add(_btnSecondaryLeft);
+            _statusPanel.Controls.Add(_btnSecondaryRight);
+            _statusPanel.Controls.Add(_chkPrivacy);
+            _statusPanel.Controls.Add(_btnEnableEngine);
+            _statusPanel.Controls.Add(_lblTip);
+
+            // === 视图 2：内置官方扫码登录 ===
+            _qrPanel = new Panel
+            {
+                Location = new Point(0, S(68)),
+                Size = new Size(S(444), S(380)),
+                BackColor = Color.Transparent,
+                Visible = false
+            };
+
+            _lblQrTitle = new Label
+            {
+                Text = "使用小米手机扫码登录",
+                ForeColor = Color.FromArgb(24, 28, 34),
+                Font = _fontCardTitle,
+                Location = new Point(S(20), S(8)),
+                Size = new Size(S(404), S(24)),
+                TextAlign = ContentAlignment.MiddleCenter,
+                UseCompatibleTextRendering = false
+            };
+
+            var qrCard = new Panel
+            {
+                Location = new Point(S(117), S(40)),
+                Size = new Size(S(210), S(210)),
+                BackColor = Color.White
+            };
+            qrCard.Paint += (s, e) =>
+            {
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                using (var path = UiHelper.CreateRoundedRect(new Rectangle(0, 0, qrCard.Width - 1, qrCard.Height - 1), S(12)))
+                using (var pen = new Pen(Color.FromArgb(218, 226, 238), Math.Max(1f, _dpi)))
+                    e.Graphics.DrawPath(pen, path);
+            };
+            UiHelper.SetRoundedRegion(qrCard, S(12));
+
+            _picQr = new PictureBox
+            {
+                Location = new Point(S(13), S(13)),
+                Size = new Size(S(184), S(184)),
+                SizeMode = PictureBoxSizeMode.Zoom,
+                BackColor = Color.White,
+                Image = UiHelper.CreateQrPlaceholderBitmap(S(184), "正在加载二维码...")
+            };
+            qrCard.Controls.Add(_picQr);
+
+            _lblQrStatus = new Label
+            {
+                Text = "正在向小米账号获取登录二维码...",
+                ForeColor = Color.FromArgb(72, 80, 92),
+                Font = _fontBody,
+                Location = new Point(S(20), S(260)),
+                Size = new Size(S(404), S(38)),
+                TextAlign = ContentAlignment.TopCenter,
+                UseCompatibleTextRendering = false
+            };
+
+            _lblQrCountdown = new Label
+            {
+                Text = "",
+                ForeColor = Color.FromArgb(132, 140, 152),
+                Font = _fontSmall,
+                Location = new Point(S(20), S(300)),
+                Size = new Size(S(404), S(18)),
+                TextAlign = ContentAlignment.MiddleCenter,
+                UseCompatibleTextRendering = false
+            };
+
+            _btnQrRefresh = new Button
+            {
+                Text = "刷新二维码",
+                ForeColor = Color.White,
+                BackColor = Color.FromArgb(37, 118, 246),
+                FlatStyle = FlatStyle.Flat,
+                Font = _fontBody,
+                Location = new Point(S(92), S(326)),
+                Size = new Size(S(126), S(34)),
+                Cursor = Cursors.Hand,
+                TabStop = false
+            };
+            _btnQrRefresh.FlatAppearance.BorderSize = 0;
+            _btnQrRefresh.FlatAppearance.MouseOverBackColor = Color.FromArgb(25, 103, 228);
+            _btnQrRefresh.Click += async (s, e) => await StartQrLoginFlowAsync();
+
+            _btnQrBack = new Button
+            {
+                Text = "返回状态页",
+                ForeColor = Color.FromArgb(72, 80, 92),
+                BackColor = Color.FromArgb(236, 240, 246),
+                FlatStyle = FlatStyle.Flat,
+                Font = _fontBody,
+                Location = new Point(S(230), S(326)),
+                Size = new Size(S(122), S(34)),
+                Cursor = Cursors.Hand,
+                TabStop = false
+            };
+            _btnQrBack.FlatAppearance.BorderSize = 0;
+            _btnQrBack.FlatAppearance.MouseOverBackColor = Color.FromArgb(222, 228, 238);
+            _btnQrBack.Click += (s, e) => ShowStatusView(true);
+
+            _qrPanel.Controls.Add(_lblQrTitle);
+            _qrPanel.Controls.Add(qrCard);
+            _qrPanel.Controls.Add(_lblQrStatus);
+            _qrPanel.Controls.Add(_lblQrCountdown);
+            _qrPanel.Controls.Add(_btnQrRefresh);
+            _qrPanel.Controls.Add(_btnQrBack);
 
             Controls.Add(lblTitle);
             Controls.Add(lblVer);
             Controls.Add(btnClose);
-            Controls.Add(card);
-            Controls.Add(_btnOfficialLogin);
-            Controls.Add(_chkPrivacy);
-            Controls.Add(_btnEnableEngine);
-            Controls.Add(_lblTip);
+            Controls.Add(_statusPanel);
+            Controls.Add(_qrPanel);
 
-            KeyDown += (s, e) => { if (e.KeyCode == Keys.Escape) Hide(); };
+            KeyDown += (s, e) =>
+            {
+                if (e.KeyCode == Keys.Escape)
+                {
+                    if (_qrPanel.Visible) ShowStatusView(false);
+                    else Hide();
+                }
+            };
 
-            UiHelper.AttachWindowDrag(this, lblTitle, lblVer, card, _lblAccountName, _lblAccountSub, _lblServiceInfo, _lblEnvInfo);
-
+            UiHelper.AttachWindowDrag(this, lblTitle, lblVer, _statusPanel, card, _lblAccountName, _lblAccountSub, _lblServiceInfo, _lblEnvInfo, _qrPanel, _lblQrTitle);
             UiHelper.SetRoundedRegion(this, S(12));
         }
 
         protected override void Dispose(bool disposing)
         {
+            CancelQrFlow();
             if (disposing)
             {
+                if (_qrCountdownTimer != null) { _qrCountdownTimer.Stop(); _qrCountdownTimer.Dispose(); }
+                SetAvatarBitmap(null);
+                SetQrBitmap(null);
                 if (_ownedIcon != null) _ownedIcon.Dispose();
                 if (_fontTitle != null) _fontTitle.Dispose();
                 if (_fontSub != null) _fontSub.Dispose();
@@ -1479,6 +2176,45 @@ namespace MiHyperConnectLite
                 if (_fontClose != null) _fontClose.Dispose();
             }
             base.Dispose(disposing);
+        }
+
+        private void SetAvatarBitmap(Image next)
+        {
+            if (_picAvatar == null || _picAvatar.IsDisposed) { if (next != null) next.Dispose(); return; }
+            var old = _picAvatar.Image;
+            _picAvatar.Image = next;
+            if (old != null) old.Dispose();
+        }
+
+        private void SetQrBitmap(Image next)
+        {
+            if (_picQr == null || _picQr.IsDisposed) { if (next != null) next.Dispose(); return; }
+            var old = _picQr.Image;
+            _picQr.Image = next;
+            if (old != null) old.Dispose();
+        }
+
+        private void CancelQrFlow()
+        {
+            try { _qrCountdownTimer.Stop(); } catch { }
+            var cts = Interlocked.Exchange(ref _qrCts, null);
+            if (cts != null)
+            {
+                try { cts.Cancel(); } catch { }
+                try { cts.Dispose(); } catch { }
+            }
+        }
+
+        private void ShowStatusView(bool refresh)
+        {
+            CancelQrFlow();
+            if (IsDisposed) return;
+            _qrPanel.Visible = false;
+            _statusPanel.Visible = true;
+            if (refresh)
+            {
+                var _ = RefreshStatusAsync();
+            }
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -1495,12 +2231,163 @@ namespace MiHyperConnectLite
             try
             {
                 if (IsDisposed) return;
+                ShowStatusView(false);
                 CenterToScreen();
                 Show();
                 Activate();
                 await RefreshStatusAsync();
             }
             catch { }
+        }
+
+        private async Task OnPrimaryClickAsync()
+        {
+            if (_officialRunning)
+            {
+                _btnPrimary.Enabled = false;
+                _lblTip.Text = "正在结束原版小米互联并恢复轻量版接管...";
+                try
+                {
+                if (_stopOfficialAndTakeOver != null)
+                {
+                    await Task.Run(() => _stopOfficialAndTakeOver());
+                }
+                await Task.Delay(1000);
+                await RefreshStatusAsync();
+                }
+                finally
+                {
+                    if (!IsDisposed) _btnPrimary.Enabled = true;
+                }
+                return;
+            }
+            await StartQrLoginFlowAsync();
+        }
+
+        private async Task OnSecondaryLeftClickAsync()
+        {
+            if (_loggedIn && !_officialRunning)
+            {
+                _btnSecondaryLeft.Enabled = false;
+                try
+                {
+                    if (_onLogout != null) await _onLogout();
+                    if (!IsDisposed) _lblTip.Text = "已退出轻量版账号并清除本机加密凭据。";
+                    await RefreshStatusAsync();
+                }
+                catch (Exception ex)
+                {
+                    if (!IsDisposed) _lblTip.Text = "退出失败：" + ex.Message;
+                }
+                finally
+                {
+                    if (!IsDisposed) _btnSecondaryLeft.Enabled = true;
+                }
+            }
+            else
+            {
+                await StartQrLoginFlowAsync();
+            }
+        }
+
+        private async Task StartQrLoginFlowAsync()
+        {
+            if (IsDisposed) return;
+            CancelQrFlow();
+            var cts = new CancellationTokenSource();
+            _qrCts = cts;
+            var ct = cts.Token;
+
+            _statusPanel.Visible = false;
+            _qrPanel.Visible = true;
+            _btnQrRefresh.Enabled = false;
+            _lblQrStatus.Text = "正在向小米账号获取登录二维码...";
+            _lblQrCountdown.Text = "";
+            SetQrBitmap(UiHelper.CreateQrPlaceholderBitmap(S(184), "加载中..."));
+
+            QrSession session;
+            try
+            {
+                session = await XiaomiQrLoginClient.CreateSessionAsync(_deviceId, ct);
+            }
+            catch (Exception ex)
+            {
+                if (!IsDisposed && !ct.IsCancellationRequested)
+                {
+                    SetQrBitmap(UiHelper.CreateQrPlaceholderBitmap(S(184), "加载失败"));
+                    _lblQrStatus.Text = "获取二维码失败：" + ex.Message;
+                    _btnQrRefresh.Enabled = true;
+                }
+                return;
+            }
+
+            if (IsDisposed || ct.IsCancellationRequested)
+            {
+                if (session.QrImage != null) session.QrImage.Dispose();
+                return;
+            }
+
+            if (session.QrImage != null)
+                SetQrBitmap(session.QrImage);
+            else
+                SetQrBitmap(UiHelper.CreateQrPlaceholderBitmap(S(184), "二维码为空"));
+            _lblQrStatus.Text = session.QrTips;
+            _qrExpiresAtUtc = session.ExpiresAtUtc;
+            _qrCountdownTimer.Start();
+            UpdateQrCountdown();
+            _btnQrRefresh.Enabled = true;
+
+            while (!IsDisposed && !ct.IsCancellationRequested)
+            {
+                var res = await XiaomiQrLoginClient.PollOnceAsync(session, ct);
+                if (IsDisposed || ct.IsCancellationRequested) break;
+
+                if (res.Status == "success" && res.Account != null)
+                {
+                    CancelQrFlow();
+                    _lblQrStatus.Text = "登录成功，正在同步至底层互联引擎...";
+                    try
+                    {
+                        if (_onQrLoginSuccess != null) await _onQrLoginSuccess(res.Account);
+                    }
+                    catch { }
+                    ShowStatusView(true);
+                    return;
+                }
+                if (res.Status == "expired" || res.Status == "cancelled")
+                {
+                    _qrCountdownTimer.Stop();
+                    SetQrBitmap(UiHelper.CreateQrPlaceholderBitmap(S(184), res.Status == "expired" ? "已过期" : "已取消"));
+                    _lblQrStatus.Text = res.Message;
+                    _lblQrCountdown.Text = "";
+                    return;
+                }
+                if (res.Status == "failed")
+                {
+                    _lblQrStatus.Text = res.Message;
+                    try { await Task.Delay(2500, ct); } catch { break; }
+                    continue;
+                }
+
+                if (!string.IsNullOrEmpty(res.Message))
+                    _lblQrStatus.Text = res.Message;
+                try { await Task.Delay(Math.Max(1, session.IntervalSeconds) * 1000, ct); } catch { break; }
+            }
+        }
+
+        private void UpdateQrCountdown()
+        {
+            if (IsDisposed || !_qrPanel.Visible) return;
+            int left = (int)Math.Ceiling((_qrExpiresAtUtc - DateTime.UtcNow).TotalSeconds);
+            if (left <= 0)
+            {
+                _lblQrCountdown.Text = "二维码已过期，请刷新";
+                _qrCountdownTimer.Stop();
+            }
+            else
+            {
+                _lblQrCountdown.Text = string.Format("二维码有效期剩余 {0} 秒", left);
+            }
         }
 
         public async Task RefreshStatusAsync()
@@ -1513,7 +2400,6 @@ namespace MiHyperConnectLite
                 if (_getEnvironmentSummary != null)
                     _lblEnvInfo.Text = _getEnvironmentSummary();
 
-                // 1. 单独查询账号状态，避免设备刷新失败污染登录状态显示
                 AccountInfo info;
                 try
                 {
@@ -1522,18 +2408,22 @@ namespace MiHyperConnectLite
                 catch (Exception ex)
                 {
                     if (IsDisposed || myGen != _refreshGen) return;
+                    _officialRunning = false;
+                    _loggedIn = false;
                     _statusBadge.BackColor = Color.FromArgb(229, 72, 77);
                     _lblAccountName.Text = "未连接到底层互联服务";
                     _lblAccountSub.Text = ex.Message;
                     _lblServiceInfo.Text = "请确认已安装原版小米互联且系统服务已启动";
+                    _btnPrimary.Text = "扫码登录小米账号";
+                    _btnSecondaryLeft.Text = "重试连接";
+                    SetAvatarBitmap(UiHelper.CreateCircularAvatar(null, "", S(42)));
                     return;
                 }
 
                 if (IsDisposed || myGen != _refreshGen) return;
                 ApplyAccountInfo(info);
 
-                // 2. 登录成功后再独立刷新在线设备数
-                if (info.LoggedIn && _refreshOnlineCount != null)
+                if (info.LoggedIn && !info.OfficialAppRunning && !info.ConflictActive && _refreshOnlineCount != null)
                 {
                     try
                     {
@@ -1557,22 +2447,94 @@ namespace MiHyperConnectLite
         public void ApplyAccountInfo(AccountInfo info)
         {
             if (info == null || IsDisposed) return;
+            _officialRunning = info.OfficialAppRunning;
+            _loggedIn = info.LoggedIn;
+
+            UpdateAvatar(info);
+
+            if (info.ConflictActive)
+            {
+                _statusBadge.BackColor = Color.FromArgb(245, 158, 11);
+                _lblAccountName.Text = "已避让小米电脑管家";
+                _lblAccountSub.Text = "检测到管家正在运行或接管互联通道";
+                _lblServiceInfo.Text = "退出小米电脑管家后，轻量版将自动恢复接管";
+                _btnPrimary.Text = "扫码登录小米账号（预存账号）";
+                _btnSecondaryLeft.Text = _loggedIn ? "退出登录" : "内置扫码登录";
+                _btnSecondaryLeft.Enabled = true;
+                return;
+            }
+
+            if (info.OfficialAppRunning)
+            {
+                _statusBadge.BackColor = Color.FromArgb(37, 118, 246);
+                _lblAccountName.Text = "原版小米互联运行中";
+                _lblAccountSub.Text = "轻量版已主动让出通道，避免双端冲突";
+                _lblServiceInfo.Text = "点击下方按钮可直接切回轻量模式，或关闭原版进程";
+                _btnPrimary.Text = "结束原版并切回轻量版";
+                _btnSecondaryLeft.Text = "扫码登录小米账号";
+                _btnSecondaryLeft.Enabled = true;
+                return;
+            }
+
             if (info.LoggedIn)
             {
                 _statusBadge.BackColor = Color.FromArgb(34, 178, 98);
                 _lblAccountName.Text = !string.IsNullOrEmpty(info.DisplayName) ? info.DisplayName : "已登录小米账号";
                 _lblAccountSub.Text = !string.IsNullOrEmpty(info.UserId)
                     ? string.Format("小米账号 ID：{0}{1}", info.UserId, info.TokenAvailable ? "（凭证就绪）" : "")
-                    : "小米账号已通过本机 SSO 认证";
-                _btnOfficialLogin.Text = "打开原版小米互联（切换 / 退出账号）";
+                    : "小米账号已就绪";
+                _btnPrimary.Text = "切换账号（内置扫码）";
+                _btnSecondaryLeft.Text = "退出登录";
+                _btnSecondaryLeft.Enabled = true;
             }
             else
             {
                 _statusBadge.BackColor = Color.FromArgb(245, 158, 11);
                 _lblAccountName.Text = "未登录小米账号";
-                _lblAccountSub.Text = !string.IsNullOrEmpty(info.StatusMessage) ? info.StatusMessage : "请点击下方按钮在原版小米互联中完成登录";
-                _btnOfficialLogin.Text = "打开原版小米互联登录 / 扫码";
+                _lblAccountSub.Text = !string.IsNullOrEmpty(info.StatusMessage) ? info.StatusMessage : "点击下方按钮直接扫码登录小米账号";
+                _btnPrimary.Text = "扫码登录小米账号";
+                _btnSecondaryLeft.Text = "退出登录";
+                _btnSecondaryLeft.Enabled = false;
                 _lblServiceInfo.Text = "登录并启用引擎后，无需启动原版主程序即可互传与同步剪贴板";
+            }
+        }
+
+        private void UpdateAvatar(AccountInfo info)
+        {
+            Image raw = null;
+            try
+            {
+                if (!string.IsNullOrEmpty(info.UserId) && !string.IsNullOrEmpty(_localIconsDir))
+                {
+                    string p = Path.Combine(_localIconsDir, GetAvatarFileName(info.UserId));
+                    if (File.Exists(p))
+                    {
+                        using (var fs = new FileStream(p, FileMode.Open, FileAccess.Read))
+                        using (var tmp = Image.FromStream(fs))
+                            raw = new Bitmap(tmp);
+                    }
+                }
+            }
+            catch { }
+            try
+            {
+                string initial = !string.IsNullOrEmpty(info.DisplayName) ? info.DisplayName : "";
+                SetAvatarBitmap(UiHelper.CreateCircularAvatar(raw, initial, S(42)));
+            }
+            finally
+            {
+                if (raw != null) raw.Dispose();
+            }
+        }
+
+        public static string GetAvatarFileName(string userId)
+        {
+            using (var md5 = MD5.Create())
+            {
+                byte[] h = md5.ComputeHash(Encoding.UTF8.GetBytes(userId ?? ""));
+                var sb = new StringBuilder();
+                for (int i = 0; i < 5 && i < h.Length; i++) sb.Append(h[i].ToString("x2"));
+                return "avatar_" + sb.ToString() + ".png";
             }
         }
 
@@ -1585,12 +2547,12 @@ namespace MiHyperConnectLite
             {
                 string msg = await _acceptPrivacy();
                 if (!IsDisposed) _lblTip.Text = msg;
-                await Task.Delay(1000);
+                await Task.Delay(800);
                 await RefreshStatusAsync();
             }
             catch (Exception ex)
             {
-                if (!IsDisposed) _lblTip.Text = "启用未成功：" + ex.Message + "。可尝试先打开一次原版小米互联并完成隐私确认。";
+                if (!IsDisposed) _lblTip.Text = "启用未成功：" + ex.Message;
             }
             finally
             {
@@ -2395,20 +3357,28 @@ namespace MiHyperConnectLite
         private void LoadIcons()
         {
             string[] names = { "my_phone", "my_pad", "my_pc", "other_phone", "other_pad", "other_computer" };
+            string[] dirs = new[] { _iconsDir, StateStore.LocalIconsDir };
             foreach (var n in names)
             {
-                string p = Path.Combine(_iconsDir, n + ".png");
-                if (File.Exists(p))
+                bool loaded = false;
+                foreach (var d in dirs)
                 {
-                    try
+                    if (string.IsNullOrEmpty(d)) continue;
+                    string p = Path.Combine(d, n + ".png");
+                    if (File.Exists(p))
                     {
-                        using (var fs = new FileStream(p, FileMode.Open, FileAccess.Read))
-                        using (var tmp = Image.FromStream(fs))
-                            _iconCache[n] = new Bitmap(tmp);
-                        continue;
+                        try
+                        {
+                            using (var fs = new FileStream(p, FileMode.Open, FileAccess.Read))
+                            using (var tmp = Image.FromStream(fs))
+                                _iconCache[n] = new Bitmap(tmp);
+                            loaded = true;
+                            break;
+                        }
+                        catch { }
                     }
-                    catch { }
                 }
+                if (loaded) continue;
                 bool same = n.StartsWith("my_");
                 string kind = n.Contains("pad") ? "pad" : (n.Contains("pc") || n.Contains("computer") ? "pc" : "phone");
                 _iconCache[n] = UiHelper.CreateFallbackDeviceIcon(kind, same);
@@ -2601,6 +3571,7 @@ namespace MiHyperConnectLite
         private readonly string _iconsDir;
         private readonly SynchronizationContext _uiCtx;
         private readonly AppState _state;
+        private StoredAccount _savedAccount;
 
         private readonly InterconnectPipeHost _pipeHost;
         private readonly ProgressPopupForm _popup;
@@ -2646,10 +3617,11 @@ namespace MiHyperConnectLite
         {
             _uiCtx = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
             _exeDir = Path.GetDirectoryName(Process.GetCurrentProcess().MainModule.FileName);
-            _iconsDir = Path.Combine(_exeDir, "icons");
-            _state = StateStore.Load();
-
+            _iconsDir = StateStore.LocalIconsDir;
             Directory.CreateDirectory(StateStore.StateDir);
+            UiHelper.EnsureLocalIconCache(_iconsDir);
+            _state = StateStore.Load();
+            _savedAccount = AccountStore.Load();
             _daemonLogFile = Path.Combine(StateStore.StateDir, "daemon.log");
 
             _cachedReceiveDir = HyperConnectLocator.GetReceiveDirectoryFromRegistry();
@@ -2667,10 +3639,14 @@ namespace MiHyperConnectLite
 
             _loginForm = new AccountLoginForm(
                 _iconsDir,
+                _state.DeviceId,
                 _state.PrivacyAcceptedInLite,
                 FetchAccountStatusAsync,
+                OnQrLoginSuccessAsync,
+                LogoutAsync,
                 AcceptPrivacyConsentAsync,
                 LaunchOfficialHyperConnect,
+                StopOfficialAndTakeOver,
                 async () => (await FetchOnlineDevicesAsync()).Count(d => d.Online && d.CanFileTransfer),
                 GetEnvironmentSummary);
             var h3 = _loginForm.Handle;
@@ -2846,6 +3822,113 @@ namespace MiHyperConnectLite
             try { _shutdownEvent.Dispose(); } catch { }
 
             ExitThread();
+        }
+
+        private void StopOfficialAndTakeOver()
+        {
+            _yieldUntil = DateTime.MinValue;
+            var procs = Process.GetProcessesByName("hyperConnect");
+            foreach (var p in procs)
+            {
+                try { p.Kill(); } catch { }
+                finally { try { p.Dispose(); } catch { } }
+            }
+            for (int i = 0; i < 15 && IsProcessRunning("hyperConnect"); i++)
+                Thread.Sleep(100);
+            _wasHyperRunning = false;
+            WriteLog("Stopped official hyperConnect.exe by user request; resuming lightweight host.");
+            _uiCtx.Post(_ =>
+            {
+                if (_exiting) return;
+                UpdateTrayTooltip();
+                if (!_conflictActive && !_pipeHost.ProtocolMismatch)
+                {
+                    _pipeHost.Start();
+                    EnsureContinuityConnectedAsync(true);
+                }
+            }, null);
+        }
+
+        private async Task OnQrLoginSuccessAsync(StoredAccount acc)
+        {
+            if (acc == null || !acc.IsValid) return;
+            _savedAccount = acc;
+            bool saved = AccountStore.Save(acc);
+            WriteLog(string.Format("QR login succeeded (userId={0}, dpapiSaved={1}).", acc.UserId, saved));
+
+            // 异步下载并缓存头像到本机（不随软件分发）
+            if (!string.IsNullOrEmpty(acc.AvatarUrl))
+            {
+                try
+                {
+                    using (var cts = new CancellationTokenSource(8000))
+                    using (var bmp = await XiaomiQrLoginClient.DownloadBitmapAsync(acc.AvatarUrl, 8000, cts.Token))
+                    {
+                        if (bmp != null)
+                        {
+                            Directory.CreateDirectory(_iconsDir);
+                            string p = Path.Combine(_iconsDir, AccountLoginForm.GetAvatarFileName(acc.UserId));
+                            bmp.Save(p, System.Drawing.Imaging.ImageFormat.Png);
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            await SyncSavedAccountToPipeAsync();
+        }
+
+        private async Task SyncSavedAccountToPipeAsync()
+        {
+            var acc = _savedAccount;
+            if (acc == null || !acc.IsValid || !_pipeHost.IsConnected) return;
+            try
+            {
+                var payload = new Dictionary<string, object>
+                {
+                    { "loggedIn", true },
+                    { "userId", acc.UserId },
+                    { "cUserId", acc.CUserId ?? "" },
+                    { "passToken", acc.PassToken },
+                    { "nickName", acc.NickName ?? "" },
+                    { "avatarUrl", acc.AvatarUrl ?? "" }
+                };
+                await _pipeHost.CallRpcAsync("interconnect.syncAccount", payload, 6000);
+                WriteLog("RPC interconnect.syncAccount completed (connected=" + _pipeHost.IsConnected + ").");
+            }
+            catch (Exception ex)
+            {
+                WriteLog("RPC interconnect.syncAccount warning: " + ex.Message);
+            }
+        }
+
+        private async Task LogoutAsync()
+        {
+            string oldUid = _savedAccount != null ? _savedAccount.UserId : "";
+            _savedAccount = null;
+            AccountStore.Clear();
+            if (!string.IsNullOrEmpty(oldUid))
+            {
+                try
+                {
+                    string av = Path.Combine(_iconsDir, AccountLoginForm.GetAvatarFileName(oldUid));
+                    if (File.Exists(av)) File.Delete(av);
+                }
+                catch { }
+            }
+            WriteLog("Local DPAPI account cleared by logout.");
+            if (_pipeHost.IsConnected)
+            {
+                try
+                {
+                    await _pipeHost.CallRpcAsync("interconnect.syncAccount", new Dictionary<string, object> { { "loggedIn", false } }, 5000);
+                    WriteLog("RPC interconnect.syncAccount(loggedOut) sent.");
+                }
+                catch (Exception ex)
+                {
+                    WriteLog("RPC logout sync warning: " + ex.Message);
+                }
+            }
         }
 
         private void LaunchOfficialHyperConnect()
@@ -3192,6 +4275,7 @@ namespace MiHyperConnectLite
                     _picker.Hide();
                     KillStandaloneContinuity();
                     UpdateTrayTooltip();
+                    if (_loginForm.Visible) { var _ = _loginForm.RefreshStatusAsync(); }
                 }
                 return;
             }
@@ -3205,6 +4289,7 @@ namespace MiHyperConnectLite
                 UpdateTrayTooltip();
                 _pipeHost.Start();
                 EnsureContinuityConnectedAsync(false);
+                if (_loginForm.Visible) { var _ = _loginForm.RefreshStatusAsync(); }
                 return;
             }
 
@@ -3245,7 +4330,13 @@ namespace MiHyperConnectLite
                     }
                 }
 
-                // 2. 开启跨设备剪贴板同步
+                // 2. 若本机保存有 DPAPI 加密的小米账号，重连时自动同步至底层引擎
+                if (_savedAccount != null && _savedAccount.IsValid)
+                {
+                    await SyncSavedAccountToPipeAsync();
+                }
+
+                // 3. 开启跨设备剪贴板同步
                 try
                 {
                     var clipRes = await _pipeHost.CallRpcAsync("interconnect.setFeatureSetting", new Dictionary<string, object>
@@ -3260,7 +4351,7 @@ namespace MiHyperConnectLite
                     WriteLog("RPC setFeatureSetting(crossDeviceClipboardEnabled) warning: " + ex.Message);
                 }
 
-                // 3. 缓存原生接收目录
+                // 4. 缓存原生接收目录
                 try
                 {
                     var feat = await _pipeHost.CallRpcAsync("interconnect.getFeatureSettings", new Dictionary<string, object>(), 5000) as Dictionary<string, object>;
@@ -3273,7 +4364,7 @@ namespace MiHyperConnectLite
                 }
                 catch { }
 
-                // 4. 预热设备列表（不在每次重连时强行弹窗打扰用户）
+                // 5. 预热设备列表（不在每次重连时强行弹窗打扰用户）
                 try { await FetchOnlineDevicesAsync(); } catch { }
 
                 if (_loginForm.Visible)
@@ -3306,6 +4397,9 @@ namespace MiHyperConnectLite
             StateStore.Save(_state);
             WriteLog("RPC interconnect.acceptPrivacyConsent result: " + (res != null ? new JavaScriptSerializer().Serialize(res) : "null"));
 
+            if (_savedAccount != null && _savedAccount.IsValid)
+                await SyncSavedAccountToPipeAsync();
+
             try
             {
                 await _pipeHost.CallRpcAsync("interconnect.setFeatureSetting", new Dictionary<string, object>
@@ -3322,15 +4416,53 @@ namespace MiHyperConnectLite
         private async Task<AccountInfo> FetchAccountStatusAsync()
         {
             if (_conflictActive)
-                return new AccountInfo { LoggedIn = false, StatusMessage = "检测到小米电脑管家运行中，已自动避让" };
+                return new AccountInfo { ConflictActive = true, LoggedIn = (_savedAccount != null && _savedAccount.IsValid), UserId = _savedAccount != null ? _savedAccount.UserId : "", DisplayName = _savedAccount != null ? _savedAccount.NickName : "", StatusMessage = "检测到小米电脑管家运行中，已自动避让" };
+
+            if (_wasHyperRunning || IsProcessRunning("hyperConnect"))
+                return new AccountInfo { OfficialAppRunning = true, LoggedIn = (_savedAccount != null && _savedAccount.IsValid), UserId = _savedAccount != null ? _savedAccount.UserId : "", DisplayName = _savedAccount != null ? _savedAccount.NickName : "", StatusMessage = "原版小米互联运行中，轻量版已自动让出通道" };
 
             for (int i = 0; i < 15 && !_pipeHost.IsConnected; i++)
+            {
+                if (_conflictActive) return new AccountInfo { ConflictActive = true };
+                if (_wasHyperRunning || IsProcessRunning("hyperConnect")) return new AccountInfo { OfficialAppRunning = true };
                 await Task.Delay(200);
+            }
 
             if (!_pipeHost.IsConnected)
-                throw new Exception("底层互联服务尚未连接，请确认已安装原版小米互联且服务已运行");
+                throw new Exception("底层互联服务尚未连接，请确认已安装原版小米互联且系统服务已运行");
 
             var res = await _pipeHost.CallRpcAsync("interconnect.getAccountStatus", new Dictionary<string, object>(), 5000) as Dictionary<string, object>;
+            var info = ParseAccountInfo(res);
+            WriteLog(string.Format("AccountStatus check: loggedIn={0}, tokenAvailable={1}, hasUserId={2}, hasSavedDpapi={3}",
+                info.LoggedIn, info.TokenAvailable, !string.IsNullOrEmpty(info.UserId), _savedAccount != null && _savedAccount.IsValid));
+
+            // 若原生尚未同步账号但本机存在 DPAPI 凭据，尝试自动补同步一次
+            if (!info.LoggedIn && _savedAccount != null && _savedAccount.IsValid)
+            {
+                await SyncSavedAccountToPipeAsync();
+                await Task.Delay(250);
+                res = await _pipeHost.CallRpcAsync("interconnect.getAccountStatus", new Dictionary<string, object>(), 5000) as Dictionary<string, object>;
+                info = ParseAccountInfo(res);
+            }
+
+            // 原生 getAccountStatus 不含昵称/头像，优先用本机 DPAPI 资料补齐
+            if (_savedAccount != null && _savedAccount.IsValid)
+            {
+                if (!info.LoggedIn)
+                {
+                    info.LoggedIn = true;
+                    info.StatusMessage = "已通过内置扫码登录（等待底层同步）";
+                }
+                if (string.IsNullOrEmpty(info.UserId)) info.UserId = _savedAccount.UserId;
+                if (string.IsNullOrEmpty(info.DisplayName) && !string.IsNullOrEmpty(_savedAccount.NickName))
+                    info.DisplayName = _savedAccount.NickName;
+                if (string.IsNullOrEmpty(info.AvatarUrl)) info.AvatarUrl = _savedAccount.AvatarUrl;
+            }
+            return info;
+        }
+
+        private static AccountInfo ParseAccountInfo(Dictionary<string, object> res)
+        {
             var info = new AccountInfo();
             if (res == null)
             {
