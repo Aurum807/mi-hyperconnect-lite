@@ -29,8 +29,8 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("Aurum807")]
 [assembly: AssemblyProduct("小米互联轻量版 (Mi HyperConnect Lite)")]
 [assembly: AssemblyCopyright("Copyright © 2026 Aurum807 (MIT License)")]
-[assembly: AssemblyVersion("1.3.1.0")]
-[assembly: AssemblyFileVersion("1.3.1.0")]
+[assembly: AssemblyVersion("1.3.2.0")]
+[assembly: AssemblyFileVersion("1.3.2.0")]
 
 namespace MiHyperConnectLite
 {
@@ -48,6 +48,13 @@ namespace MiHyperConnectLite
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool DestroyIcon(IntPtr hIcon);
 
+        [DllImport("dwmapi.dll")]
+        public static extern int DwmSetWindowAttribute(IntPtr hwnd, int dwAttribute, ref int pvAttribute, int cbAttribute);
+
+        public const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+        public const int DWMWCP_ROUND = 2;
+        public const int DWMWA_BORDER_COLOR = 34;
+
         public static readonly IntPtr DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = new IntPtr(-4);
         public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
         public const uint SWP_NOSIZE = 0x0001;
@@ -58,7 +65,7 @@ namespace MiHyperConnectLite
     static class Program
     {
         public const string AppTitle = "小米互联轻量版";
-        public const string AppVersion = "1.3.1";
+        public const string AppVersion = "1.3.2";
         public const string SendQueuePipeName = "MiHyperConnectLite_SendQueue_v1";
         public const string YieldEventName = "Local\\MiHyperConnectLite_YieldEvent_v1";
         public const string ShowLoginEventName = "Local\\MiHyperConnectLite_ShowLogin_v1";
@@ -1550,7 +1557,9 @@ namespace MiHyperConnectLite
         public static GraphicsPath CreateRoundedRect(Rectangle bounds, int radius)
         {
             var path = new GraphicsPath();
-            int d = radius * 2;
+            int maxR = Math.Min(bounds.Width, bounds.Height) / 2;
+            int r = Math.Max(1, Math.Min(radius, maxR));
+            int d = r * 2;
             path.AddArc(bounds.X, bounds.Y, d, d, 180, 90);
             path.AddArc(bounds.Right - d, bounds.Y, d, d, 270, 90);
             path.AddArc(bounds.Right - d, bounds.Bottom - d, d, d, 0, 90);
@@ -1561,13 +1570,57 @@ namespace MiHyperConnectLite
 
         public static void SetRoundedRegion(Control control, int radius)
         {
-            if (control == null || control.IsDisposed) return;
+            if (control == null || control.IsDisposed || control.Width <= 2 || control.Height <= 2) return;
             using (var path = CreateRoundedRect(new Rectangle(0, 0, control.Width, control.Height), radius))
             {
                 var oldRegion = control.Region;
                 control.Region = new Region(path);
                 if (oldRegion != null) oldRegion.Dispose();
             }
+        }
+
+        public static void RoundControl(Control control, int radius, Color? borderColor = null)
+        {
+            if (control == null || control.IsDisposed) return;
+            SetRoundedRegion(control, radius);
+            if (borderColor.HasValue)
+            {
+                Color bc = borderColor.Value;
+                control.Paint += (s, e) =>
+                {
+                    if (control.Width <= 2 || control.Height <= 2) return;
+                    e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                    using (var path = CreateRoundedRect(new Rectangle(0, 0, control.Width - 1, control.Height - 1), radius))
+                    using (var pen = new Pen(bc, 1f))
+                        e.Graphics.DrawPath(pen, path);
+                };
+            }
+        }
+
+        public static bool ApplyWindowRounding(Form form, int fallbackRadius)
+        {
+            if (form == null || form.IsDisposed) return false;
+            try
+            {
+                if (form.IsHandleCreated)
+                {
+                    int pref = NativeMethods.DWMWCP_ROUND;
+                    int hr = NativeMethods.DwmSetWindowAttribute(form.Handle, NativeMethods.DWMWA_WINDOW_CORNER_PREFERENCE, ref pref, sizeof(int));
+                    if (hr == 0)
+                    {
+                        // 细微浅灰原生边框（BGR 格式：#D8DEE8 -> 0x00E8DED8）
+                        int borderBgr = 0x00E8DED8;
+                        try { NativeMethods.DwmSetWindowAttribute(form.Handle, NativeMethods.DWMWA_BORDER_COLOR, ref borderBgr, sizeof(int)); } catch { }
+                        var oldRegion = form.Region;
+                        form.Region = null;
+                        if (oldRegion != null) oldRegion.Dispose();
+                        return true;
+                    }
+                }
+            }
+            catch { }
+            SetRoundedRegion(form, fallbackRadius);
+            return false;
         }
 
         public static void SetEllipseRegion(Control control)
@@ -1899,10 +1952,11 @@ namespace MiHyperConnectLite
         private readonly Func<Task<int>> _refreshOnlineCount;
         private readonly Func<string> _getEnvironmentSummary;
         private readonly Func<string> _getCurrentReceiveDir;
-        private readonly Func<string, bool, Task<string>> _applyReceiveDirAsync;
+        private readonly Action<string> _openSavePathStage;
         private readonly Action _requestReconnect;
         private readonly bool _initialPrivacyAccepted;
         private bool _allowClose = false;
+        private bool _nativeRound = false;
         private bool _officialRunning = false;
         private bool _loggedIn = false;
         private bool _disconnected = false;
@@ -1936,17 +1990,6 @@ namespace MiHyperConnectLite
         private readonly Label _lblQrCountdown;
         private readonly Button _btnQrRefresh;
         private readonly Button _btnQrBack;
-
-        private readonly Panel _savePathPanel;
-        private readonly Label _lblCurPath;
-        private readonly Label _lblCurFreeSpace;
-        private readonly TextBox _txtSavePath;
-        private readonly Label _lblPathValidation;
-        private readonly CheckBox _chkRestartOnSave;
-        private readonly Button _btnSavePath;
-        private readonly Button _btnOpenCurPath;
-        private readonly Button _btnPathBack;
-        private readonly Label _lblPathResult;
 
         private readonly Icon _ownedIcon;
         private readonly Font _fontTitle;
@@ -1996,7 +2039,7 @@ namespace MiHyperConnectLite
             Func<Task<int>> refreshOnlineCount,
             Func<string> getEnvironmentSummary,
             Func<string> getCurrentReceiveDir,
-            Func<string, bool, Task<string>> applyReceiveDirAsync,
+            Action<string> openSavePathStage,
             Action requestReconnect)
         {
             _localIconsDir = iconsDir;
@@ -2011,7 +2054,7 @@ namespace MiHyperConnectLite
             _refreshOnlineCount = refreshOnlineCount;
             _getEnvironmentSummary = getEnvironmentSummary;
             _getCurrentReceiveDir = getCurrentReceiveDir;
-            _applyReceiveDirAsync = applyReceiveDirAsync;
+            _openSavePathStage = openSavePathStage;
             _requestReconnect = requestReconnect;
             using (var g = Graphics.FromHwnd(IntPtr.Zero)) _dpi = g.DpiX / 96.0f;
 
@@ -2088,6 +2131,7 @@ namespace MiHyperConnectLite
                 Size = new Size(S(404), S(130)),
                 BackColor = Color.FromArgb(242, 246, 252)
             };
+            UiHelper.RoundControl(card, S(10), Color.FromArgb(228, 234, 244));
 
             _picAvatar = new PictureBox
             {
@@ -2132,6 +2176,7 @@ namespace MiHyperConnectLite
             _btnRefresh.FlatAppearance.BorderSize = 0;
             _btnRefresh.FlatAppearance.MouseOverBackColor = Color.FromArgb(216, 224, 236);
             _btnRefresh.Click += async (s, e) => await RefreshStatusAsync();
+            UiHelper.RoundControl(_btnRefresh, S(6));
 
             _lblAccountSub = new Label
             {
@@ -2190,6 +2235,7 @@ namespace MiHyperConnectLite
             _btnPrimary.FlatAppearance.BorderSize = 0;
             _btnPrimary.FlatAppearance.MouseOverBackColor = Color.FromArgb(25, 103, 228);
             _btnPrimary.Click += async (s, e) => await OnPrimaryClickAsync();
+            UiHelper.RoundControl(_btnPrimary, S(8));
 
             // 次级按钮行：左侧「退出登录 / 重试连接 / 扫码登录」 · 右侧「打开原版小米互联」
             _btnSecondaryLeft = new Button
@@ -2207,6 +2253,7 @@ namespace MiHyperConnectLite
             _btnSecondaryLeft.FlatAppearance.BorderSize = 0;
             _btnSecondaryLeft.FlatAppearance.MouseOverBackColor = Color.FromArgb(222, 228, 238);
             _btnSecondaryLeft.Click += async (s, e) => await OnSecondaryLeftClickAsync();
+            UiHelper.RoundControl(_btnSecondaryLeft, S(8));
 
             _btnSecondaryRight = new Button
             {
@@ -2228,6 +2275,7 @@ namespace MiHyperConnectLite
                 if (_openOfficialApp != null) _openOfficialApp();
                 var _ = RefreshStatusAsync();
             };
+            UiHelper.RoundControl(_btnSecondaryRight, S(8));
 
             // 隐私同意与启用引擎
             _chkPrivacy = new CheckBox
@@ -2245,7 +2293,7 @@ namespace MiHyperConnectLite
 
             _btnEnableEngine = new Button
             {
-                Text = "启用底层互传与剪贴板引擎",
+                Text = "启用引擎并进入路径设置 →",
                 ForeColor = Color.FromArgb(37, 118, 246),
                 BackColor = Color.FromArgb(236, 243, 255),
                 FlatStyle = FlatStyle.Flat,
@@ -2259,6 +2307,7 @@ namespace MiHyperConnectLite
             _btnEnableEngine.FlatAppearance.BorderSize = 0;
             _btnEnableEngine.FlatAppearance.MouseOverBackColor = Color.FromArgb(220, 233, 255);
             _btnEnableEngine.Click += async (s, e) => await OnEnableEngineClickAsync();
+            UiHelper.RoundControl(_btnEnableEngine, S(8));
 
             _lblPathPreview = new Label
             {
@@ -2283,14 +2332,14 @@ namespace MiHyperConnectLite
                 Cursor = Cursors.Hand,
                 TabStop = false
             };
-            _btnOpenSavePath.FlatAppearance.BorderSize = 1;
-            _btnOpenSavePath.FlatAppearance.BorderColor = Color.FromArgb(198, 214, 242);
+            _btnOpenSavePath.FlatAppearance.BorderSize = 0;
             _btnOpenSavePath.FlatAppearance.MouseOverBackColor = Color.FromArgb(234, 242, 255);
-            _btnOpenSavePath.Click += (s, e) => ShowSavePathStage();
+            _btnOpenSavePath.Click += (s, e) => TransitionToSavePathWindow("");
+            UiHelper.RoundControl(_btnOpenSavePath, S(8), Color.FromArgb(198, 214, 242));
 
             _lblTip = new Label
             {
-                Text = "说明：内置扫码登录直接对接小米账号官方接口，凭据使用 Windows DPAPI 本机加密保存；点击上方按钮可关闭当前页并进入自定义文件存储路径设置。",
+                Text = "说明：内置扫码登录凭据以 Windows DPAPI 加密保存；点击上方任意「→」按钮将关闭当前启动页，进入独立的自定义文件存储路径窗口。",
                 ForeColor = Color.FromArgb(120, 128, 140),
                 Font = _fontSmall,
                 Location = new Point(S(20), S(373)),
@@ -2390,6 +2439,7 @@ namespace MiHyperConnectLite
             _btnQrRefresh.FlatAppearance.BorderSize = 0;
             _btnQrRefresh.FlatAppearance.MouseOverBackColor = Color.FromArgb(25, 103, 228);
             _btnQrRefresh.Click += async (s, e) => await StartQrLoginFlowAsync();
+            UiHelper.RoundControl(_btnQrRefresh, S(8));
 
             _btnQrBack = new Button
             {
@@ -2406,6 +2456,7 @@ namespace MiHyperConnectLite
             _btnQrBack.FlatAppearance.BorderSize = 0;
             _btnQrBack.FlatAppearance.MouseOverBackColor = Color.FromArgb(222, 228, 238);
             _btnQrBack.Click += (s, e) => ShowStatusView(true);
+            UiHelper.RoundControl(_btnQrBack, S(8));
 
             _qrPanel.Controls.Add(_lblQrTitle);
             _qrPanel.Controls.Add(qrCard);
@@ -2414,287 +2465,28 @@ namespace MiHyperConnectLite
             _qrPanel.Controls.Add(_btnQrRefresh);
             _qrPanel.Controls.Add(_btnQrBack);
 
-            // === 视图 3：第二页面（自定义文件存储路径） ===
-            _savePathPanel = new Panel
-            {
-                Location = new Point(0, S(68)),
-                Size = new Size(S(444), S(420)),
-                BackColor = Color.Transparent,
-                Visible = false
-            };
-
-            var lblPathTitle = new Label
-            {
-                Text = "自定义接收文件存储路径",
-                ForeColor = Color.FromArgb(24, 28, 34),
-                Font = _fontCardTitle,
-                Location = new Point(S(20), S(6)),
-                Size = new Size(S(404), S(24)),
-                UseCompatibleTextRendering = false
-            };
-
-            var lblPathDesc = new Label
-            {
-                Text = "设置手机、平板发往本机的默认保存目录（与官方小米互联共享设置）",
-                ForeColor = Color.FromArgb(100, 108, 120),
-                Font = _fontSmall,
-                Location = new Point(S(20), S(32)),
-                Size = new Size(S(404), S(18)),
-                UseCompatibleTextRendering = false
-            };
-
-            var curPathCard = new Panel
-            {
-                Location = new Point(S(20), S(58)),
-                Size = new Size(S(404), S(62)),
-                BackColor = Color.FromArgb(242, 246, 252)
-            };
-
-            var lblCurTag = new Label
-            {
-                Text = "当前生效路径",
-                ForeColor = Color.FromArgb(37, 118, 246),
-                Font = _fontSub,
-                Location = new Point(S(14), S(9)),
-                Size = new Size(S(150), S(18)),
-                UseCompatibleTextRendering = false
-            };
-
-            _lblCurFreeSpace = new Label
-            {
-                Text = "",
-                ForeColor = Color.FromArgb(110, 118, 130),
-                Font = _fontSmall,
-                Location = new Point(S(170), S(9)),
-                Size = new Size(S(220), S(18)),
-                TextAlign = ContentAlignment.MiddleRight,
-                UseCompatibleTextRendering = false
-            };
-
-            _lblCurPath = new Label
-            {
-                Text = "",
-                ForeColor = Color.FromArgb(24, 28, 34),
-                Font = _fontBody,
-                Location = new Point(S(14), S(31)),
-                Size = new Size(S(376), S(22)),
-                AutoEllipsis = true,
-                UseCompatibleTextRendering = false
-            };
-
-            curPathCard.Controls.Add(lblCurTag);
-            curPathCard.Controls.Add(_lblCurFreeSpace);
-            curPathCard.Controls.Add(_lblCurPath);
-
-            var lblInputTag = new Label
-            {
-                Text = "选择或输入新的存储路径：",
-                ForeColor = Color.FromArgb(52, 60, 72),
-                Font = _fontBody,
-                Location = new Point(S(20), S(132)),
-                Size = new Size(S(404), S(18)),
-                UseCompatibleTextRendering = false
-            };
-
-            var txtBorder = new Panel
-            {
-                Location = new Point(S(20), S(154)),
-                Size = new Size(S(312), S(34)),
-                BackColor = Color.White
-            };
-            txtBorder.Paint += (s, e) =>
-            {
-                using (var pen = new Pen(Color.FromArgb(202, 212, 228), Math.Max(1f, _dpi)))
-                    e.Graphics.DrawRectangle(pen, 0, 0, txtBorder.Width - 1, txtBorder.Height - 1);
-            };
-
-            _txtSavePath = new TextBox
-            {
-                BorderStyle = BorderStyle.None,
-                BackColor = Color.White,
-                ForeColor = Color.FromArgb(24, 28, 34),
-                Font = _fontBody,
-                Location = new Point(S(9), S(8)),
-                Size = new Size(S(294), S(18))
-            };
-            _txtSavePath.TextChanged += (s, e) => UpdatePathValidationPreview();
-            txtBorder.Controls.Add(_txtSavePath);
-
-            var btnBrowsePath = new Button
-            {
-                Text = "浏览...",
-                ForeColor = Color.FromArgb(40, 48, 60),
-                BackColor = Color.FromArgb(236, 240, 246),
-                FlatStyle = FlatStyle.Flat,
-                Font = _fontBody,
-                Location = new Point(S(340), S(154)),
-                Size = new Size(S(84), S(34)),
-                Cursor = Cursors.Hand,
-                TabStop = false
-            };
-            btnBrowsePath.FlatAppearance.BorderSize = 0;
-            btnBrowsePath.FlatAppearance.MouseOverBackColor = Color.FromArgb(220, 228, 240);
-            btnBrowsePath.Click += (s, e) => BrowseReceiveFolder();
-
-            _lblPathValidation = new Label
-            {
-                Text = "",
-                ForeColor = Color.FromArgb(100, 108, 120),
-                Font = _fontSmall,
-                Location = new Point(S(20), S(193)),
-                Size = new Size(S(404), S(18)),
-                AutoEllipsis = true,
-                UseCompatibleTextRendering = false
-            };
-
-            var lblPresetTag = new Label
-            {
-                Text = "快捷位置：",
-                ForeColor = Color.FromArgb(90, 99, 114),
-                Font = _fontSmall,
-                Location = new Point(S(20), S(218)),
-                Size = new Size(S(404), S(18)),
-                UseCompatibleTextRendering = false
-            };
-
-            string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-            var presets = new List<KeyValuePair<string, string>>();
-            if (Directory.Exists(@"D:\"))
-                presets.Add(new KeyValuePair<string, string>("D:\\小米互联", @"D:\小米互联服务"));
-            else
-                presets.Add(new KeyValuePair<string, string>("C:\\小米互联", @"C:\小米互联服务"));
-            presets.Add(new KeyValuePair<string, string>("下载\\接收", Path.Combine(userProfile, @"Downloads\MiHyperConnect")));
-            presets.Add(new KeyValuePair<string, string>("桌面", Path.Combine(userProfile, "Desktop")));
-            presets.Add(new KeyValuePair<string, string>("下载目录", Path.Combine(userProfile, "Downloads")));
-
-            int presetW = S(95);
-            int presetGap = S(8);
-            for (int i = 0; i < presets.Count; i++)
-            {
-                string presetLabel = presets[i].Key;
-                string presetTarget = presets[i].Value;
-                var btnPreset = new Button
-                {
-                    Text = presetLabel,
-                    ForeColor = Color.FromArgb(52, 60, 72),
-                    BackColor = Color.FromArgb(241, 245, 251),
-                    FlatStyle = FlatStyle.Flat,
-                    Font = _fontSmall,
-                    Location = new Point(S(20) + i * (presetW + presetGap), S(240)),
-                    Size = new Size(presetW, S(28)),
-                    Cursor = Cursors.Hand,
-                    TabStop = false
-                };
-                btnPreset.FlatAppearance.BorderSize = 1;
-                btnPreset.FlatAppearance.BorderColor = Color.FromArgb(218, 226, 238);
-                btnPreset.FlatAppearance.MouseOverBackColor = Color.FromArgb(228, 236, 248);
-                btnPreset.Click += (s, e) => { _txtSavePath.Text = presetTarget; };
-                _savePathPanel.Controls.Add(btnPreset);
-            }
-
-            _chkRestartOnSave = new CheckBox
-            {
-                Text = "保存后自动重启底层互传引擎使其完全生效（推荐）",
-                ForeColor = Color.FromArgb(64, 72, 84),
-                BackColor = Color.Transparent,
-                Font = _fontSmall,
-                Location = new Point(S(22), S(280)),
-                Size = new Size(S(400), S(22)),
-                Checked = true,
-                UseCompatibleTextRendering = false
-            };
-
-            _btnSavePath = new Button
-            {
-                Text = "保存并应用路径",
-                ForeColor = Color.White,
-                BackColor = Color.FromArgb(37, 118, 246),
-                FlatStyle = FlatStyle.Flat,
-                Font = _fontBtnBold,
-                Location = new Point(S(20), S(310)),
-                Size = new Size(S(404), S(38)),
-                Cursor = Cursors.Hand,
-                TabStop = false
-            };
-            _btnSavePath.FlatAppearance.BorderSize = 0;
-            _btnSavePath.FlatAppearance.MouseOverBackColor = Color.FromArgb(25, 103, 228);
-            _btnSavePath.Click += async (s, e) => await OnSavePathClickAsync();
-
-            _btnOpenCurPath = new Button
-            {
-                Text = "打开当前目录",
-                ForeColor = Color.FromArgb(72, 80, 92),
-                BackColor = Color.FromArgb(236, 240, 246),
-                FlatStyle = FlatStyle.Flat,
-                Font = _fontBody,
-                Location = new Point(S(20), S(356)),
-                Size = new Size(S(196), S(32)),
-                Cursor = Cursors.Hand,
-                TabStop = false
-            };
-            _btnOpenCurPath.FlatAppearance.BorderSize = 0;
-            _btnOpenCurPath.FlatAppearance.MouseOverBackColor = Color.FromArgb(222, 228, 238);
-            _btnOpenCurPath.Click += (s, e) => OpenCurrentReceiveDirectory();
-
-            _btnPathBack = new Button
-            {
-                Text = "← 返回第一页",
-                ForeColor = Color.FromArgb(72, 80, 92),
-                BackColor = Color.FromArgb(236, 240, 246),
-                FlatStyle = FlatStyle.Flat,
-                Font = _fontBody,
-                Location = new Point(S(228), S(356)),
-                Size = new Size(S(196), S(32)),
-                Cursor = Cursors.Hand,
-                TabStop = false
-            };
-            _btnPathBack.FlatAppearance.BorderSize = 0;
-            _btnPathBack.FlatAppearance.MouseOverBackColor = Color.FromArgb(222, 228, 238);
-            _btnPathBack.Click += (s, e) => ShowStatusView(true);
-
-            _lblPathResult = new Label
-            {
-                Text = "",
-                ForeColor = Color.FromArgb(100, 108, 120),
-                Font = _fontSmall,
-                Location = new Point(S(20), S(395)),
-                Size = new Size(S(404), S(22)),
-                AutoEllipsis = true,
-                UseCompatibleTextRendering = false
-            };
-
-            _savePathPanel.Controls.Add(lblPathTitle);
-            _savePathPanel.Controls.Add(lblPathDesc);
-            _savePathPanel.Controls.Add(curPathCard);
-            _savePathPanel.Controls.Add(lblInputTag);
-            _savePathPanel.Controls.Add(txtBorder);
-            _savePathPanel.Controls.Add(btnBrowsePath);
-            _savePathPanel.Controls.Add(_lblPathValidation);
-            _savePathPanel.Controls.Add(lblPresetTag);
-            _savePathPanel.Controls.Add(_chkRestartOnSave);
-            _savePathPanel.Controls.Add(_btnSavePath);
-            _savePathPanel.Controls.Add(_btnOpenCurPath);
-            _savePathPanel.Controls.Add(_btnPathBack);
-            _savePathPanel.Controls.Add(_lblPathResult);
-
             Controls.Add(lblTitle);
             Controls.Add(_lblVer);
             Controls.Add(btnClose);
             Controls.Add(_statusPanel);
             Controls.Add(_qrPanel);
-            Controls.Add(_savePathPanel);
 
             KeyDown += (s, e) =>
             {
                 if (e.KeyCode == Keys.Escape)
                 {
-                    if (_qrPanel.Visible || _savePathPanel.Visible) ShowStatusView(false);
+                    if (_qrPanel.Visible) ShowStatusView(false);
                     else Hide();
                 }
             };
 
-            UiHelper.AttachWindowDrag(this, lblTitle, _lblVer, _statusPanel, card, _lblAccountName, _lblAccountSub, _lblServiceInfo, _lblEnvInfo, _lblPathPreview, _qrPanel, _lblQrTitle, _savePathPanel, lblPathTitle, lblPathDesc, curPathCard, lblCurTag, _lblCurFreeSpace, _lblCurPath, lblInputTag, lblPresetTag);
-            UiHelper.SetRoundedRegion(this, S(12));
+            UiHelper.AttachWindowDrag(this, lblTitle, _lblVer, _statusPanel, card, _lblAccountName, _lblAccountSub, _lblServiceInfo, _lblEnvInfo, _lblPathPreview, _qrPanel, _lblQrTitle);
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            _nativeRound = UiHelper.ApplyWindowRounding(this, S(12));
         }
 
         protected override void Dispose(bool disposing)
@@ -2749,7 +2541,6 @@ namespace MiHyperConnectLite
             CancelQrFlow();
             if (IsDisposed) return;
             _qrPanel.Visible = false;
-            _savePathPanel.Visible = false;
             _statusPanel.Visible = true;
             _lblVer.Text = "v" + Program.AppVersion + " · 轻量后台版";
             Text = Program.AppTitle + " · 账号与状态";
@@ -2760,31 +2551,13 @@ namespace MiHyperConnectLite
             }
         }
 
-        public void ShowSavePathStage()
+        private void TransitionToSavePathWindow(string banner)
         {
             CancelQrFlow();
             if (IsDisposed) return;
-            string cur = _getCurrentReceiveDir != null ? _getCurrentReceiveDir() : HyperConnectLocator.GetReceiveDirectoryFromRegistry();
-            _lblCurPath.Text = cur;
-            _lblCurFreeSpace.Text = HyperConnectLocator.GetDriveFreeSpaceText(cur);
-            _txtSavePath.Text = cur;
-            _lblPathResult.Text = "";
-            _lblPathResult.ForeColor = Color.FromArgb(100, 108, 120);
-            UpdatePathValidationPreview();
-
-            // 关闭/隐藏第一页面，切换进入自定义文件存储路径阶段
-            _statusPanel.Visible = false;
-            _qrPanel.Visible = false;
-            _savePathPanel.Visible = true;
-            _lblVer.Text = "v" + Program.AppVersion + " · 自定义文件存储路径";
-            Text = Program.AppTitle + " · 自定义文件存储路径";
-
-            if (!Visible)
-            {
-                CenterToScreen();
-                Show();
-            }
-            Activate();
+            Hide();
+            if (_openSavePathStage != null)
+                _openSavePathStage(banner);
         }
 
         private void UpdateSavePathPreview()
@@ -2794,109 +2567,10 @@ namespace MiHyperConnectLite
             _lblPathPreview.Text = "接收文件保存位置：" + cur;
         }
 
-        private void UpdatePathValidationPreview()
-        {
-            if (_lblPathValidation == null || _lblPathValidation.IsDisposed) return;
-            string raw = (_txtSavePath.Text ?? "").Trim().Trim('"');
-            if (string.IsNullOrEmpty(raw))
-            {
-                _lblPathValidation.ForeColor = Color.FromArgb(180, 35, 24);
-                _lblPathValidation.Text = "请输入完整路径，或点击「浏览...」选择文件夹。";
-                return;
-            }
-            if (raw.IndexOfAny(Path.GetInvalidPathChars()) >= 0 || !Path.IsPathRooted(raw))
-            {
-                _lblPathValidation.ForeColor = Color.FromArgb(180, 35, 24);
-                _lblPathValidation.Text = "请输入有效的绝对路径（例如 D:\\小米互联服务）。";
-                return;
-            }
-            string free = HyperConnectLocator.GetDriveFreeSpaceText(raw);
-            bool exists = false;
-            try { exists = Directory.Exists(raw); } catch { }
-            _lblPathValidation.ForeColor = Color.FromArgb(90, 99, 114);
-            _lblPathValidation.Text = string.IsNullOrEmpty(free)
-                ? "请确认目标磁盘存在且可访问。"
-                : (exists ? ("目录已存在 · " + free) : ("保存时将自动创建该目录 · " + free));
-        }
-
-        private void BrowseReceiveFolder()
-        {
-            try
-            {
-                using (var dlg = new FolderBrowserDialog())
-                {
-                    dlg.Description = "选择接收手机、平板文件的默认存储文件夹";
-                    dlg.ShowNewFolderButton = true;
-                    string cur = (_txtSavePath.Text ?? "").Trim().Trim('"');
-                    if (!string.IsNullOrEmpty(cur) && Directory.Exists(cur))
-                        dlg.SelectedPath = cur;
-                    if (dlg.ShowDialog(this) == DialogResult.OK && !string.IsNullOrWhiteSpace(dlg.SelectedPath))
-                    {
-                        _txtSavePath.Text = dlg.SelectedPath;
-                        _lblPathResult.Text = "";
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                _lblPathResult.ForeColor = Color.FromArgb(180, 35, 24);
-                _lblPathResult.Text = "打开文件夹选择器失败：" + ex.Message;
-            }
-        }
-
-        private void OpenCurrentReceiveDirectory()
-        {
-            try
-            {
-                string cur = _getCurrentReceiveDir != null ? _getCurrentReceiveDir() : HyperConnectLocator.GetReceiveDirectoryFromRegistry();
-                if (!Directory.Exists(cur)) Directory.CreateDirectory(cur);
-                Process.Start("explorer.exe", "\"" + cur + "\"");
-            }
-            catch (Exception ex)
-            {
-                _lblPathResult.ForeColor = Color.FromArgb(180, 35, 24);
-                _lblPathResult.Text = "打开目录失败：" + ex.Message;
-            }
-        }
-
-        private async Task OnSavePathClickAsync()
-        {
-            if (_applyReceiveDirAsync == null) return;
-            _btnSavePath.Enabled = false;
-            _btnPathBack.Enabled = false;
-            _lblPathResult.ForeColor = Color.FromArgb(37, 118, 246);
-            _lblPathResult.Text = "正在校验权限并同步至底层互联引擎...";
-            try
-            {
-                string msg = await _applyReceiveDirAsync(_txtSavePath.Text, _chkRestartOnSave.Checked);
-                if (IsDisposed) return;
-                string cur = _getCurrentReceiveDir != null ? _getCurrentReceiveDir() : HyperConnectLocator.GetReceiveDirectoryFromRegistry();
-                _lblCurPath.Text = cur;
-                _lblCurFreeSpace.Text = HyperConnectLocator.GetDriveFreeSpaceText(cur);
-                _txtSavePath.Text = cur;
-                UpdateSavePathPreview();
-                _lblPathResult.ForeColor = Color.FromArgb(22, 130, 74);
-                _lblPathResult.Text = msg;
-            }
-            catch (Exception ex)
-            {
-                if (IsDisposed) return;
-                _lblPathResult.ForeColor = Color.FromArgb(180, 35, 24);
-                _lblPathResult.Text = "保存失败：" + ex.Message;
-            }
-            finally
-            {
-                if (!IsDisposed)
-                {
-                    _btnSavePath.Enabled = true;
-                    _btnPathBack.Enabled = true;
-                }
-            }
-        }
-
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
+            if (_nativeRound) return;
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             using (var path = UiHelper.CreateRoundedRect(new Rectangle(0, 0, Width - 1, Height - 1), S(12)))
             using (var pen = new Pen(Color.FromArgb(216, 222, 232), Math.Max(1f, _dpi)))
@@ -2992,7 +2666,6 @@ namespace MiHyperConnectLite
             var ct = cts.Token;
 
             _statusPanel.Visible = false;
-            _savePathPanel.Visible = false;
             _qrPanel.Visible = true;
             _lblVer.Text = "v" + Program.AppVersion + " · 扫码登录";
             Text = Program.AppTitle + " · 扫码登录";
@@ -3246,9 +2919,8 @@ namespace MiHyperConnectLite
             try
             {
                 string msg = await _acceptPrivacy();
-                if (!IsDisposed) _lblTip.Text = msg;
-                await Task.Delay(800);
-                await RefreshStatusAsync();
+                if (IsDisposed) return;
+                TransitionToSavePathWindow("✓ " + msg + " 请确认或修改接收文件存储路径。");
             }
             catch (Exception ex)
             {
@@ -3257,6 +2929,567 @@ namespace MiHyperConnectLite
             finally
             {
                 if (!IsDisposed) _btnEnableEngine.Enabled = _chkPrivacy.Checked;
+            }
+        }
+    }
+
+    /// <summary>
+    /// 独立的浅色第二阶段窗口：自定义接收文件存储路径（启动页点击按钮关闭后进入）
+    /// </summary>
+    class SavePathForm : Form
+    {
+        private readonly float _dpi;
+        private readonly Func<string> _getCurrentReceiveDir;
+        private readonly Func<string, bool, Task<string>> _applyReceiveDirAsync;
+        private readonly Action _backToStartPage;
+        private bool _allowClose = false;
+        private bool _nativeRound = false;
+
+        private readonly Label _lblBanner;
+        private readonly Label _lblCurPath;
+        private readonly Label _lblCurFreeSpace;
+        private readonly TextBox _txtSavePath;
+        private readonly Label _lblPathValidation;
+        private readonly CheckBox _chkRestartOnSave;
+        private readonly Button _btnSavePath;
+        private readonly Button _btnOpenCurPath;
+        private readonly Button _btnPathBack;
+        private readonly Button _btnDone;
+        private readonly Label _lblPathResult;
+
+        private readonly Icon _ownedIcon;
+        private readonly Font _fontTitle;
+        private readonly Font _fontSub;
+        private readonly Font _fontCardTitle;
+        private readonly Font _fontBody;
+        private readonly Font _fontBtnBold;
+        private readonly Font _fontSmall;
+        private readonly Font _fontClose;
+
+        private int S(int px) { return (int)Math.Round(px * _dpi); }
+        public void AllowClose() { _allowClose = true; }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (!_allowClose && e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true;
+                Hide();
+                return;
+            }
+            base.OnFormClosing(e);
+        }
+
+        public SavePathForm(
+            string iconsDir,
+            Func<string> getCurrentReceiveDir,
+            Func<string, bool, Task<string>> applyReceiveDirAsync,
+            Action backToStartPage)
+        {
+            _getCurrentReceiveDir = getCurrentReceiveDir;
+            _applyReceiveDirAsync = applyReceiveDirAsync;
+            _backToStartPage = backToStartPage;
+            using (var g = Graphics.FromHwnd(IntPtr.Zero)) _dpi = g.DpiX / 96.0f;
+
+            _fontTitle = new Font("Microsoft YaHei UI", 12f, FontStyle.Bold, GraphicsUnit.Point);
+            _fontSub = new Font("Microsoft YaHei UI", 8.2f, FontStyle.Regular, GraphicsUnit.Point);
+            _fontCardTitle = new Font("Microsoft YaHei UI", 10.5f, FontStyle.Bold, GraphicsUnit.Point);
+            _fontBody = new Font("Microsoft YaHei UI", 8.6f, FontStyle.Regular, GraphicsUnit.Point);
+            _fontBtnBold = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold, GraphicsUnit.Point);
+            _fontSmall = new Font("Microsoft YaHei UI", 8f, FontStyle.Regular, GraphicsUnit.Point);
+            _fontClose = new Font("Segoe UI", 12f, FontStyle.Regular, GraphicsUnit.Point);
+
+            AutoScaleMode = AutoScaleMode.None;
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.CenterScreen;
+            ShowInTaskbar = true;
+            Text = Program.AppTitle + " · 自定义文件存储路径";
+            BackColor = Color.FromArgb(252, 253, 255);
+            Size = new Size(S(444), S(496));
+            DoubleBuffered = true;
+            KeyPreview = true;
+            _ownedIcon = UiHelper.LoadAppIcon(iconsDir);
+            Icon = _ownedIcon;
+
+            var lblTitle = new Label
+            {
+                Text = Program.AppTitle,
+                ForeColor = Color.FromArgb(24, 28, 34),
+                Font = _fontTitle,
+                Location = new Point(S(22), S(16)),
+                Size = new Size(S(280), S(26)),
+                UseCompatibleTextRendering = false
+            };
+
+            var lblVer = new Label
+            {
+                Text = "v" + Program.AppVersion + " · 自定义文件存储路径",
+                ForeColor = Color.FromArgb(120, 128, 140),
+                Font = _fontSub,
+                Location = new Point(S(22), S(43)),
+                Size = new Size(S(320), S(18)),
+                UseCompatibleTextRendering = false
+            };
+
+            var btnClose = new Button
+            {
+                Text = "×",
+                ForeColor = Color.FromArgb(110, 118, 129),
+                BackColor = Color.FromArgb(252, 253, 255),
+                FlatStyle = FlatStyle.Flat,
+                Font = _fontClose,
+                Location = new Point(S(400), S(12)),
+                Size = new Size(S(30), S(28)),
+                Cursor = Cursors.Hand,
+                TabStop = false
+            };
+            btnClose.FlatAppearance.BorderSize = 0;
+            btnClose.FlatAppearance.MouseOverBackColor = Color.FromArgb(236, 240, 246);
+            btnClose.Click += (s, e) => Hide();
+
+            _lblBanner = new Label
+            {
+                Text = "",
+                ForeColor = Color.FromArgb(22, 130, 74),
+                Font = _fontSmall,
+                Location = new Point(S(20), S(68)),
+                Size = new Size(S(404), S(18)),
+                AutoEllipsis = true,
+                UseCompatibleTextRendering = false
+            };
+
+            var lblPathTitle = new Label
+            {
+                Text = "自定义接收文件存储路径",
+                ForeColor = Color.FromArgb(24, 28, 34),
+                Font = _fontCardTitle,
+                Location = new Point(S(20), S(90)),
+                Size = new Size(S(404), S(24)),
+                UseCompatibleTextRendering = false
+            };
+
+            var lblPathDesc = new Label
+            {
+                Text = "设置手机、平板发往本机的默认保存目录（与官方小米互联共享设置）",
+                ForeColor = Color.FromArgb(100, 108, 120),
+                Font = _fontSmall,
+                Location = new Point(S(20), S(116)),
+                Size = new Size(S(404), S(18)),
+                UseCompatibleTextRendering = false
+            };
+
+            var curPathCard = new Panel
+            {
+                Location = new Point(S(20), S(140)),
+                Size = new Size(S(404), S(62)),
+                BackColor = Color.FromArgb(242, 246, 252)
+            };
+            UiHelper.RoundControl(curPathCard, S(10), Color.FromArgb(228, 234, 244));
+
+            var lblCurTag = new Label
+            {
+                Text = "当前生效路径",
+                ForeColor = Color.FromArgb(37, 118, 246),
+                Font = _fontSub,
+                Location = new Point(S(14), S(9)),
+                Size = new Size(S(150), S(18)),
+                UseCompatibleTextRendering = false
+            };
+
+            _lblCurFreeSpace = new Label
+            {
+                Text = "",
+                ForeColor = Color.FromArgb(110, 118, 130),
+                Font = _fontSmall,
+                Location = new Point(S(170), S(9)),
+                Size = new Size(S(220), S(18)),
+                TextAlign = ContentAlignment.MiddleRight,
+                UseCompatibleTextRendering = false
+            };
+
+            _lblCurPath = new Label
+            {
+                Text = "",
+                ForeColor = Color.FromArgb(24, 28, 34),
+                Font = _fontBody,
+                Location = new Point(S(14), S(31)),
+                Size = new Size(S(376), S(22)),
+                AutoEllipsis = true,
+                UseCompatibleTextRendering = false
+            };
+
+            curPathCard.Controls.Add(lblCurTag);
+            curPathCard.Controls.Add(_lblCurFreeSpace);
+            curPathCard.Controls.Add(_lblCurPath);
+
+            var lblInputTag = new Label
+            {
+                Text = "选择或输入新的存储路径：",
+                ForeColor = Color.FromArgb(52, 60, 72),
+                Font = _fontBody,
+                Location = new Point(S(20), S(214)),
+                Size = new Size(S(404), S(18)),
+                UseCompatibleTextRendering = false
+            };
+
+            var txtBorder = new Panel
+            {
+                Location = new Point(S(20), S(236)),
+                Size = new Size(S(312), S(34)),
+                BackColor = Color.White
+            };
+            UiHelper.RoundControl(txtBorder, S(8), Color.FromArgb(202, 212, 228));
+
+            _txtSavePath = new TextBox
+            {
+                BorderStyle = BorderStyle.None,
+                BackColor = Color.White,
+                ForeColor = Color.FromArgb(24, 28, 34),
+                Font = _fontBody,
+                Location = new Point(S(9), S(8)),
+                Size = new Size(S(294), S(18))
+            };
+            _txtSavePath.TextChanged += (s, e) => UpdatePathValidationPreview();
+            txtBorder.Controls.Add(_txtSavePath);
+
+            var btnBrowsePath = new Button
+            {
+                Text = "浏览...",
+                ForeColor = Color.FromArgb(40, 48, 60),
+                BackColor = Color.FromArgb(236, 240, 246),
+                FlatStyle = FlatStyle.Flat,
+                Font = _fontBody,
+                Location = new Point(S(340), S(236)),
+                Size = new Size(S(84), S(34)),
+                Cursor = Cursors.Hand,
+                TabStop = false
+            };
+            btnBrowsePath.FlatAppearance.BorderSize = 0;
+            btnBrowsePath.FlatAppearance.MouseOverBackColor = Color.FromArgb(220, 228, 240);
+            btnBrowsePath.Click += (s, e) => BrowseReceiveFolder();
+            UiHelper.RoundControl(btnBrowsePath, S(8));
+
+            _lblPathValidation = new Label
+            {
+                Text = "",
+                ForeColor = Color.FromArgb(100, 108, 120),
+                Font = _fontSmall,
+                Location = new Point(S(20), S(275)),
+                Size = new Size(S(404), S(18)),
+                AutoEllipsis = true,
+                UseCompatibleTextRendering = false
+            };
+
+            var lblPresetTag = new Label
+            {
+                Text = "快捷位置：",
+                ForeColor = Color.FromArgb(90, 99, 114),
+                Font = _fontSmall,
+                Location = new Point(S(20), S(298)),
+                Size = new Size(S(404), S(18)),
+                UseCompatibleTextRendering = false
+            };
+
+            string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            var presets = new List<KeyValuePair<string, string>>();
+            if (Directory.Exists(@"D:\"))
+                presets.Add(new KeyValuePair<string, string>("D:\\小米互联", @"D:\小米互联服务"));
+            else
+                presets.Add(new KeyValuePair<string, string>("C:\\小米互联", @"C:\小米互联服务"));
+            presets.Add(new KeyValuePair<string, string>("下载\\接收", Path.Combine(userProfile, @"Downloads\MiHyperConnect")));
+            presets.Add(new KeyValuePair<string, string>("桌面", Path.Combine(userProfile, "Desktop")));
+            presets.Add(new KeyValuePair<string, string>("下载目录", Path.Combine(userProfile, "Downloads")));
+
+            int presetW = S(95);
+            int presetGap = S(8);
+            for (int i = 0; i < presets.Count; i++)
+            {
+                string presetLabel = presets[i].Key;
+                string presetTarget = presets[i].Value;
+                var btnPreset = new Button
+                {
+                    Text = presetLabel,
+                    ForeColor = Color.FromArgb(52, 60, 72),
+                    BackColor = Color.FromArgb(241, 245, 251),
+                    FlatStyle = FlatStyle.Flat,
+                    Font = _fontSmall,
+                    Location = new Point(S(20) + i * (presetW + presetGap), S(320)),
+                    Size = new Size(presetW, S(28)),
+                    Cursor = Cursors.Hand,
+                    TabStop = false
+                };
+                btnPreset.FlatAppearance.BorderSize = 0;
+                btnPreset.FlatAppearance.MouseOverBackColor = Color.FromArgb(228, 236, 248);
+                btnPreset.Click += (s, e) => { _txtSavePath.Text = presetTarget; };
+                UiHelper.RoundControl(btnPreset, S(6), Color.FromArgb(218, 226, 238));
+                Controls.Add(btnPreset);
+            }
+
+            _chkRestartOnSave = new CheckBox
+            {
+                Text = "保存后自动重启底层互传引擎使其完全生效（推荐）",
+                ForeColor = Color.FromArgb(64, 72, 84),
+                BackColor = Color.Transparent,
+                Font = _fontSmall,
+                Location = new Point(S(22), S(356)),
+                Size = new Size(S(400), S(22)),
+                Checked = true,
+                UseCompatibleTextRendering = false
+            };
+
+            _btnSavePath = new Button
+            {
+                Text = "保存并应用路径",
+                ForeColor = Color.White,
+                BackColor = Color.FromArgb(37, 118, 246),
+                FlatStyle = FlatStyle.Flat,
+                Font = _fontBtnBold,
+                Location = new Point(S(20), S(384)),
+                Size = new Size(S(404), S(38)),
+                Cursor = Cursors.Hand,
+                TabStop = false
+            };
+            _btnSavePath.FlatAppearance.BorderSize = 0;
+            _btnSavePath.FlatAppearance.MouseOverBackColor = Color.FromArgb(25, 103, 228);
+            _btnSavePath.Click += async (s, e) => await OnSavePathClickAsync();
+            UiHelper.RoundControl(_btnSavePath, S(8));
+
+            _btnOpenCurPath = new Button
+            {
+                Text = "打开当前目录",
+                ForeColor = Color.FromArgb(72, 80, 92),
+                BackColor = Color.FromArgb(236, 240, 246),
+                FlatStyle = FlatStyle.Flat,
+                Font = _fontBody,
+                Location = new Point(S(20), S(430)),
+                Size = new Size(S(128), S(32)),
+                Cursor = Cursors.Hand,
+                TabStop = false
+            };
+            _btnOpenCurPath.FlatAppearance.BorderSize = 0;
+            _btnOpenCurPath.FlatAppearance.MouseOverBackColor = Color.FromArgb(222, 228, 238);
+            _btnOpenCurPath.Click += (s, e) => OpenCurrentReceiveDirectory();
+            UiHelper.RoundControl(_btnOpenCurPath, S(8));
+
+            _btnPathBack = new Button
+            {
+                Text = "← 返回启动页",
+                ForeColor = Color.FromArgb(72, 80, 92),
+                BackColor = Color.FromArgb(236, 240, 246),
+                FlatStyle = FlatStyle.Flat,
+                Font = _fontBody,
+                Location = new Point(S(158), S(430)),
+                Size = new Size(S(128), S(32)),
+                Cursor = Cursors.Hand,
+                TabStop = false
+            };
+            _btnPathBack.FlatAppearance.BorderSize = 0;
+            _btnPathBack.FlatAppearance.MouseOverBackColor = Color.FromArgb(222, 228, 238);
+            _btnPathBack.Click += (s, e) =>
+            {
+                Hide();
+                if (_backToStartPage != null) _backToStartPage();
+            };
+            UiHelper.RoundControl(_btnPathBack, S(8));
+
+            _btnDone = new Button
+            {
+                Text = "完成并后台运行",
+                ForeColor = Color.FromArgb(28, 86, 196),
+                BackColor = Color.FromArgb(236, 243, 255),
+                FlatStyle = FlatStyle.Flat,
+                Font = _fontBody,
+                Location = new Point(S(296), S(430)),
+                Size = new Size(S(128), S(32)),
+                Cursor = Cursors.Hand,
+                TabStop = false
+            };
+            _btnDone.FlatAppearance.BorderSize = 0;
+            _btnDone.FlatAppearance.MouseOverBackColor = Color.FromArgb(220, 233, 255);
+            _btnDone.Click += (s, e) => Hide();
+            UiHelper.RoundControl(_btnDone, S(8));
+
+            _lblPathResult = new Label
+            {
+                Text = "",
+                ForeColor = Color.FromArgb(100, 108, 120),
+                Font = _fontSmall,
+                Location = new Point(S(20), S(467)),
+                Size = new Size(S(404), S(20)),
+                AutoEllipsis = true,
+                UseCompatibleTextRendering = false
+            };
+
+            Controls.Add(lblTitle);
+            Controls.Add(lblVer);
+            Controls.Add(btnClose);
+            Controls.Add(_lblBanner);
+            Controls.Add(lblPathTitle);
+            Controls.Add(lblPathDesc);
+            Controls.Add(curPathCard);
+            Controls.Add(lblInputTag);
+            Controls.Add(txtBorder);
+            Controls.Add(btnBrowsePath);
+            Controls.Add(_lblPathValidation);
+            Controls.Add(lblPresetTag);
+            Controls.Add(_chkRestartOnSave);
+            Controls.Add(_btnSavePath);
+            Controls.Add(_btnOpenCurPath);
+            Controls.Add(_btnPathBack);
+            Controls.Add(_btnDone);
+            Controls.Add(_lblPathResult);
+
+            KeyDown += (s, e) => { if (e.KeyCode == Keys.Escape) Hide(); };
+            UiHelper.AttachWindowDrag(this, lblTitle, lblVer, _lblBanner, lblPathTitle, lblPathDesc, curPathCard, lblCurTag, _lblCurFreeSpace, _lblCurPath, lblInputTag, lblPresetTag);
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            _nativeRound = UiHelper.ApplyWindowRounding(this, S(12));
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                if (_ownedIcon != null) _ownedIcon.Dispose();
+                if (_fontTitle != null) _fontTitle.Dispose();
+                if (_fontSub != null) _fontSub.Dispose();
+                if (_fontCardTitle != null) _fontCardTitle.Dispose();
+                if (_fontBody != null) _fontBody.Dispose();
+                if (_fontBtnBold != null) _fontBtnBold.Dispose();
+                if (_fontSmall != null) _fontSmall.Dispose();
+                if (_fontClose != null) _fontClose.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            if (_nativeRound) return;
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var path = UiHelper.CreateRoundedRect(new Rectangle(0, 0, Width - 1, Height - 1), S(12)))
+            using (var pen = new Pen(Color.FromArgb(216, 222, 232), Math.Max(1f, _dpi)))
+                e.Graphics.DrawPath(pen, path);
+        }
+
+        public void ShowStage(string banner)
+        {
+            if (IsDisposed) return;
+            string cur = _getCurrentReceiveDir != null ? _getCurrentReceiveDir() : HyperConnectLocator.GetReceiveDirectoryFromRegistry();
+            _lblBanner.Text = banner ?? "";
+            _lblCurPath.Text = cur;
+            _lblCurFreeSpace.Text = HyperConnectLocator.GetDriveFreeSpaceText(cur);
+            _txtSavePath.Text = cur;
+            _lblPathResult.Text = "";
+            _lblPathResult.ForeColor = Color.FromArgb(100, 108, 120);
+            UpdatePathValidationPreview();
+
+            CenterToScreen();
+            Show();
+            Activate();
+        }
+
+        private void UpdatePathValidationPreview()
+        {
+            if (_lblPathValidation == null || _lblPathValidation.IsDisposed) return;
+            string raw = (_txtSavePath.Text ?? "").Trim().Trim('"');
+            if (string.IsNullOrEmpty(raw))
+            {
+                _lblPathValidation.ForeColor = Color.FromArgb(180, 35, 24);
+                _lblPathValidation.Text = "请输入完整路径，或点击「浏览...」选择文件夹。";
+                return;
+            }
+            if (raw.IndexOfAny(Path.GetInvalidPathChars()) >= 0 || !Path.IsPathRooted(raw))
+            {
+                _lblPathValidation.ForeColor = Color.FromArgb(180, 35, 24);
+                _lblPathValidation.Text = "请输入有效的绝对路径（例如 D:\\小米互联服务）。";
+                return;
+            }
+            string free = HyperConnectLocator.GetDriveFreeSpaceText(raw);
+            bool exists = false;
+            try { exists = Directory.Exists(raw); } catch { }
+            _lblPathValidation.ForeColor = Color.FromArgb(90, 99, 114);
+            _lblPathValidation.Text = string.IsNullOrEmpty(free)
+                ? "请确认目标磁盘存在且可访问。"
+                : (exists ? ("目录已存在 · " + free) : ("保存时将自动创建该目录 · " + free));
+        }
+
+        private void BrowseReceiveFolder()
+        {
+            try
+            {
+                using (var dlg = new FolderBrowserDialog())
+                {
+                    dlg.Description = "选择接收手机、平板文件的默认存储文件夹";
+                    dlg.ShowNewFolderButton = true;
+                    string cur = (_txtSavePath.Text ?? "").Trim().Trim('"');
+                    if (!string.IsNullOrEmpty(cur) && Directory.Exists(cur))
+                        dlg.SelectedPath = cur;
+                    if (dlg.ShowDialog(this) == DialogResult.OK && !string.IsNullOrWhiteSpace(dlg.SelectedPath))
+                    {
+                        _txtSavePath.Text = dlg.SelectedPath;
+                        _lblPathResult.Text = "";
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _lblPathResult.ForeColor = Color.FromArgb(180, 35, 24);
+                _lblPathResult.Text = "打开文件夹选择器失败：" + ex.Message;
+            }
+        }
+
+        private void OpenCurrentReceiveDirectory()
+        {
+            try
+            {
+                string cur = _getCurrentReceiveDir != null ? _getCurrentReceiveDir() : HyperConnectLocator.GetReceiveDirectoryFromRegistry();
+                if (!Directory.Exists(cur)) Directory.CreateDirectory(cur);
+                Process.Start("explorer.exe", "\"" + cur + "\"");
+            }
+            catch (Exception ex)
+            {
+                _lblPathResult.ForeColor = Color.FromArgb(180, 35, 24);
+                _lblPathResult.Text = "打开目录失败：" + ex.Message;
+            }
+        }
+
+        private async Task OnSavePathClickAsync()
+        {
+            if (_applyReceiveDirAsync == null) return;
+            _btnSavePath.Enabled = false;
+            _btnPathBack.Enabled = false;
+            _btnDone.Enabled = false;
+            _lblPathResult.ForeColor = Color.FromArgb(37, 118, 246);
+            _lblPathResult.Text = "正在校验权限并同步至底层互联引擎...";
+            try
+            {
+                string msg = await _applyReceiveDirAsync(_txtSavePath.Text, _chkRestartOnSave.Checked);
+                if (IsDisposed) return;
+                string cur = _getCurrentReceiveDir != null ? _getCurrentReceiveDir() : HyperConnectLocator.GetReceiveDirectoryFromRegistry();
+                _lblCurPath.Text = cur;
+                _lblCurFreeSpace.Text = HyperConnectLocator.GetDriveFreeSpaceText(cur);
+                _txtSavePath.Text = cur;
+                _lblPathResult.ForeColor = Color.FromArgb(22, 130, 74);
+                _lblPathResult.Text = msg;
+            }
+            catch (Exception ex)
+            {
+                if (IsDisposed) return;
+                _lblPathResult.ForeColor = Color.FromArgb(180, 35, 24);
+                _lblPathResult.Text = "保存失败：" + ex.Message;
+            }
+            finally
+            {
+                if (!IsDisposed)
+                {
+                    _btnSavePath.Enabled = true;
+                    _btnPathBack.Enabled = true;
+                    _btnDone.Enabled = true;
+                }
             }
         }
     }
@@ -3278,6 +3511,7 @@ namespace MiHyperConnectLite
         private string _activeOperationId = "";
         private readonly Queue<IncomingTransferRequest> _pendingQueue = new Queue<IncomingTransferRequest>();
         private bool _allowClose = false;
+        private bool _nativeRound = false;
 
         public string ActiveOperationId { get { return _activeOperationId; } }
         private int S(int px) { return (int)Math.Round(px * _dpi); }
@@ -3352,6 +3586,7 @@ namespace MiHyperConnectLite
             btnReject.FlatAppearance.BorderSize = 0;
             btnReject.FlatAppearance.MouseOverBackColor = Color.FromArgb(218, 224, 234);
             btnReject.Click += (s, e) => Respond(false);
+            UiHelper.RoundControl(btnReject, S(7));
 
             var btnAccept = new Button
             {
@@ -3368,13 +3603,18 @@ namespace MiHyperConnectLite
             btnAccept.FlatAppearance.BorderSize = 0;
             btnAccept.FlatAppearance.MouseOverBackColor = Color.FromArgb(25, 103, 228);
             btnAccept.Click += (s, e) => Respond(true);
+            UiHelper.RoundControl(btnAccept, S(7));
 
             Controls.Add(_lblTitle);
             Controls.Add(_lblDesc);
             Controls.Add(btnReject);
             Controls.Add(btnAccept);
+        }
 
-            UiHelper.SetRoundedRegion(this, S(10));
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            _nativeRound = UiHelper.ApplyWindowRounding(this, S(10));
         }
 
         protected override void Dispose(bool disposing)
@@ -3392,6 +3632,7 @@ namespace MiHyperConnectLite
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
+            if (_nativeRound) return;
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             using (var path = UiHelper.CreateRoundedRect(new Rectangle(0, 0, Width - 1, Height - 1), S(10)))
             using (var pen = new Pen(Color.FromArgb(216, 222, 232), Math.Max(1f, _dpi)))
@@ -3509,6 +3750,7 @@ namespace MiHyperConnectLite
         private readonly Font _fontBtn;
         private bool _isShown = false;
         private bool _allowClose = false;
+        private bool _nativeRound = false;
 
         public event Action GeometryChanged;
         public int StackGapPx { get { return S(10); } }
@@ -3609,7 +3851,12 @@ namespace MiHyperConnectLite
             Controls.Add(_lblHeader);
             Controls.Add(_btnClose);
             Controls.Add(_container);
-            UiHelper.SetRoundedRegion(this, S(10));
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            _nativeRound = UiHelper.ApplyWindowRounding(this, S(10));
         }
 
         protected override void Dispose(bool disposing)
@@ -3629,6 +3876,7 @@ namespace MiHyperConnectLite
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
+            if (_nativeRound) return;
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             using (var path = UiHelper.CreateRoundedRect(new Rectangle(0, 0, Width - 1, Height - 1), S(10)))
             using (var pen = new Pen(Color.FromArgb(216, 222, 232), Math.Max(1f, _dpi)))
@@ -3708,7 +3956,7 @@ namespace MiHyperConnectLite
             {
                 Height = totalH;
                 _container.Height = totalH - S(42);
-                UiHelper.SetRoundedRegion(this, S(10));
+                if (!_nativeRound) UiHelper.SetRoundedRegion(this, S(10));
                 PositionBottomRight();
             }
 
@@ -3728,6 +3976,7 @@ namespace MiHyperConnectLite
                     Size = new Size(_container.Width, rowH - S(6)),
                     BackColor = Color.FromArgb(241, 244, 249)
                 };
+                UiHelper.RoundControl(row, S(8));
                 curY += rowH;
 
                 string titlePrefix = visibleItems.Count > 1
@@ -3753,6 +4002,7 @@ namespace MiHyperConnectLite
                     Location = new Point(S(10), S(33)),
                     Size = new Size(row.Width - S(20), S(5))
                 };
+                UiHelper.SetRoundedRegion(barBg, S(2));
                 double p = Math.Max(0.0, Math.Min(1.0, item.Progress));
                 Color barColor = Color.FromArgb(37, 118, 246);
                 if (item.Status == "completed") { p = 1.0; barColor = Color.FromArgb(34, 178, 98); }
@@ -3765,6 +4015,7 @@ namespace MiHyperConnectLite
                     Location = new Point(0, 0),
                     Size = new Size((int)Math.Round(barBg.Width * p), S(5))
                 };
+                if (barFg.Width >= S(4)) UiHelper.SetRoundedRegion(barFg, S(2));
                 barBg.Controls.Add(barFg);
 
                 string detail;
@@ -3835,6 +4086,7 @@ namespace MiHyperConnectLite
                         HideSilent();
                     };
                     row.Controls.Add(btnOpen);
+                    UiHelper.RoundControl(btnOpen, S(6));
                 }
                 else if (item.Status == "running" || item.Status == "pending" || item.Status == "waitingPeerConfirm")
                 {
@@ -3855,6 +4107,7 @@ namespace MiHyperConnectLite
                     btnCancel.FlatAppearance.MouseOverBackColor = Color.FromArgb(212, 220, 230);
                     btnCancel.Click += (s, e) => { if (_onCancel != null) _onCancel(capturedItem); };
                     row.Controls.Add(btnCancel);
+                    UiHelper.RoundControl(btnCancel, S(6));
                 }
 
                 _container.Controls.Add(row);
@@ -3894,6 +4147,7 @@ namespace MiHyperConnectLite
         private List<string> _filePaths = new List<string>();
         private readonly Dictionary<string, Image> _iconCache = new Dictionary<string, Image>();
         private bool _allowClose = false;
+        private bool _nativeRound = false;
         private int _loadGen = 0;
 
         private int S(int px) { return (int)Math.Round(px * _dpi); }
@@ -4044,8 +4298,12 @@ namespace MiHyperConnectLite
             KeyDown += (s, e) => { if (e.KeyCode == Keys.Escape) Hide(); };
 
             UiHelper.AttachWindowDrag(this, lblTitle, _lblSubtitle, _lblStatus);
+        }
 
-            UiHelper.SetRoundedRegion(this, S(12));
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            _nativeRound = UiHelper.ApplyWindowRounding(this, S(12));
         }
 
         protected override void Dispose(bool disposing)
@@ -4116,6 +4374,7 @@ namespace MiHyperConnectLite
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
+            if (_nativeRound) return;
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             using (var path = UiHelper.CreateRoundedRect(new Rectangle(0, 0, Width - 1, Height - 1), S(12)))
             using (var pen = new Pen(Color.FromArgb(216, 222, 232), Math.Max(1f, _dpi)))
@@ -4213,6 +4472,7 @@ namespace MiHyperConnectLite
                 BackColor = Color.FromArgb(242, 245, 250),
                 Cursor = Cursors.Hand
             };
+            UiHelper.RoundControl(card, S(10), Color.FromArgb(228, 234, 244));
 
             var pic = new PictureBox
             {
@@ -4290,6 +4550,7 @@ namespace MiHyperConnectLite
         private readonly ProgressPopupForm _popup;
         private readonly DevicePickerForm _picker;
         private readonly AccountLoginForm _loginForm;
+        private readonly SavePathForm _savePathForm;
         private readonly TransferConfirmForm _confirmForm;
         private readonly NotifyIcon _trayIcon;
         private readonly Icon _trayIconImg;
@@ -4359,6 +4620,14 @@ namespace MiHyperConnectLite
             var h4 = _confirmForm.Handle;
             _confirmForm.Hide();
 
+            _savePathForm = new SavePathForm(
+                _iconsDir,
+                GetCurrentReceiveDirectory,
+                ApplyReceiveDirectoryAsync,
+                ShowStartPage);
+            var h5 = _savePathForm.Handle;
+            _savePathForm.Hide();
+
             _loginForm = new AccountLoginForm(
                 _iconsDir,
                 _state.DeviceId,
@@ -4372,7 +4641,7 @@ namespace MiHyperConnectLite
                 async () => (await FetchOnlineDevicesAsync()).Count(d => d.Online && d.CanFileTransfer),
                 GetEnvironmentSummary,
                 GetCurrentReceiveDirectory,
-                ApplyReceiveDirectoryAsync,
+                ShowSavePathWindow,
                 () =>
                 {
                     if (!_conflictActive && !_wasHyperRunning)
@@ -4385,7 +4654,7 @@ namespace MiHyperConnectLite
             var h3 = _loginForm.Handle;
             _loginForm.Hide();
 
-            _picker = new DevicePickerForm(_iconsDir, FetchOnlineDevicesAsync, HandleSendToDevice, () => _loginForm.ShowAndRefresh());
+            _picker = new DevicePickerForm(_iconsDir, FetchOnlineDevicesAsync, HandleSendToDevice, ShowStartPage);
             var h2 = _picker.Handle;
             _picker.Hide();
 
@@ -4398,7 +4667,7 @@ namespace MiHyperConnectLite
             _pipeHost = new InterconnectPipeHost(WriteLog);
             _pipeHost.OnEventReceived += (topic, payload) => _uiCtx.Post(_ => HandlePipeEvent(topic, payload), null);
             _pipeHost.OnConnectionChanged += connected => _uiCtx.Post(_ => HandlePipeConnectionChanged(connected), null);
-            _pipeHost.OnLoginRequested += () => _uiCtx.Post(_ => _loginForm.ShowAndRefresh(), null);
+            _pipeHost.OnLoginRequested += () => _uiCtx.Post(_ => ShowStartPage(), null);
 
             StartEventListeners();
             StartSendQueueListener();
@@ -4438,8 +4707,22 @@ namespace MiHyperConnectLite
             {
                 _state.FirstRunPrompted = true;
                 StateStore.Save(_state);
-                _uiCtx.Post(_ => _loginForm.ShowAndRefresh(), null);
+                _uiCtx.Post(_ => ShowStartPage(), null);
             }
+        }
+
+        private void ShowStartPage()
+        {
+            if (_exiting) return;
+            try { if (_savePathForm != null && _savePathForm.Visible) _savePathForm.Hide(); } catch { }
+            _loginForm.ShowAndRefresh();
+        }
+
+        private void ShowSavePathWindow(string banner)
+        {
+            if (_exiting) return;
+            try { if (_loginForm != null && _loginForm.Visible) _loginForm.Hide(); } catch { }
+            _savePathForm.ShowStage(banner);
         }
 
         private string GetCurrentReceiveDirectory()
@@ -4498,10 +4781,10 @@ namespace MiHyperConnectLite
             menu.ForeColor = Color.FromArgb(28, 32, 38);
 
             var mAccount = new ToolStripMenuItem("账号与运行状态...");
-            mAccount.Click += (s, e) => _loginForm.ShowAndRefresh();
+            mAccount.Click += (s, e) => ShowStartPage();
 
             var mSavePath = new ToolStripMenuItem("自定义文件存储路径...");
-            mSavePath.Click += (s, e) => _loginForm.ShowSavePathStage();
+            mSavePath.Click += (s, e) => ShowSavePathWindow("");
 
             var mOfficial = new ToolStripMenuItem("打开原版小米互联服务");
             mOfficial.Click += (s, e) => LaunchOfficialHyperConnect();
@@ -4547,7 +4830,7 @@ namespace MiHyperConnectLite
                 ContextMenuStrip = menu,
                 Visible = true
             };
-            ni.DoubleClick += (s, e) => _loginForm.ShowAndRefresh();
+            ni.DoubleClick += (s, e) => ShowStartPage();
             return ni;
         }
 
@@ -4577,6 +4860,7 @@ namespace MiHyperConnectLite
             try { _popup.AllowClose(); _popup.Close(); _popup.Dispose(); } catch { }
             try { _picker.AllowClose(); _picker.Close(); _picker.Dispose(); } catch { }
             try { _loginForm.AllowClose(); _loginForm.Close(); _loginForm.Dispose(); } catch { }
+            try { _savePathForm.AllowClose(); _savePathForm.Close(); _savePathForm.Dispose(); } catch { }
             try { _confirmForm.AllowClose(); _confirmForm.Close(); _confirmForm.Dispose(); } catch { }
             try { if (_yieldEvent != null) _yieldEvent.Dispose(); } catch { }
             try { if (_showLoginEvent != null) _showLoginEvent.Dispose(); } catch { }
@@ -4799,7 +5083,7 @@ namespace MiHyperConnectLite
                         {
                             continue;
                         }
-                        _uiCtx.Post(_ => { if (!_exiting) _loginForm.ShowAndRefresh(); }, null);
+                        _uiCtx.Post(_ => { if (!_exiting) ShowStartPage(); }, null);
                     }
                 });
                 lock (_bgTasks) _bgTasks.Add(loginTask);
