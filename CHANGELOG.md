@@ -2,6 +2,23 @@
 
 本项目遵循语义化版本规范，记录每个版本的修复、改进与兼容性说明。
 
+## [v1.4.0] - 2026-12-19
+
+### 重大更新与修复
+- **彻底修复扫码登录后仍不显示账号头像的问题**：
+  - 查明根因：小米扫码登录 `longPolling` 接口不返回 `nickName` / `icon`，且官方 `smart_share_log` 中留存的旧头像链接哈希已过期返回 **HTTP 404**；
+  - 新增 `XiaomiQrLoginClient.FetchUserProfileAsync` 调用小米官方公开 `usersCard` 接口（不携带任何 Token/Cookie），自动拉取最新昵称与合法 HTTPS 头像地址（`IsAllowedXiaomiAvatarUrl` 校验）；
+  - 新增 `UiHelper.SaveResizedAvatarPng` 自动居中裁剪缩放至 ≤192px 并原子缓存至本机 `%LOCALAPPDATA%\mi-hyperconnect-lite\icons\`，配合 `.urlhash` 哈希校验与 30 秒失败退避，旧链接 404 时会自动回退 `usersCard` 刷新并持久化至 DPAPI `account.dat`。
+- **重构为三步极简浅色向导界面（告别按钮堆砌）**：
+  - **第一界面 (`AccountLoginForm`)**：专注账号登录状态与内置扫码，居中大圆形头像 + 昵称 + 在线设备胶囊，轻量文字操作行（切换账号 / 退出登录 / 刷新）+ 单一主按钮。
+  - **第二界面 (`SettingsForm`)**：统一收纳「接收文件存储位置」（含可用空间、浏览、打开目录、快捷预设）、「开机自动启动（默认开启）」与「在系统托盘显示图标」两个现代圆角开关，以及扩展功能卡片（后续新增功能统一收纳于此页）。
+  - **第三界面 (`LaunchReadyForm`)**：汇总账号、目录、启动偏好与底层引擎状态，单一主按钮「启动服务并关闭窗口」，一键启用引擎（首次含隐私同意）、应用变更路径并自动关闭窗口转入后台静默运行。
+- **全面升级抗锯齿圆角渲染与文档预览**：
+  - 新增 `RoundedButton`、`RoundedPillLabel`、`RoundedCardPanel`、`ModernToggle` 与 `ResolveOpaqueBackColor` 透明父背景解析，彻底消除 `Control.Region` 锯齿；
+  - 新增 `--preview-step 1|2|3` 隐私安全预览图导出模式（仅使用示例演示数据），并将三界面实机渲染预览与双语介绍同步更新至 `README.md` 与 GitHub 仓库简介。
+
+---
+
 ## [v1.3.3] - 2026-12-19
 
 ### 体验优化

@@ -29,8 +29,8 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("Aurum807")]
 [assembly: AssemblyProduct("小米互联轻量版 (Mi HyperConnect Lite)")]
 [assembly: AssemblyCopyright("Copyright © 2026 Aurum807 (MIT License)")]
-[assembly: AssemblyVersion("1.3.3.0")]
-[assembly: AssemblyFileVersion("1.3.3.0")]
+[assembly: AssemblyVersion("1.4.0.0")]
+[assembly: AssemblyFileVersion("1.4.0.0")]
 
 namespace MiHyperConnectLite
 {
@@ -65,7 +65,7 @@ namespace MiHyperConnectLite
     static class Program
     {
         public const string AppTitle = "小米互联轻量版";
-        public const string AppVersion = "1.3.3";
+        public const string AppVersion = "1.4.0";
         public const string SendQueuePipeName = "MiHyperConnectLite_SendQueue_v1";
         public const string YieldEventName = "Local\\MiHyperConnectLite_YieldEvent_v1";
         public const string ShowLoginEventName = "Local\\MiHyperConnectLite_ShowLogin_v1";
@@ -91,6 +91,23 @@ namespace MiHyperConnectLite
             catch
             {
                 try { NativeMethods.SetProcessDPIAware(); } catch { }
+            }
+
+            // 模式 0：隐私安全的界面预览截图导出 --preview-step <1|2|3> [--preview-out <pngPath>]
+            int prevIdx = args != null ? Array.FindIndex(args, a => string.Equals(a, "--preview-step", StringComparison.OrdinalIgnoreCase)) : -1;
+            if (prevIdx >= 0)
+            {
+                int step = 1;
+                if (prevIdx + 1 < args.Length) int.TryParse(args[prevIdx + 1], out step);
+                if (step < 1 || step > 3) step = 1;
+                string outPath = Path.Combine(Environment.CurrentDirectory, string.Format("preview-step-{0}.png", step));
+                int outIdx = Array.FindIndex(args, a => string.Equals(a, "--preview-out", StringComparison.OrdinalIgnoreCase));
+                if (outIdx >= 0 && outIdx + 1 < args.Length && !string.IsNullOrWhiteSpace(args[outIdx + 1]))
+                    outPath = args[outIdx + 1];
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                PreviewRenderer.SaveStepPreview(step, outPath);
+                return;
             }
 
             // 模式 1：让权指令（由 open-hyperconnect.ps1 调用）
@@ -959,6 +976,12 @@ namespace MiHyperConnectLite
     /// <summary>
     /// 移植自官方小米互联 native-login.ts 的纯 HTTPS 扫码登录客户端（不接触或保存密码）
     /// </summary>
+    class XiaomiUserProfile
+    {
+        public string NickName = "";
+        public string AvatarUrl = "";
+    }
+
     static class XiaomiQrLoginClient
     {
         private static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = 4 * 1024 * 1024 };
@@ -1142,6 +1165,44 @@ namespace MiHyperConnectLite
             using (var resp = (HttpWebResponse)await Task.Factory.FromAsync<WebResponse>(req.BeginGetResponse, req.EndGetResponse, null))
             using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
                 return await sr.ReadToEndAsync();
+        }
+
+        public static async Task<XiaomiUserProfile> FetchUserProfileAsync(string userId, CancellationToken ct)
+        {
+            if (string.IsNullOrWhiteSpace(userId)) return null;
+            string url = "https://api.account.xiaomi.com/pass/usersCard?ids=" + Uri.EscapeDataString(userId.Trim());
+            string body = await HttpGetStringAsync(url, 8000, ct);
+            var obj = ParseXiaomiJson(body);
+            if (obj == null) return null;
+            object dataObj;
+            if (!obj.TryGetValue("data", out dataObj)) return null;
+            var data = dataObj as Dictionary<string, object>;
+            if (data == null) return null;
+            object listObj;
+            if (!data.TryGetValue("list", out listObj)) return null;
+            var list = listObj as System.Collections.ArrayList;
+            if (list == null || list.Count == 0) return null;
+            var item = list[0] as Dictionary<string, object>;
+            if (item == null) return null;
+
+            string nick = NonEmptyStr(item, "aliasNick") ?? NonEmptyStr(item, "miliaoNick") ?? "";
+            string iconUrl = "";
+            string[] candidates = new[]
+            {
+                NonEmptyStr(item, "miliaoIcon_320"),
+                NonEmptyStr(item, "miliaoIcon_orig"),
+                NonEmptyStr(item, "miliaoIcon")
+            };
+            foreach (var c in candidates)
+            {
+                if (!string.IsNullOrEmpty(c) && HyperConnectLocator.IsAllowedXiaomiAvatarUrl(c))
+                {
+                    iconUrl = c;
+                    break;
+                }
+            }
+            if (string.IsNullOrEmpty(nick) && string.IsNullOrEmpty(iconUrl)) return null;
+            return new XiaomiUserProfile { NickName = nick, AvatarUrl = iconUrl };
         }
 
         public static async Task<Bitmap> DownloadBitmapAsync(string url, int timeoutMs, CancellationToken ct)
@@ -1965,6 +2026,93 @@ namespace MiHyperConnectLite
             return bmp;
         }
 
+        public static Color ResolveOpaqueBackColor(Control c)
+        {
+            var cur = c != null ? c.Parent : null;
+            while (cur != null)
+            {
+                var rcp = cur as RoundedCardPanel;
+                if (rcp != null)
+                {
+                    Color cc = rcp.CardBackColor;
+                    if (cc.A == 255) return cc;
+                }
+                Color bc = cur.BackColor;
+                if (bc.A == 255 && bc != Color.Transparent)
+                    return bc;
+                cur = cur.Parent;
+            }
+            return Color.FromArgb(252, 253, 255);
+        }
+
+        public static string ComputeShortUrlHash(string url)
+        {
+            if (string.IsNullOrEmpty(url)) return "";
+            using (var sha = SHA256.Create())
+            {
+                byte[] h = sha.ComputeHash(Encoding.UTF8.GetBytes(url));
+                var sb = new StringBuilder();
+                for (int i = 0; i < 8 && i < h.Length; i++) sb.Append(h[i].ToString("x2"));
+                return sb.ToString();
+            }
+        }
+
+        public static bool SaveResizedAvatarPng(Bitmap src, string targetPath, int maxDim)
+        {
+            if (src == null || string.IsNullOrEmpty(targetPath)) return false;
+            try
+            {
+                int dim = Math.Max(64, maxDim);
+                int srcW = src.Width;
+                int srcH = src.Height;
+                if (srcW <= 0 || srcH <= 0) return false;
+                int side = Math.Min(srcW, srcH);
+                int cropX = (srcW - side) / 2;
+                int cropY = (srcH - side) / 2;
+                int outDim = Math.Min(dim, side);
+
+                string dir = Path.GetDirectoryName(targetPath);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                string tmp = targetPath + ".tmp";
+                using (var dest = new Bitmap(outDim, outDim))
+                using (var g = Graphics.FromImage(dest))
+                {
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    g.DrawImage(src, new Rectangle(0, 0, outDim, outDim), new Rectangle(cropX, cropY, side, side), GraphicsUnit.Pixel);
+                    dest.Save(tmp, System.Drawing.Imaging.ImageFormat.Png);
+                }
+                if (File.Exists(targetPath))
+                    File.Replace(tmp, targetPath, null);
+                else
+                    File.Move(tmp, targetPath);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static Label CreateQuietLink(string text, Font font, Color normalColor, Color hoverColor, EventHandler onClick)
+        {
+            var lbl = new Label
+            {
+                Text = text,
+                ForeColor = normalColor,
+                BackColor = Color.Transparent,
+                Font = font,
+                Cursor = Cursors.Hand,
+                AutoSize = true,
+                UseCompatibleTextRendering = false
+            };
+            lbl.MouseEnter += (s, e) => { lbl.ForeColor = hoverColor; };
+            lbl.MouseLeave += (s, e) => { lbl.ForeColor = normalColor; };
+            if (onClick != null) lbl.Click += onClick;
+            return lbl;
+        }
+
         public static Bitmap CreateCircularAvatar(Image source, string initialText, int size)
         {
             var bmp = new Bitmap(size, size);
@@ -2089,7 +2237,317 @@ namespace MiHyperConnectLite
     }
 
     /// <summary>
-    /// 浅色账号与运行状态管理界面（内置官方 HTTPS 扫码登录 + DPAPI 加密持久化 + 切回轻量版 + 隐私同意引导）
+    /// 浅色现代圆角开关控件（用于第二界面偏好设置与未来扩展功能）
+    /// </summary>
+    class ModernToggle : Control
+    {
+        private bool _checked = false;
+        private bool _hovered = false;
+        public event EventHandler CheckedChanged;
+
+        public bool Checked
+        {
+            get { return _checked; }
+            set
+            {
+                if (_checked == value) return;
+                _checked = value;
+                Invalidate();
+                var h = CheckedChanged;
+                if (h != null) h(this, EventArgs.Empty);
+            }
+        }
+
+        public ModernToggle()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.SupportsTransparentBackColor, true);
+            BackColor = Color.Transparent;
+            Cursor = Cursors.Hand;
+            Size = new Size(40, 22);
+            TabStop = true;
+        }
+
+        protected override void OnClick(EventArgs e)
+        {
+            base.OnClick(e);
+            if (Enabled) Checked = !Checked;
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (Enabled && (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter))
+            {
+                Checked = !Checked;
+                e.Handled = true;
+            }
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); _hovered = true; Invalidate(); }
+        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); _hovered = false; Invalidate(); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(UiHelper.ResolveOpaqueBackColor(this));
+
+            int w = Width;
+            int h = Height;
+            if (w < 16 || h < 12) return;
+
+            var trackRect = new Rectangle(1, 1, w - 3, h - 3);
+            Color trackColor = !Enabled
+                ? Color.FromArgb(220, 226, 236)
+                : (_checked
+                    ? (_hovered ? Color.FromArgb(25, 103, 228) : Color.FromArgb(37, 118, 246))
+                    : (_hovered ? Color.FromArgb(182, 192, 208) : Color.FromArgb(203, 213, 225)));
+
+            using (var path = UiHelper.CreateRoundedRect(trackRect, trackRect.Height / 2))
+            using (var br = new SolidBrush(trackColor))
+                g.FillPath(br, path);
+
+            int knobSize = trackRect.Height - 4;
+            int knobX = _checked ? (trackRect.Right - knobSize - 2) : (trackRect.Left + 2);
+            int knobY = trackRect.Top + 2;
+            using (var brKnob = new SolidBrush(Color.White))
+            using (var penKnob = new Pen(Color.FromArgb(40, 15, 23, 42), 1f))
+            {
+                g.FillEllipse(brKnob, knobX, knobY, knobSize, knobSize);
+                g.DrawEllipse(penKnob, knobX, knobY, knobSize, knobSize);
+            }
+        }
+    }
+
+    /// <summary>
+    /// 抗锯齿圆角按钮（真实运行与截图导出均呈现平滑圆角，消除 Control.Region 锯齿）
+    /// </summary>
+    class RoundedButton : Button
+    {
+        public int CornerRadius = 10;
+        public Color NormalBackColor = Color.FromArgb(37, 118, 246);
+        public Color HoverBackColor = Color.FromArgb(25, 103, 228);
+        public Color DisabledBackColor = Color.FromArgb(204, 214, 228);
+        public Color BorderColor = Color.Empty;
+        private bool _hovered = false;
+
+        public RoundedButton()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.SupportsTransparentBackColor, true);
+            FlatStyle = FlatStyle.Flat;
+            FlatAppearance.BorderSize = 0;
+            BackColor = Color.Transparent;
+            Cursor = Cursors.Hand;
+            TabStop = false;
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); _hovered = true; Invalidate(); }
+        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); _hovered = false; Invalidate(); }
+        protected override void OnEnabledChanged(EventArgs e) { base.OnEnabledChanged(e); Invalidate(); }
+        protected override void OnTextChanged(EventArgs e) { base.OnTextChanged(e); Invalidate(); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(UiHelper.ResolveOpaqueBackColor(this));
+
+            var rect = new Rectangle(0, 0, Width - 1, Height - 1);
+            Color fill = !Enabled ? DisabledBackColor : (_hovered ? HoverBackColor : NormalBackColor);
+            using (var path = UiHelper.CreateRoundedRect(rect, CornerRadius))
+            using (var br = new SolidBrush(fill))
+            {
+                g.FillPath(br, path);
+                if (!BorderColor.IsEmpty && BorderColor.A > 0)
+                {
+                    using (var pen = new Pen(BorderColor, 1f))
+                        g.DrawPath(pen, path);
+                }
+            }
+            Color textColor = !Enabled ? Color.FromArgb(148, 158, 172) : ForeColor;
+            TextRenderer.DrawText(g, Text ?? "", Font, rect, textColor, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+        }
+    }
+
+    /// <summary>
+    /// 抗锯齿圆角徽章/胶囊标签
+    /// </summary>
+    class RoundedPillLabel : Label
+    {
+        public int CornerRadius = 6;
+        public Color PillBackColor = Color.Transparent;
+        public Color PillBorderColor = Color.Empty;
+
+        public RoundedPillLabel()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.SupportsTransparentBackColor, true);
+            BackColor = Color.Transparent;
+            TextAlign = ContentAlignment.MiddleCenter;
+            UseCompatibleTextRendering = false;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(UiHelper.ResolveOpaqueBackColor(this));
+
+            var rect = new Rectangle(0, 0, Width - 1, Height - 1);
+            if (!PillBackColor.IsEmpty && PillBackColor.A > 0)
+            {
+                using (var path = UiHelper.CreateRoundedRect(rect, CornerRadius))
+                using (var br = new SolidBrush(PillBackColor))
+                {
+                    g.FillPath(br, path);
+                    if (!PillBorderColor.IsEmpty && PillBorderColor.A > 0)
+                    {
+                        using (var pen = new Pen(PillBorderColor, 1f))
+                            g.DrawPath(pen, path);
+                    }
+                }
+            }
+            TextRenderer.DrawText(g, Text ?? "", Font, rect, ForeColor, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+        }
+    }
+
+    /// <summary>
+    /// 抗锯齿圆角卡片容器（真实运行与截图导出均平滑无锯齿）
+    /// </summary>
+    class RoundedCardPanel : Panel
+    {
+        public int CornerRadius = 12;
+        public Color CardBackColor = Color.FromArgb(242, 246, 252);
+        public Color CardBorderColor = Color.FromArgb(228, 234, 244);
+
+        public RoundedCardPanel()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.SupportsTransparentBackColor, true);
+            BackColor = Color.Transparent;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(UiHelper.ResolveOpaqueBackColor(this));
+            var rect = new Rectangle(0, 0, Width - 1, Height - 1);
+            using (var path = UiHelper.CreateRoundedRect(rect, CornerRadius))
+            using (var br = new SolidBrush(CardBackColor))
+            {
+                g.FillPath(br, path);
+                if (!CardBorderColor.IsEmpty && CardBorderColor.A > 0)
+                {
+                    using (var pen = new Pen(CardBorderColor, 1f))
+                        g.DrawPath(pen, path);
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// 统一的三步向导顶栏（1 账号登录 → 2 偏好设置 → 3 启动运行）
+    /// </summary>
+    static class StepHeaderHelper
+    {
+        public static Control[] Attach(
+            Form form,
+            float dpi,
+            int activeStep,
+            string subtitle,
+            Font fontTitle,
+            Font fontSmall,
+            Font fontClose,
+            Action onClose,
+            out Label subtitleLabel)
+        {
+            Func<int, int> S = px => (int)Math.Round(px * dpi);
+            var dragTargets = new List<Control>();
+
+            var lblTitle = new Label
+            {
+                Text = Program.AppTitle,
+                ForeColor = Color.FromArgb(24, 28, 34),
+                Font = fontTitle,
+                Location = new Point(S(22), S(16)),
+                Size = new Size(S(190), S(26)),
+                UseCompatibleTextRendering = false
+            };
+
+            subtitleLabel = new Label
+            {
+                Text = subtitle ?? ("v" + Program.AppVersion),
+                ForeColor = Color.FromArgb(128, 138, 152),
+                Font = fontSmall,
+                Location = new Point(S(212), S(20)),
+                Size = new Size(S(178), S(20)),
+                TextAlign = ContentAlignment.MiddleRight,
+                UseCompatibleTextRendering = false
+            };
+
+            var btnClose = new RoundedButton
+            {
+                Text = "×",
+                ForeColor = Color.FromArgb(110, 118, 129),
+                NormalBackColor = form.BackColor,
+                HoverBackColor = Color.FromArgb(236, 240, 246),
+                CornerRadius = S(6),
+                Font = fontClose,
+                Location = new Point(S(402), S(13)),
+                Size = new Size(S(30), S(28))
+            };
+            btnClose.Click += (s, e) => { if (onClose != null) onClose(); };
+
+            // 三步进度条
+            var strip = new RoundedCardPanel
+            {
+                Location = new Point(S(22), S(50)),
+                Size = new Size(S(404), S(32)),
+                CornerRadius = S(8),
+                CardBackColor = Color.FromArgb(242, 246, 252),
+                CardBorderColor = Color.FromArgb(228, 234, 244)
+            };
+
+            string[] labels = new[] { "1 账号登录", "2 偏好设置", "3 启动运行" };
+            int segW = S(130);
+            int startX = S(4);
+            for (int i = 0; i < 3; i++)
+            {
+                int stepNum = i + 1;
+                bool isActive = stepNum == activeStep;
+                bool isDone = stepNum < activeStep;
+                var pill = new RoundedPillLabel
+                {
+                    Text = isDone ? ("✓ " + labels[i].Substring(2)) : labels[i],
+                    Font = fontSmall,
+                    CornerRadius = S(6),
+                    Location = new Point(startX + i * S(133), S(4)),
+                    Size = new Size(segW, S(24)),
+                    ForeColor = isActive
+                        ? Color.White
+                        : (isDone ? Color.FromArgb(22, 130, 74) : Color.FromArgb(124, 134, 148)),
+                    PillBackColor = isActive
+                        ? Color.FromArgb(37, 118, 246)
+                        : (isDone ? Color.FromArgb(228, 247, 236) : Color.Transparent)
+                };
+                strip.Controls.Add(pill);
+                dragTargets.Add(pill);
+            }
+
+            form.Controls.Add(lblTitle);
+            form.Controls.Add(subtitleLabel);
+            form.Controls.Add(btnClose);
+            form.Controls.Add(strip);
+
+            dragTargets.Add(lblTitle);
+            dragTargets.Add(subtitleLabel);
+            dragTargets.Add(strip);
+            return dragTargets.ToArray();
+        }
+    }
+
+    /// <summary>
+    /// 第一界面（账号登录）：极简聚焦于账号状态与内置官方扫码，零冗余按钮
     /// </summary>
     class AccountLoginForm : Form
     {
@@ -2098,60 +2556,46 @@ namespace MiHyperConnectLite
         private readonly string _deviceId;
         private readonly Func<Task<AccountInfo>> _fetchAccount;
         private readonly Func<StoredAccount, Task> _onQrLoginSuccess;
+        private readonly Action<string, string, string> _onProfileRefreshed;
         private readonly Func<Task> _onLogout;
-        private readonly Func<Task<string>> _acceptPrivacy;
-        private readonly Action _openOfficialApp;
         private readonly Action _stopOfficialAndTakeOver;
         private readonly Func<Task<int>> _refreshOnlineCount;
-        private readonly Func<string> _getEnvironmentSummary;
-        private readonly Func<string> _getCurrentReceiveDir;
-        private readonly Action<string> _openSavePathStage;
+        private readonly Action _goToSettingsStage;
         private readonly Action _requestReconnect;
-        private readonly Func<bool> _getAutoStart;
-        private readonly Action<bool> _setAutoStart;
-        private readonly Func<bool> _getShowTray;
-        private readonly Action<bool> _setShowTray;
-        private readonly bool _initialPrivacyAccepted;
+        private readonly bool _previewMode;
         private bool _allowClose = false;
         private bool _nativeRound = false;
         private bool _officialRunning = false;
         private bool _loggedIn = false;
         private bool _disconnected = false;
-        private bool _syncingPrefs = false;
         private int _refreshGen = 0;
         private string _activeAvatarKey = "";
         private string _downloadingAvatarKey = "";
+        private string _displayAccountName = "正在检测小米账号...";
+        private Color _statusDotColor = Color.FromArgb(180, 188, 200);
+        private readonly ConcurrentDictionary<string, DateTime> _avatarRetryAfterUtc = new ConcurrentDictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
         private CancellationTokenSource _qrCts;
         private DateTime _qrExpiresAtUtc = DateTime.MinValue;
         private readonly System.Windows.Forms.Timer _qrCountdownTimer;
 
-        private readonly Label _lblVer;
+        private Label _lblVer;
         private readonly Panel _statusPanel;
         private readonly PictureBox _picAvatar;
-        private readonly Panel _statusBadge;
-        private readonly Label _lblAccountName;
+        private readonly Panel _statusRow;
         private readonly Label _lblAccountSub;
-        private readonly Label _lblServiceInfo;
-        private readonly Label _lblEnvInfo;
-        private readonly CheckBox _chkPrivacy;
-        private readonly CheckBox _chkAutoStart;
-        private readonly CheckBox _chkShowTray;
-        private readonly Button _btnEnableEngine;
-        private readonly Label _lblPathPreview;
-        private readonly Button _btnOpenSavePath;
-        private readonly Button _btnPrimary;
-        private readonly Button _btnSecondaryLeft;
-        private readonly Button _btnSecondaryRight;
-        private readonly Button _btnRefresh;
-        private readonly Label _lblTip;
+        private readonly RoundedPillLabel _lblServicePill;
+        private readonly FlowLayoutPanel _linksFlow;
+        private readonly RoundedButton _btnPrimary;
+        private readonly Label _lblBottomHint;
+        private readonly Label _lnkSkip;
 
         private readonly Panel _qrPanel;
         private readonly PictureBox _picQr;
         private readonly Label _lblQrTitle;
         private readonly Label _lblQrStatus;
         private readonly Label _lblQrCountdown;
-        private readonly Button _btnQrRefresh;
-        private readonly Button _btnQrBack;
+        private readonly RoundedButton _btnQrRefresh;
+        private readonly Label _lnkQrBack;
 
         private readonly Icon _ownedIcon;
         private readonly Font _fontTitle;
@@ -2191,49 +2635,35 @@ namespace MiHyperConnectLite
         public AccountLoginForm(
             string iconsDir,
             string deviceId,
-            bool initialPrivacyAccepted,
             Func<Task<AccountInfo>> fetchAccount,
             Func<StoredAccount, Task> onQrLoginSuccess,
+            Action<string, string, string> onProfileRefreshed,
             Func<Task> onLogout,
-            Func<Task<string>> acceptPrivacy,
-            Action openOfficialApp,
             Action stopOfficialAndTakeOver,
             Func<Task<int>> refreshOnlineCount,
-            Func<string> getEnvironmentSummary,
-            Func<string> getCurrentReceiveDir,
-            Action<string> openSavePathStage,
+            Action goToSettingsStage,
             Action requestReconnect,
-            Func<bool> getAutoStart,
-            Action<bool> setAutoStart,
-            Func<bool> getShowTray,
-            Action<bool> setShowTray)
+            bool previewMode = false)
         {
             _localIconsDir = iconsDir;
             _deviceId = deviceId;
-            _initialPrivacyAccepted = initialPrivacyAccepted;
             _fetchAccount = fetchAccount;
             _onQrLoginSuccess = onQrLoginSuccess;
+            _onProfileRefreshed = onProfileRefreshed;
             _onLogout = onLogout;
-            _acceptPrivacy = acceptPrivacy;
-            _openOfficialApp = openOfficialApp;
             _stopOfficialAndTakeOver = stopOfficialAndTakeOver;
             _refreshOnlineCount = refreshOnlineCount;
-            _getEnvironmentSummary = getEnvironmentSummary;
-            _getCurrentReceiveDir = getCurrentReceiveDir;
-            _openSavePathStage = openSavePathStage;
+            _goToSettingsStage = goToSettingsStage;
             _requestReconnect = requestReconnect;
-            _getAutoStart = getAutoStart;
-            _setAutoStart = setAutoStart;
-            _getShowTray = getShowTray;
-            _setShowTray = setShowTray;
+            _previewMode = previewMode;
             using (var g = Graphics.FromHwnd(IntPtr.Zero)) _dpi = g.DpiX / 96.0f;
 
             _fontTitle = new Font("Microsoft YaHei UI", 12f, FontStyle.Bold, GraphicsUnit.Point);
             _fontSub = new Font("Microsoft YaHei UI", 8.2f, FontStyle.Regular, GraphicsUnit.Point);
-            _fontCardTitle = new Font("Microsoft YaHei UI", 10.5f, FontStyle.Bold, GraphicsUnit.Point);
-            _fontBody = new Font("Microsoft YaHei UI", 8.6f, FontStyle.Regular, GraphicsUnit.Point);
-            _fontBtnBold = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold, GraphicsUnit.Point);
-            _fontSmall = new Font("Microsoft YaHei UI", 8f, FontStyle.Regular, GraphicsUnit.Point);
+            _fontCardTitle = new Font("Microsoft YaHei UI", 11.5f, FontStyle.Bold, GraphicsUnit.Point);
+            _fontBody = new Font("Microsoft YaHei UI", 8.8f, FontStyle.Regular, GraphicsUnit.Point);
+            _fontBtnBold = new Font("Microsoft YaHei UI", 9.8f, FontStyle.Bold, GraphicsUnit.Point);
+            _fontSmall = new Font("Microsoft YaHei UI", 8.1f, FontStyle.Regular, GraphicsUnit.Point);
             _fontClose = new Font("Segoe UI", 12f, FontStyle.Regular, GraphicsUnit.Point);
 
             _qrCountdownTimer = new System.Windows.Forms.Timer { Interval = 1000 };
@@ -2242,336 +2672,160 @@ namespace MiHyperConnectLite
             AutoScaleMode = AutoScaleMode.None;
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.CenterScreen;
-            ShowInTaskbar = true;
-            Text = Program.AppTitle + " · 账号与状态";
+            ShowInTaskbar = !previewMode;
+            Text = Program.AppTitle + " · 账号登录";
             BackColor = Color.FromArgb(252, 253, 255);
-            Size = new Size(S(444), S(524));
+            Size = new Size(S(448), S(516));
             DoubleBuffered = true;
             KeyPreview = true;
             _ownedIcon = UiHelper.LoadAppIcon(iconsDir);
             Icon = _ownedIcon;
 
-            var lblTitle = new Label
-            {
-                Text = Program.AppTitle,
-                ForeColor = Color.FromArgb(24, 28, 34),
-                Font = _fontTitle,
-                Location = new Point(S(22), S(16)),
-                Size = new Size(S(260), S(26)),
-                UseCompatibleTextRendering = false
-            };
+            var headerDrags = StepHeaderHelper.Attach(
+                this, _dpi, 1, "v" + Program.AppVersion + " · 轻量后台版",
+                _fontTitle, _fontSmall, _fontClose,
+                () => { CancelQrFlow(); Hide(); },
+                out _lblVer);
 
-            _lblVer = new Label
-            {
-                Text = "v" + Program.AppVersion + " · 轻量后台版",
-                ForeColor = Color.FromArgb(120, 128, 140),
-                Font = _fontSub,
-                Location = new Point(S(22), S(43)),
-                Size = new Size(S(320), S(18)),
-                UseCompatibleTextRendering = false
-            };
-
-            var btnClose = new Button
-            {
-                Text = "×",
-                ForeColor = Color.FromArgb(110, 118, 129),
-                BackColor = Color.FromArgb(252, 253, 255),
-                FlatStyle = FlatStyle.Flat,
-                Font = _fontClose,
-                Location = new Point(S(400), S(12)),
-                Size = new Size(S(30), S(28)),
-                Cursor = Cursors.Hand,
-                TabStop = false
-            };
-            btnClose.FlatAppearance.BorderSize = 0;
-            btnClose.FlatAppearance.MouseOverBackColor = Color.FromArgb(236, 240, 246);
-            btnClose.Click += (s, e) => { CancelQrFlow(); Hide(); };
-
-            // === 视图 1：第一页面（账号、运行状态与入口） ===
+            // === 视图 1：账号登录主卡片 ===
             _statusPanel = new Panel
             {
-                Location = new Point(0, S(68)),
-                Size = new Size(S(444), S(448)),
+                Location = new Point(0, S(92)),
+                Size = new Size(S(448), S(416)),
                 BackColor = Color.Transparent
             };
 
-            var card = new Panel
+            var card = new RoundedCardPanel
             {
-                Location = new Point(S(20), S(6)),
-                Size = new Size(S(404), S(130)),
-                BackColor = Color.FromArgb(242, 246, 252)
+                Location = new Point(S(22), S(14)),
+                Size = new Size(S(404), S(238)),
+                CornerRadius = S(12),
+                CardBackColor = Color.FromArgb(242, 246, 252),
+                CardBorderColor = Color.FromArgb(228, 234, 244)
             };
-            UiHelper.RoundControl(card, S(10), Color.FromArgb(228, 234, 244));
 
             _picAvatar = new PictureBox
             {
-                Location = new Point(S(14), S(16)),
-                Size = new Size(S(42), S(42)),
+                Location = new Point(S(162), S(26)),
+                Size = new Size(S(80), S(80)),
                 SizeMode = PictureBoxSizeMode.Zoom,
-                BackColor = Color.Transparent,
-                Image = UiHelper.CreateCircularAvatar(null, "", S(42))
+                BackColor = Color.FromArgb(242, 246, 252),
+                Image = UiHelper.CreateCircularAvatar(null, "", S(80))
             };
 
-            _statusBadge = new Panel
+            _statusRow = new Panel
             {
-                Location = new Point(S(66), S(23)),
-                Size = new Size(S(9), S(9)),
-                BackColor = Color.FromArgb(180, 188, 200)
+                Location = new Point(S(20), S(118)),
+                Size = new Size(S(364), S(28)),
+                BackColor = Color.FromArgb(242, 246, 252)
             };
-            UiHelper.SetEllipseRegion(_statusBadge);
-
-            _lblAccountName = new Label
+            _statusRow.Paint += (s, e) =>
             {
-                Text = "正在检测小米账号...",
-                ForeColor = Color.FromArgb(24, 28, 34),
-                Font = _fontCardTitle,
-                Location = new Point(S(80), S(16)),
-                Size = new Size(S(250), S(24)),
-                AutoEllipsis = true,
-                UseCompatibleTextRendering = false
+                var g = e.Graphics;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                string txt = _displayAccountName ?? "";
+                var measured = TextRenderer.MeasureText(g, txt, _fontCardTitle, new Size(S(320), S(28)), TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+                int dotD = S(9);
+                int gap = S(7);
+                int totalW = dotD + gap + Math.Min(measured.Width, S(320));
+                int startX = Math.Max(S(8), (_statusRow.Width - totalW) / 2);
+                int dotY = (_statusRow.Height - dotD) / 2;
+                using (var br = new SolidBrush(_statusDotColor))
+                    g.FillEllipse(br, startX, dotY, dotD, dotD);
+                var textRect = new Rectangle(startX + dotD + gap, 0, Math.Min(measured.Width + S(4), _statusRow.Width - startX - dotD - gap - S(4)), _statusRow.Height);
+                TextRenderer.DrawText(g, txt, _fontCardTitle, textRect, Color.FromArgb(24, 28, 34), TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
             };
-
-            _btnRefresh = new Button
-            {
-                Text = "刷新",
-                ForeColor = Color.FromArgb(52, 60, 72),
-                BackColor = Color.FromArgb(230, 236, 245),
-                FlatStyle = FlatStyle.Flat,
-                Font = _fontSub,
-                Location = new Point(S(336), S(16)),
-                Size = new Size(S(54), S(24)),
-                Cursor = Cursors.Hand,
-                TabStop = false
-            };
-            _btnRefresh.FlatAppearance.BorderSize = 0;
-            _btnRefresh.FlatAppearance.MouseOverBackColor = Color.FromArgb(216, 224, 236);
-            _btnRefresh.Click += async (s, e) => await RefreshStatusAsync();
-            UiHelper.RoundControl(_btnRefresh, S(6));
 
             _lblAccountSub = new Label
             {
-                Text = "连接小米互联原生服务中...",
+                Text = "正在连接小米互联原生服务...",
                 ForeColor = Color.FromArgb(90, 99, 114),
+                BackColor = Color.FromArgb(242, 246, 252),
                 Font = _fontBody,
-                Location = new Point(S(66), S(42)),
-                Size = new Size(S(324), S(20)),
+                Location = new Point(S(24), S(150)),
+                Size = new Size(S(356), S(22)),
+                TextAlign = ContentAlignment.MiddleCenter,
                 AutoEllipsis = true,
                 UseCompatibleTextRendering = false
             };
 
-            _lblServiceInfo = new Label
+            _lblServicePill = new RoundedPillLabel
             {
-                Text = "双向文件互传 · 跨设备剪贴板（文字/图片/文件）",
+                Text = "双向文件互传 · 跨设备剪贴板同步",
                 ForeColor = Color.FromArgb(37, 118, 246),
-                Font = _fontSub,
-                Location = new Point(S(16), S(76)),
-                Size = new Size(S(372), S(20)),
-                AutoEllipsis = true,
-                UseCompatibleTextRendering = false
-            };
-
-            _lblEnvInfo = new Label
-            {
-                Text = "",
-                ForeColor = Color.FromArgb(110, 118, 130),
+                PillBackColor = Color.FromArgb(232, 241, 255),
+                CornerRadius = S(13),
                 Font = _fontSmall,
-                Location = new Point(S(16), S(100)),
-                Size = new Size(S(372), S(20)),
-                AutoEllipsis = true,
-                UseCompatibleTextRendering = false
+                Location = new Point(S(52), S(186)),
+                Size = new Size(S(300), S(26))
             };
 
             card.Controls.Add(_picAvatar);
-            card.Controls.Add(_statusBadge);
-            card.Controls.Add(_lblAccountName);
-            card.Controls.Add(_btnRefresh);
+            card.Controls.Add(_statusRow);
             card.Controls.Add(_lblAccountSub);
-            card.Controls.Add(_lblServiceInfo);
-            card.Controls.Add(_lblEnvInfo);
+            card.Controls.Add(_lblServicePill);
 
-            // 主按钮：内置扫码登录（或当原版运行中时一键切回轻量版）
-            _btnPrimary = new Button
+            // 轻量文字操作行（不堆砌大按钮）
+            _linksFlow = new FlowLayoutPanel
+            {
+                Location = new Point(S(22), S(266)),
+                Size = new Size(S(404), S(26)),
+                BackColor = Color.Transparent,
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false,
+                Padding = new Padding(0),
+                Margin = new Padding(0)
+            };
+            RebuildActionLinks();
+
+            // 单一主按钮
+            _btnPrimary = new RoundedButton
             {
                 Text = "扫码登录小米账号",
                 ForeColor = Color.White,
-                BackColor = Color.FromArgb(37, 118, 246),
-                FlatStyle = FlatStyle.Flat,
+                NormalBackColor = Color.FromArgb(37, 118, 246),
+                HoverBackColor = Color.FromArgb(25, 103, 228),
+                CornerRadius = S(10),
                 Font = _fontBtnBold,
-                Location = new Point(S(20), S(148)),
-                Size = new Size(S(404), S(38)),
-                Cursor = Cursors.Hand,
-                TabStop = false
+                Location = new Point(S(22), S(324)),
+                Size = new Size(S(404), S(44))
             };
-            _btnPrimary.FlatAppearance.BorderSize = 0;
-            _btnPrimary.FlatAppearance.MouseOverBackColor = Color.FromArgb(25, 103, 228);
             _btnPrimary.Click += async (s, e) => await OnPrimaryClickAsync();
-            UiHelper.RoundControl(_btnPrimary, S(8));
 
-            // 次级按钮行：左侧「退出登录 / 重试连接 / 扫码登录」 · 右侧「打开原版小米互联」
-            _btnSecondaryLeft = new Button
-            {
-                Text = "退出登录",
-                ForeColor = Color.FromArgb(72, 80, 92),
-                BackColor = Color.FromArgb(236, 240, 246),
-                FlatStyle = FlatStyle.Flat,
-                Font = _fontBody,
-                Location = new Point(S(20), S(196)),
-                Size = new Size(S(196), S(32)),
-                Cursor = Cursors.Hand,
-                TabStop = false
-            };
-            _btnSecondaryLeft.FlatAppearance.BorderSize = 0;
-            _btnSecondaryLeft.FlatAppearance.MouseOverBackColor = Color.FromArgb(222, 228, 238);
-            _btnSecondaryLeft.Click += async (s, e) => await OnSecondaryLeftClickAsync();
-            UiHelper.RoundControl(_btnSecondaryLeft, S(8));
+            _lnkSkip = UiHelper.CreateQuietLink(
+                "暂不登录，先去偏好设置 →",
+                _fontSmall,
+                Color.FromArgb(100, 112, 128),
+                Color.FromArgb(37, 118, 246),
+                (s, e) => TransitionToSettingsWindow());
+            _lnkSkip.AutoSize = false;
+            _lnkSkip.TextAlign = ContentAlignment.MiddleCenter;
+            _lnkSkip.Location = new Point(S(22), S(378));
+            _lnkSkip.Size = new Size(S(404), S(24));
 
-            _btnSecondaryRight = new Button
+            _lblBottomHint = new Label
             {
-                Text = "打开原版小米互联",
-                ForeColor = Color.FromArgb(72, 80, 92),
-                BackColor = Color.FromArgb(236, 240, 246),
-                FlatStyle = FlatStyle.Flat,
-                Font = _fontBody,
-                Location = new Point(S(228), S(196)),
-                Size = new Size(S(196), S(32)),
-                Cursor = Cursors.Hand,
-                TabStop = false
-            };
-            _btnSecondaryRight.FlatAppearance.BorderSize = 0;
-            _btnSecondaryRight.FlatAppearance.MouseOverBackColor = Color.FromArgb(222, 228, 238);
-            _btnSecondaryRight.Click += (s, e) =>
-            {
-                _lblTip.Text = "正在切换到原版小米互联。完成后可在上方一键「结束原版并切回轻量版」，或直接彻底退出原版。";
-                if (_openOfficialApp != null) _openOfficialApp();
-                var _ = RefreshStatusAsync();
-            };
-            UiHelper.RoundControl(_btnSecondaryRight, S(8));
-
-            // 隐私同意与启用引擎
-            _chkPrivacy = new CheckBox
-            {
-                Text = "我已阅读并同意小米互联服务隐私政策",
-                ForeColor = Color.FromArgb(64, 72, 84),
-                BackColor = Color.Transparent,
+                Text = "凭据以 Windows DPAPI 本机加密保存，不接触或上传任何密码",
+                ForeColor = Color.FromArgb(132, 142, 156),
                 Font = _fontSmall,
-                Location = new Point(S(22), S(240)),
-                Size = new Size(S(400), S(22)),
-                Checked = _initialPrivacyAccepted,
-                UseCompatibleTextRendering = false
-            };
-            _chkPrivacy.CheckedChanged += (s, e) => { _btnEnableEngine.Enabled = _chkPrivacy.Checked; };
-
-            _btnEnableEngine = new Button
-            {
-                Text = "启用引擎并进入路径设置 →",
-                ForeColor = Color.FromArgb(37, 118, 246),
-                BackColor = Color.FromArgb(236, 243, 255),
-                FlatStyle = FlatStyle.Flat,
-                Font = _fontBody,
-                Location = new Point(S(20), S(266)),
-                Size = new Size(S(404), S(34)),
-                Cursor = Cursors.Hand,
-                Enabled = _initialPrivacyAccepted,
-                TabStop = false
-            };
-            _btnEnableEngine.FlatAppearance.BorderSize = 0;
-            _btnEnableEngine.FlatAppearance.MouseOverBackColor = Color.FromArgb(220, 233, 255);
-            _btnEnableEngine.Click += async (s, e) => await OnEnableEngineClickAsync();
-            UiHelper.RoundControl(_btnEnableEngine, S(8));
-
-            _lblPathPreview = new Label
-            {
-                Text = "接收文件保存位置：正在读取...",
-                ForeColor = Color.FromArgb(90, 99, 114),
-                Font = _fontSmall,
-                Location = new Point(S(22), S(310)),
-                Size = new Size(S(400), S(18)),
-                AutoEllipsis = true,
-                UseCompatibleTextRendering = false
-            };
-
-            _btnOpenSavePath = new Button
-            {
-                Text = "自定义文件存储路径 →",
-                ForeColor = Color.FromArgb(28, 86, 196),
-                BackColor = Color.FromArgb(255, 255, 255),
-                FlatStyle = FlatStyle.Flat,
-                Font = _fontBody,
-                Location = new Point(S(20), S(331)),
-                Size = new Size(S(404), S(34)),
-                Cursor = Cursors.Hand,
-                TabStop = false
-            };
-            _btnOpenSavePath.FlatAppearance.BorderSize = 0;
-            _btnOpenSavePath.FlatAppearance.MouseOverBackColor = Color.FromArgb(234, 242, 255);
-            _btnOpenSavePath.Click += (s, e) => TransitionToSavePathWindow("");
-            UiHelper.RoundControl(_btnOpenSavePath, S(8), Color.FromArgb(198, 214, 242));
-
-            _chkAutoStart = new CheckBox
-            {
-                Text = "开机自动启动",
-                ForeColor = Color.FromArgb(64, 72, 84),
-                BackColor = Color.Transparent,
-                Font = _fontSmall,
-                Location = new Point(S(22), S(373)),
-                Size = new Size(S(155), S(22)),
-                Checked = _getAutoStart != null ? _getAutoStart() : true,
-                UseCompatibleTextRendering = false
-            };
-            _chkAutoStart.CheckedChanged += (s, e) =>
-            {
-                if (_syncingPrefs) return;
-                if (_setAutoStart != null) _setAutoStart(_chkAutoStart.Checked);
-            };
-
-            _chkShowTray = new CheckBox
-            {
-                Text = "在系统托盘显示图标",
-                ForeColor = Color.FromArgb(64, 72, 84),
-                BackColor = Color.Transparent,
-                Font = _fontSmall,
-                Location = new Point(S(196), S(373)),
-                Size = new Size(S(224), S(22)),
-                Checked = _getShowTray != null ? _getShowTray() : true,
-                UseCompatibleTextRendering = false
-            };
-            _chkShowTray.CheckedChanged += (s, e) =>
-            {
-                if (_syncingPrefs) return;
-                if (_setShowTray != null) _setShowTray(_chkShowTray.Checked);
-                if (!_chkShowTray.Checked)
-                    _lblTip.Text = "已隐藏托盘图标；再次双击 MiHyperConnectLite.exe 或「打开登录界面.bat」即可唤起窗口。";
-                else
-                    _lblTip.Text = "已恢复在系统托盘显示图标。";
-            };
-
-            _lblTip = new Label
-            {
-                Text = "说明：内置扫码凭据以 Windows DPAPI 加密保存；点击上方任意「→」按钮将关闭当前启动页，进入独立路径设置窗口。",
-                ForeColor = Color.FromArgb(120, 128, 140),
-                Font = _fontSmall,
-                Location = new Point(S(20), S(400)),
-                Size = new Size(S(404), S(42)),
+                Location = new Point(S(22), S(378)),
+                Size = new Size(S(404), S(24)),
+                TextAlign = ContentAlignment.MiddleCenter,
+                Visible = false,
                 UseCompatibleTextRendering = false
             };
 
             _statusPanel.Controls.Add(card);
+            _statusPanel.Controls.Add(_linksFlow);
             _statusPanel.Controls.Add(_btnPrimary);
-            _statusPanel.Controls.Add(_btnSecondaryLeft);
-            _statusPanel.Controls.Add(_btnSecondaryRight);
-            _statusPanel.Controls.Add(_chkPrivacy);
-            _statusPanel.Controls.Add(_btnEnableEngine);
-            _statusPanel.Controls.Add(_lblPathPreview);
-            _statusPanel.Controls.Add(_btnOpenSavePath);
-            _statusPanel.Controls.Add(_chkAutoStart);
-            _statusPanel.Controls.Add(_chkShowTray);
-            _statusPanel.Controls.Add(_lblTip);
+            _statusPanel.Controls.Add(_lnkSkip);
+            _statusPanel.Controls.Add(_lblBottomHint);
 
             // === 视图 2：内置官方扫码登录 ===
             _qrPanel = new Panel
             {
-                Location = new Point(0, S(68)),
-                Size = new Size(S(444), S(448)),
+                Location = new Point(0, S(92)),
+                Size = new Size(S(448), S(416)),
                 BackColor = Color.Transparent,
                 Visible = false
             };
@@ -2581,26 +2835,20 @@ namespace MiHyperConnectLite
                 Text = "使用小米手机扫码登录",
                 ForeColor = Color.FromArgb(24, 28, 34),
                 Font = _fontCardTitle,
-                Location = new Point(S(20), S(22)),
-                Size = new Size(S(404), S(24)),
+                Location = new Point(S(22), S(14)),
+                Size = new Size(S(404), S(26)),
                 TextAlign = ContentAlignment.MiddleCenter,
                 UseCompatibleTextRendering = false
             };
 
-            var qrCard = new Panel
+            var qrCard = new RoundedCardPanel
             {
-                Location = new Point(S(117), S(54)),
+                Location = new Point(S(119), S(48)),
                 Size = new Size(S(210), S(210)),
-                BackColor = Color.White
+                CornerRadius = S(12),
+                CardBackColor = Color.White,
+                CardBorderColor = Color.FromArgb(218, 226, 238)
             };
-            qrCard.Paint += (s, e) =>
-            {
-                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-                using (var path = UiHelper.CreateRoundedRect(new Rectangle(0, 0, qrCard.Width - 1, qrCard.Height - 1), S(12)))
-                using (var pen = new Pen(Color.FromArgb(218, 226, 238), Math.Max(1f, _dpi)))
-                    e.Graphics.DrawPath(pen, path);
-            };
-            UiHelper.SetRoundedRegion(qrCard, S(12));
 
             _picQr = new PictureBox
             {
@@ -2617,8 +2865,8 @@ namespace MiHyperConnectLite
                 Text = "正在向小米账号获取登录二维码...",
                 ForeColor = Color.FromArgb(72, 80, 92),
                 Font = _fontBody,
-                Location = new Point(S(20), S(274)),
-                Size = new Size(S(404), S(38)),
+                Location = new Point(S(22), S(268)),
+                Size = new Size(S(404), S(36)),
                 TextAlign = ContentAlignment.TopCenter,
                 UseCompatibleTextRendering = false
             };
@@ -2628,56 +2876,43 @@ namespace MiHyperConnectLite
                 Text = "",
                 ForeColor = Color.FromArgb(132, 140, 152),
                 Font = _fontSmall,
-                Location = new Point(S(20), S(314)),
+                Location = new Point(S(22), S(304)),
                 Size = new Size(S(404), S(18)),
                 TextAlign = ContentAlignment.MiddleCenter,
                 UseCompatibleTextRendering = false
             };
 
-            _btnQrRefresh = new Button
+            _btnQrRefresh = new RoundedButton
             {
                 Text = "刷新二维码",
                 ForeColor = Color.White,
-                BackColor = Color.FromArgb(37, 118, 246),
-                FlatStyle = FlatStyle.Flat,
-                Font = _fontBody,
-                Location = new Point(S(92), S(344)),
-                Size = new Size(S(126), S(34)),
-                Cursor = Cursors.Hand,
-                TabStop = false
+                NormalBackColor = Color.FromArgb(37, 118, 246),
+                HoverBackColor = Color.FromArgb(25, 103, 228),
+                CornerRadius = S(10),
+                Font = _fontBtnBold,
+                Location = new Point(S(22), S(330)),
+                Size = new Size(S(404), S(42))
             };
-            _btnQrRefresh.FlatAppearance.BorderSize = 0;
-            _btnQrRefresh.FlatAppearance.MouseOverBackColor = Color.FromArgb(25, 103, 228);
             _btnQrRefresh.Click += async (s, e) => await StartQrLoginFlowAsync();
-            UiHelper.RoundControl(_btnQrRefresh, S(8));
 
-            _btnQrBack = new Button
-            {
-                Text = "← 返回第一页",
-                ForeColor = Color.FromArgb(72, 80, 92),
-                BackColor = Color.FromArgb(236, 240, 246),
-                FlatStyle = FlatStyle.Flat,
-                Font = _fontBody,
-                Location = new Point(S(230), S(344)),
-                Size = new Size(S(122), S(34)),
-                Cursor = Cursors.Hand,
-                TabStop = false
-            };
-            _btnQrBack.FlatAppearance.BorderSize = 0;
-            _btnQrBack.FlatAppearance.MouseOverBackColor = Color.FromArgb(222, 228, 238);
-            _btnQrBack.Click += (s, e) => ShowStatusView(true);
-            UiHelper.RoundControl(_btnQrBack, S(8));
+            _lnkQrBack = UiHelper.CreateQuietLink(
+                "← 返回账号登录",
+                _fontSmall,
+                Color.FromArgb(100, 112, 128),
+                Color.FromArgb(37, 118, 246),
+                (s, e) => ShowStatusView(true));
+            _lnkQrBack.AutoSize = false;
+            _lnkQrBack.TextAlign = ContentAlignment.MiddleCenter;
+            _lnkQrBack.Location = new Point(S(22), S(380));
+            _lnkQrBack.Size = new Size(S(404), S(24));
 
             _qrPanel.Controls.Add(_lblQrTitle);
             _qrPanel.Controls.Add(qrCard);
             _qrPanel.Controls.Add(_lblQrStatus);
             _qrPanel.Controls.Add(_lblQrCountdown);
             _qrPanel.Controls.Add(_btnQrRefresh);
-            _qrPanel.Controls.Add(_btnQrBack);
+            _qrPanel.Controls.Add(_lnkQrBack);
 
-            Controls.Add(lblTitle);
-            Controls.Add(_lblVer);
-            Controls.Add(btnClose);
             Controls.Add(_statusPanel);
             Controls.Add(_qrPanel);
 
@@ -2690,13 +2925,106 @@ namespace MiHyperConnectLite
                 }
             };
 
-            UiHelper.AttachWindowDrag(this, lblTitle, _lblVer, _statusPanel, card, _lblAccountName, _lblAccountSub, _lblServiceInfo, _lblEnvInfo, _lblPathPreview, _qrPanel, _lblQrTitle);
+            var drags = new List<Control>(headerDrags) { _statusPanel, card, _statusRow, _lblAccountSub, _lblServicePill, _lblBottomHint, _qrPanel, _lblQrTitle };
+            UiHelper.AttachWindowDrag(this, drags.ToArray());
+        }
+
+        private void SetAccountDisplayName(string name, Color dotColor)
+        {
+            _displayAccountName = name ?? "";
+            _statusDotColor = dotColor;
+            if (_statusRow != null && !_statusRow.IsDisposed) _statusRow.Invalidate();
+        }
+
+        private void RebuildActionLinks()
+        {
+            if (_linksFlow == null || _linksFlow.IsDisposed) return;
+            _linksFlow.SuspendLayout();
+            while (_linksFlow.Controls.Count > 0)
+            {
+                var c = _linksFlow.Controls[0];
+                _linksFlow.Controls.RemoveAt(0);
+                c.Dispose();
+            }
+
+            var items = new List<KeyValuePair<string, EventHandler>>();
+            if (_disconnected && !_officialRunning)
+            {
+                items.Add(new KeyValuePair<string, EventHandler>("重试连接", async (s, e) => await OnReconnectClickAsync()));
+                items.Add(new KeyValuePair<string, EventHandler>("扫码登录", async (s, e) => await StartQrLoginFlowAsync()));
+                items.Add(new KeyValuePair<string, EventHandler>("刷新", async (s, e) => await RefreshStatusAsync()));
+            }
+            else if (_officialRunning)
+            {
+                items.Add(new KeyValuePair<string, EventHandler>("内置扫码登录", async (s, e) => await StartQrLoginFlowAsync()));
+                items.Add(new KeyValuePair<string, EventHandler>("刷新状态", async (s, e) => await RefreshStatusAsync()));
+            }
+            else if (_loggedIn)
+            {
+                items.Add(new KeyValuePair<string, EventHandler>("切换账号", async (s, e) => await StartQrLoginFlowAsync()));
+                items.Add(new KeyValuePair<string, EventHandler>("退出登录", async (s, e) => await OnLogoutClickAsync()));
+                items.Add(new KeyValuePair<string, EventHandler>("刷新", async (s, e) => await RefreshStatusAsync()));
+            }
+            else
+            {
+                items.Add(new KeyValuePair<string, EventHandler>("刷新状态", async (s, e) => await RefreshStatusAsync()));
+            }
+
+            int totalW = 0;
+            for (int i = 0; i < items.Count; i++)
+            {
+                if (i > 0)
+                {
+                    var dot = new Label
+                    {
+                        Text = "·",
+                        ForeColor = Color.FromArgb(176, 186, 200),
+                        BackColor = Color.Transparent,
+                        Font = _fontSmall,
+                        AutoSize = true,
+                        Margin = new Padding(S(8), S(3), S(8), 0),
+                        UseCompatibleTextRendering = false
+                    };
+                    _linksFlow.Controls.Add(dot);
+                    totalW += dot.PreferredWidth + dot.Margin.Horizontal;
+                }
+                var lnk = UiHelper.CreateQuietLink(
+                    items[i].Key,
+                    _fontSmall,
+                    Color.FromArgb(88, 100, 118),
+                    Color.FromArgb(37, 118, 246),
+                    items[i].Value);
+                lnk.Margin = new Padding(0, S(3), 0, 0);
+                _linksFlow.Controls.Add(lnk);
+                totalW += lnk.PreferredWidth + lnk.Margin.Horizontal;
+            }
+            int leftPad = Math.Max(0, (_linksFlow.Width - totalW) / 2);
+            _linksFlow.Padding = new Padding(leftPad, 0, 0, 0);
+            _linksFlow.ResumeLayout();
+        }
+
+        public void ApplyPreviewState(Bitmap avatarBmp, string displayName, string subText, string pillText)
+        {
+            _loggedIn = true;
+            _officialRunning = false;
+            _disconnected = false;
+            SetAvatarBitmap(UiHelper.CreateCircularAvatar(avatarBmp, displayName, S(80)));
+            SetAccountDisplayName(displayName, Color.FromArgb(34, 178, 98));
+            _lblAccountSub.Text = subText;
+            _lblServicePill.Text = pillText;
+            _lblServicePill.ForeColor = Color.FromArgb(22, 130, 74);
+            _lblServicePill.PillBackColor = Color.FromArgb(228, 247, 236);
+            _lblServicePill.Invalidate();
+            _btnPrimary.Text = "下一步：偏好设置 →";
+            _lnkSkip.Visible = false;
+            _lblBottomHint.Visible = true;
+            RebuildActionLinks();
         }
 
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
-            _nativeRound = UiHelper.ApplyWindowRounding(this, S(12));
+            _nativeRound = UiHelper.ApplyWindowRounding(this, S(14));
         }
 
         protected override void Dispose(bool disposing)
@@ -2746,18 +3074,6 @@ namespace MiHyperConnectLite
             }
         }
 
-        public void SyncPreferenceChecks(bool autoStart, bool showTray)
-        {
-            if (IsDisposed) return;
-            _syncingPrefs = true;
-            try
-            {
-                if (_chkAutoStart != null) _chkAutoStart.Checked = autoStart;
-                if (_chkShowTray != null) _chkShowTray.Checked = showTray;
-            }
-            finally { _syncingPrefs = false; }
-        }
-
         private void ShowStatusView(bool refresh)
         {
             CancelQrFlow();
@@ -2765,28 +3081,20 @@ namespace MiHyperConnectLite
             _qrPanel.Visible = false;
             _statusPanel.Visible = true;
             _lblVer.Text = "v" + Program.AppVersion + " · 轻量后台版";
-            Text = Program.AppTitle + " · 账号与状态";
-            UpdateSavePathPreview();
+            Text = Program.AppTitle + " · 账号登录";
             if (refresh)
             {
                 var _ = RefreshStatusAsync();
             }
         }
 
-        private void TransitionToSavePathWindow(string banner)
+        private void TransitionToSettingsWindow()
         {
             CancelQrFlow();
             if (IsDisposed) return;
             Hide();
-            if (_openSavePathStage != null)
-                _openSavePathStage(banner);
-        }
-
-        private void UpdateSavePathPreview()
-        {
-            if (_lblPathPreview == null || _lblPathPreview.IsDisposed) return;
-            string cur = _getCurrentReceiveDir != null ? _getCurrentReceiveDir() : HyperConnectLocator.GetReceiveDirectoryFromRegistry();
-            _lblPathPreview.Text = "接收文件保存位置：" + cur;
+            if (_goToSettingsStage != null)
+                _goToSettingsStage();
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -2794,7 +3102,7 @@ namespace MiHyperConnectLite
             base.OnPaint(e);
             if (_nativeRound) return;
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            using (var path = UiHelper.CreateRoundedRect(new Rectangle(0, 0, Width - 1, Height - 1), S(12)))
+            using (var path = UiHelper.CreateRoundedRect(new Rectangle(0, 0, Width - 1, Height - 1), S(14)))
             using (var pen = new Pen(Color.FromArgb(216, 222, 232), Math.Max(1f, _dpi)))
                 e.Graphics.DrawPath(pen, path);
         }
@@ -2815,16 +3123,15 @@ namespace MiHyperConnectLite
 
         private async Task OnPrimaryClickAsync()
         {
+            if (_previewMode) return;
             if (_officialRunning)
             {
                 _btnPrimary.Enabled = false;
-                _lblTip.Text = "正在结束原版小米互联并恢复轻量版接管...";
+                _lblServicePill.Text = "正在结束原版并恢复轻量版...";
                 try
                 {
                     if (_stopOfficialAndTakeOver != null)
-                    {
                         await Task.Run(() => _stopOfficialAndTakeOver());
-                    }
                     await Task.Delay(1000);
                     await RefreshStatusAsync();
                 }
@@ -2834,54 +3141,40 @@ namespace MiHyperConnectLite
                 }
                 return;
             }
+            if (_loggedIn)
+            {
+                TransitionToSettingsWindow();
+                return;
+            }
             await StartQrLoginFlowAsync();
         }
 
-        private async Task OnSecondaryLeftClickAsync()
+        private async Task OnReconnectClickAsync()
         {
-            if (_disconnected && !_officialRunning)
+            if (_previewMode) return;
+            _lblServicePill.Text = "正在尝试重新连接底层引擎...";
+            if (_requestReconnect != null) _requestReconnect();
+            await Task.Delay(1200);
+            await RefreshStatusAsync();
+        }
+
+        private async Task OnLogoutClickAsync()
+        {
+            if (_previewMode) return;
+            try
             {
-                _btnSecondaryLeft.Enabled = false;
-                _lblTip.Text = "正在尝试重新连接底层互联引擎...";
-                try
-                {
-                    if (_requestReconnect != null) _requestReconnect();
-                    await Task.Delay(1200);
-                    await RefreshStatusAsync();
-                }
-                finally
-                {
-                    if (!IsDisposed) _btnSecondaryLeft.Enabled = true;
-                }
-                return;
+                if (_onLogout != null) await _onLogout();
+                await RefreshStatusAsync();
             }
-            if (_loggedIn && !_officialRunning)
+            catch (Exception ex)
             {
-                _btnSecondaryLeft.Enabled = false;
-                try
-                {
-                    if (_onLogout != null) await _onLogout();
-                    if (!IsDisposed) _lblTip.Text = "已退出轻量版账号并清除本机加密凭据。";
-                    await RefreshStatusAsync();
-                }
-                catch (Exception ex)
-                {
-                    if (!IsDisposed) _lblTip.Text = "退出失败：" + ex.Message;
-                }
-                finally
-                {
-                    if (!IsDisposed) _btnSecondaryLeft.Enabled = true;
-                }
-            }
-            else
-            {
-                await StartQrLoginFlowAsync();
+                if (!IsDisposed) _lblAccountSub.Text = "退出失败：" + ex.Message;
             }
         }
 
         private async Task StartQrLoginFlowAsync()
         {
-            if (IsDisposed) return;
+            if (IsDisposed || _previewMode) return;
             CancelQrFlow();
             var cts = new CancellationTokenSource();
             _qrCts = cts;
@@ -2918,10 +3211,7 @@ namespace MiHyperConnectLite
                 return;
             }
 
-            if (session.QrImage != null)
-                SetQrBitmap(session.QrImage);
-            else
-                SetQrBitmap(UiHelper.CreateQrPlaceholderBitmap(S(184), "二维码为空"));
+            SetQrBitmap(session.QrImage ?? UiHelper.CreateQrPlaceholderBitmap(S(184), "二维码为空"));
             _lblQrStatus.Text = session.QrTips;
             _qrExpiresAtUtc = session.ExpiresAtUtc;
             _qrCountdownTimer.Start();
@@ -2936,7 +3226,7 @@ namespace MiHyperConnectLite
                 if (res.Status == "success" && res.Account != null)
                 {
                     CancelQrFlow();
-                    _lblQrStatus.Text = "登录成功，正在同步至底层互联引擎...";
+                    _lblQrStatus.Text = "登录成功，正在加载头像并同步账号...";
                     try
                     {
                         if (_onQrLoginSuccess != null) await _onQrLoginSuccess(res.Account);
@@ -2972,7 +3262,7 @@ namespace MiHyperConnectLite
             int left = (int)Math.Ceiling((_qrExpiresAtUtc - DateTime.UtcNow).TotalSeconds);
             if (left <= 0)
             {
-                _lblQrCountdown.Text = "二维码已过期，请刷新";
+                _lblQrCountdown.Text = "二维码已过期，请点击刷新";
                 _qrCountdownTimer.Stop();
             }
             else
@@ -2983,15 +3273,10 @@ namespace MiHyperConnectLite
 
         public async Task RefreshStatusAsync()
         {
-            if (IsDisposed) return;
+            if (IsDisposed || _previewMode) return;
             int myGen = Interlocked.Increment(ref _refreshGen);
-            _btnRefresh.Enabled = false;
             try
             {
-                if (_getEnvironmentSummary != null)
-                    _lblEnvInfo.Text = _getEnvironmentSummary();
-                UpdateSavePathPreview();
-
                 AccountInfo info;
                 try
                 {
@@ -3003,14 +3288,17 @@ namespace MiHyperConnectLite
                     _officialRunning = false;
                     _loggedIn = false;
                     _disconnected = true;
-                    _statusBadge.BackColor = Color.FromArgb(229, 72, 77);
-                    _lblAccountName.Text = "未连接到底层互联服务";
+                    SetAccountDisplayName("未连接到底层互联服务", Color.FromArgb(229, 72, 77));
                     _lblAccountSub.Text = ex.Message;
-                    _lblServiceInfo.Text = "请确认已安装原版小米互联且系统服务已启动";
+                    _lblServicePill.Text = "请确认官方小米互联已安装且系统服务已启动";
+                    _lblServicePill.ForeColor = Color.FromArgb(180, 35, 24);
+                    _lblServicePill.PillBackColor = Color.FromArgb(254, 242, 242);
+                    _lblServicePill.Invalidate();
                     _btnPrimary.Text = "扫码登录小米账号";
-                    _btnSecondaryLeft.Text = "重试连接";
-                    _btnSecondaryLeft.Enabled = true;
-                    SetAvatarBitmap(UiHelper.CreateCircularAvatar(null, "", S(42)));
+                    _lnkSkip.Visible = true;
+                    _lblBottomHint.Visible = false;
+                    SetAvatarBitmap(UiHelper.CreateCircularAvatar(null, "", S(80)));
+                    RebuildActionLinks();
                     return;
                 }
 
@@ -3024,19 +3312,26 @@ namespace MiHyperConnectLite
                     {
                         int cnt = await _refreshOnlineCount();
                         if (!IsDisposed && myGen == _refreshGen)
-                            _lblServiceInfo.Text = string.Format("在线可互传设备：{0} 台 · 剪贴板同步已开启", cnt);
+                        {
+                            _lblServicePill.Text = string.Format("在线可互传设备：{0} 台 · 剪贴板已开启", cnt);
+                            _lblServicePill.ForeColor = Color.FromArgb(22, 130, 74);
+                            _lblServicePill.PillBackColor = Color.FromArgb(228, 247, 236);
+                            _lblServicePill.Invalidate();
+                        }
                     }
                     catch
                     {
                         if (!IsDisposed && myGen == _refreshGen)
-                            _lblServiceInfo.Text = "账号已就绪（暂未获取设备列表，请稍后刷新）";
+                        {
+                            _lblServicePill.Text = "账号已就绪（点击下一步继续设置）";
+                            _lblServicePill.ForeColor = Color.FromArgb(37, 118, 246);
+                            _lblServicePill.PillBackColor = Color.FromArgb(232, 241, 255);
+                            _lblServicePill.Invalidate();
+                        }
                     }
                 }
             }
-            finally
-            {
-                if (!IsDisposed && myGen == _refreshGen) _btnRefresh.Enabled = true;
-            }
+            catch { }
         }
 
         public void ApplyAccountInfo(AccountInfo info)
@@ -3046,51 +3341,62 @@ namespace MiHyperConnectLite
             _loggedIn = info.LoggedIn;
 
             UpdateAvatar(info);
+            RebuildActionLinks();
 
             if (info.ConflictActive)
             {
-                _statusBadge.BackColor = Color.FromArgb(245, 158, 11);
-                _lblAccountName.Text = "已避让小米电脑管家";
+                SetAccountDisplayName("已避让小米电脑管家", Color.FromArgb(245, 158, 11));
                 _lblAccountSub.Text = "检测到管家正在运行或接管互联通道";
-                _lblServiceInfo.Text = "退出小米电脑管家后，轻量版将自动恢复接管";
-                _btnPrimary.Text = "扫码登录小米账号（预存账号）";
-                _btnSecondaryLeft.Text = _loggedIn ? "退出登录" : "内置扫码登录";
-                _btnSecondaryLeft.Enabled = true;
+                _lblServicePill.Text = "退出小米电脑管家后将自动恢复";
+                _lblServicePill.ForeColor = Color.FromArgb(161, 98, 7);
+                _lblServicePill.PillBackColor = Color.FromArgb(254, 249, 195);
+                _lblServicePill.Invalidate();
+                _btnPrimary.Text = _loggedIn ? "下一步：偏好设置 →" : "扫码登录小米账号";
+                _lnkSkip.Visible = !_loggedIn;
+                _lblBottomHint.Visible = _loggedIn;
                 return;
             }
 
             if (info.OfficialAppRunning)
             {
-                _statusBadge.BackColor = Color.FromArgb(37, 118, 246);
-                _lblAccountName.Text = "原版小米互联运行中";
+                SetAccountDisplayName("原版小米互联运行中", Color.FromArgb(37, 118, 246));
                 _lblAccountSub.Text = "轻量版已主动让出通道，避免双端冲突";
-                _lblServiceInfo.Text = "点击下方按钮可直接切回轻量模式，或关闭原版进程";
+                _lblServicePill.Text = "点击下方可结束原版并切回轻量版";
+                _lblServicePill.ForeColor = Color.FromArgb(37, 118, 246);
+                _lblServicePill.PillBackColor = Color.FromArgb(232, 241, 255);
+                _lblServicePill.Invalidate();
                 _btnPrimary.Text = "结束原版并切回轻量版";
-                _btnSecondaryLeft.Text = "扫码登录小米账号";
-                _btnSecondaryLeft.Enabled = true;
+                _lnkSkip.Visible = true;
+                _lblBottomHint.Visible = false;
                 return;
             }
 
             if (info.LoggedIn)
             {
-                _statusBadge.BackColor = Color.FromArgb(34, 178, 98);
-                _lblAccountName.Text = !string.IsNullOrEmpty(info.DisplayName) ? info.DisplayName : "已登录小米账号";
+                string displayName = !string.IsNullOrEmpty(info.DisplayName) ? info.DisplayName : "已登录小米账号";
+                SetAccountDisplayName(displayName, Color.FromArgb(34, 178, 98));
                 _lblAccountSub.Text = !string.IsNullOrEmpty(info.UserId)
-                    ? string.Format("小米账号 ID：{0}{1}", info.UserId, info.TokenAvailable ? "（凭证就绪）" : "")
+                    ? string.Format("小米账号 ID：{0}{1}", info.UserId, info.TokenAvailable ? " · 凭证就绪" : "")
                     : "小米账号已就绪";
-                _btnPrimary.Text = "切换账号（内置扫码）";
-                _btnSecondaryLeft.Text = "退出登录";
-                _btnSecondaryLeft.Enabled = true;
+                _lblServicePill.Text = "正在检测在线可互传设备...";
+                _lblServicePill.ForeColor = Color.FromArgb(37, 118, 246);
+                _lblServicePill.PillBackColor = Color.FromArgb(232, 241, 255);
+                _lblServicePill.Invalidate();
+                _btnPrimary.Text = "下一步：偏好设置 →";
+                _lnkSkip.Visible = false;
+                _lblBottomHint.Visible = true;
             }
             else
             {
-                _statusBadge.BackColor = Color.FromArgb(245, 158, 11);
-                _lblAccountName.Text = "未登录小米账号";
-                _lblAccountSub.Text = !string.IsNullOrEmpty(info.StatusMessage) ? info.StatusMessage : "点击下方按钮直接扫码登录小米账号";
+                SetAccountDisplayName("未登录小米账号", Color.FromArgb(245, 158, 11));
+                _lblAccountSub.Text = !string.IsNullOrEmpty(info.StatusMessage) ? info.StatusMessage : "使用小米手机或平板扫码即可登录";
+                _lblServicePill.Text = "登录后无需打开原版主程序即可互传";
+                _lblServicePill.ForeColor = Color.FromArgb(90, 102, 118);
+                _lblServicePill.PillBackColor = Color.FromArgb(232, 238, 246);
+                _lblServicePill.Invalidate();
                 _btnPrimary.Text = "扫码登录小米账号";
-                _btnSecondaryLeft.Text = "退出登录";
-                _btnSecondaryLeft.Enabled = false;
-                _lblServiceInfo.Text = "登录并启用引擎后，无需启动原版主程序即可互传与同步剪贴板";
+                _lnkSkip.Visible = true;
+                _lblBottomHint.Visible = false;
             }
         }
 
@@ -3101,6 +3407,11 @@ namespace MiHyperConnectLite
             string localPath = (!string.IsNullOrEmpty(avatarFile) && !string.IsNullOrEmpty(_localIconsDir))
                 ? Path.Combine(_localIconsDir, avatarFile)
                 : "";
+            string hashPath = !string.IsNullOrEmpty(localPath) ? (localPath + ".urlhash") : "";
+            string currentUrlHash = UiHelper.ComputeShortUrlHash(info.AvatarUrl);
+            string cachedUrlHash = "";
+            try { if (!string.IsNullOrEmpty(hashPath) && File.Exists(hashPath)) cachedUrlHash = (File.ReadAllText(hashPath) ?? "").Trim(); } catch { }
+
             string currentKey = avatarFile + "|" + (info.AvatarUrl ?? "");
             _activeAvatarKey = currentKey;
 
@@ -3121,63 +3432,114 @@ namespace MiHyperConnectLite
             string initial = !string.IsNullOrEmpty(info.DisplayName) ? info.DisplayName : "";
             try
             {
-                SetAvatarBitmap(UiHelper.CreateCircularAvatar(raw, initial, S(42)));
+                SetAvatarBitmap(UiHelper.CreateCircularAvatar(raw, initial, S(80)));
             }
             finally
             {
                 if (raw != null) raw.Dispose();
             }
 
-            // 本机尚无头像缓存时，异步从小米官方 HTTPS CDN 下载并缓存至本机
-            if (!hasLocalFile && !string.IsNullOrEmpty(localPath) &&
-                HyperConnectLocator.IsAllowedXiaomiAvatarUrl(info.AvatarUrl) &&
-                _downloadingAvatarKey != currentKey)
+            bool urlChanged = !string.IsNullOrEmpty(currentUrlHash) && !string.Equals(currentUrlHash, cachedUrlHash, StringComparison.OrdinalIgnoreCase);
+            bool needRemote = info.LoggedIn && !string.IsNullOrEmpty(localPath) && (!hasLocalFile || urlChanged);
+            if (!needRemote || _downloadingAvatarKey == currentKey) return;
+
+            DateTime retryAfter;
+            if (!string.IsNullOrEmpty(info.UserId) && _avatarRetryAfterUtc.TryGetValue(info.UserId, out retryAfter) && DateTime.UtcNow < retryAfter)
+                return;
+
+            _downloadingAvatarKey = currentKey;
+            string userId = info.UserId ?? "";
+            string targetUrl = info.AvatarUrl ?? "";
+            string targetPath = localPath;
+            string targetHashPath = hashPath;
+            string expectedKey = currentKey;
+            string fallbackInitial = initial;
+
+            var _ = Task.Run(async () =>
             {
-                _downloadingAvatarKey = currentKey;
-                string targetUrl = info.AvatarUrl;
-                string targetPath = localPath;
-                string expectedKey = currentKey;
-                string fallbackInitial = initial;
-                var _ = Task.Run(async () =>
+                bool succeeded = false;
+                try
                 {
-                    try
+                    using (var cts = new CancellationTokenSource(12000))
                     {
-                        using (var cts = new CancellationTokenSource(8000))
-                        using (var bmp = await XiaomiQrLoginClient.DownloadBitmapAsync(targetUrl, 8000, cts.Token))
+                        Bitmap bmp = null;
+                        string usedUrl = "";
+                        string refreshedNick = "";
+
+                        // 1. 先尝试传入 URL（若为合法小米 HTTPS CDN）
+                        if (HyperConnectLocator.IsAllowedXiaomiAvatarUrl(targetUrl))
                         {
-                            if (bmp == null) return;
                             try
                             {
-                                string dir = Path.GetDirectoryName(targetPath);
-                                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-                                bmp.Save(targetPath, System.Drawing.Imaging.ImageFormat.Png);
+                                bmp = await XiaomiQrLoginClient.DownloadBitmapAsync(targetUrl, 8000, cts.Token);
+                                if (bmp != null) usedUrl = targetUrl;
                             }
                             catch { }
-                            if (IsDisposed) return;
-                            var circle = UiHelper.CreateCircularAvatar(bmp, fallbackInitial, S(42));
-                            try
+                        }
+
+                        // 2. 扫码登录不返回 icon，或旧日志 URL 已 404 失效时，自动从小米官方 usersCard 拉取最新昵称与头像
+                        if (bmp == null && !string.IsNullOrEmpty(userId))
+                        {
+                            var prof = await XiaomiQrLoginClient.FetchUserProfileAsync(userId, cts.Token);
+                            if (prof != null)
                             {
-                                BeginInvoke(new Action(() =>
+                                refreshedNick = prof.NickName ?? "";
+                                if (!string.IsNullOrEmpty(prof.AvatarUrl))
                                 {
-                                    if (!IsDisposed && _activeAvatarKey == expectedKey)
-                                        SetAvatarBitmap(circle);
-                                    else
-                                        circle.Dispose();
-                                }));
+                                    bmp = await XiaomiQrLoginClient.DownloadBitmapAsync(prof.AvatarUrl, 8000, cts.Token);
+                                    if (bmp != null) usedUrl = prof.AvatarUrl;
+                                }
                             }
-                            catch
+                        }
+
+                        if (bmp != null)
+                        {
+                            using (bmp)
                             {
-                                circle.Dispose();
+                                succeeded = true;
+                                _avatarRetryAfterUtc.TryRemove(userId, out retryAfter);
+                                if (UiHelper.SaveResizedAvatarPng(bmp, targetPath, 192))
+                                {
+                                    try { File.WriteAllText(targetHashPath, UiHelper.ComputeShortUrlHash(usedUrl), Encoding.UTF8); } catch { }
+                                }
+                                if (_onProfileRefreshed != null && (!string.IsNullOrEmpty(refreshedNick) || !string.IsNullOrEmpty(usedUrl)))
+                                    _onProfileRefreshed(userId, refreshedNick, usedUrl);
+
+                                if (IsDisposed) return;
+                                string finalInitial = !string.IsNullOrEmpty(refreshedNick) ? refreshedNick : fallbackInitial;
+                                var circle = UiHelper.CreateCircularAvatar(bmp, finalInitial, S(80));
+                                try
+                                {
+                                    BeginInvoke(new Action(() =>
+                                    {
+                                        if (!IsDisposed && _activeAvatarKey == expectedKey)
+                                        {
+                                            SetAvatarBitmap(circle);
+                                            if (!string.IsNullOrEmpty(refreshedNick) && _loggedIn && !_officialRunning)
+                                                SetAccountDisplayName(refreshedNick, Color.FromArgb(34, 178, 98));
+                                        }
+                                        else
+                                        {
+                                            circle.Dispose();
+                                        }
+                                    }));
+                                }
+                                catch
+                                {
+                                    circle.Dispose();
+                                }
                             }
                         }
                     }
-                    catch { }
-                    finally
-                    {
-                        if (_downloadingAvatarKey == expectedKey) _downloadingAvatarKey = "";
-                    }
-                });
-            }
+                }
+                catch { }
+                finally
+                {
+                    if (!succeeded && !string.IsNullOrEmpty(userId))
+                        _avatarRetryAfterUtc[userId] = DateTime.UtcNow.AddSeconds(30);
+                    if (_downloadingAvatarKey == expectedKey) _downloadingAvatarKey = "";
+                }
+            });
         }
 
         public static string GetAvatarFileName(string userId)
@@ -3190,64 +3552,39 @@ namespace MiHyperConnectLite
                 return "avatar_" + sb.ToString() + ".png";
             }
         }
-
-        private async Task OnEnableEngineClickAsync()
-        {
-            if (!_chkPrivacy.Checked) return;
-            _btnEnableEngine.Enabled = false;
-            _lblTip.Text = "正在通知底层互联服务启用运行环境...";
-            try
-            {
-                string msg = await _acceptPrivacy();
-                if (IsDisposed) return;
-                TransitionToSavePathWindow("✓ " + msg + " 请确认或修改接收文件存储路径。");
-            }
-            catch (Exception ex)
-            {
-                if (!IsDisposed) _lblTip.Text = "启用未成功：" + ex.Message;
-            }
-            finally
-            {
-                if (!IsDisposed) _btnEnableEngine.Enabled = _chkPrivacy.Checked;
-            }
-        }
     }
 
     /// <summary>
-    /// 独立的浅色第二阶段窗口：自定义接收文件存储路径（启动页点击按钮关闭后进入）
+    /// 第二界面（偏好设置）：自定义存储路径、开机自启、托盘显示及后续新增功能的统一入口
     /// </summary>
-    class SavePathForm : Form
+    class SettingsForm : Form
     {
         private readonly float _dpi;
         private readonly Func<string> _getCurrentReceiveDir;
-        private readonly Func<string, bool, Task<string>> _applyReceiveDirAsync;
-        private readonly Action _backToStartPage;
+        private readonly Func<string, bool> _stageReceiveDir;
+        private readonly Action _backToLogin;
+        private readonly Action<bool> _goToLaunchStage;
         private readonly Func<bool> _getAutoStart;
         private readonly Action<bool> _setAutoStart;
         private readonly Func<bool> _getShowTray;
         private readonly Action<bool> _setShowTray;
+        private readonly bool _previewMode;
         private bool _allowClose = false;
         private bool _nativeRound = false;
         private bool _syncingPrefs = false;
+        private string _initialPathOnShow = "";
 
-        private readonly Label _lblBanner;
-        private readonly Label _lblCurPath;
-        private readonly Label _lblCurFreeSpace;
         private readonly TextBox _txtSavePath;
+        private readonly Label _lblFreeSpace;
         private readonly Label _lblPathValidation;
-        private readonly CheckBox _chkRestartOnSave;
-        private readonly CheckBox _chkAutoStart;
-        private readonly CheckBox _chkShowTray;
-        private readonly Button _btnSavePath;
-        private readonly Button _btnOpenCurPath;
-        private readonly Button _btnPathBack;
-        private readonly Button _btnDone;
-        private readonly Label _lblPathResult;
+        private readonly ModernToggle _tglAutoStart;
+        private readonly ModernToggle _tglShowTray;
+        private readonly Label _lblNotice;
+        private readonly RoundedButton _btnNext;
 
         private readonly Icon _ownedIcon;
         private readonly Font _fontTitle;
-        private readonly Font _fontSub;
-        private readonly Font _fontCardTitle;
+        private readonly Font _fontSection;
         private readonly Font _fontBody;
         private readonly Font _fontBtnBold;
         private readonly Font _fontSmall;
@@ -3267,173 +3604,108 @@ namespace MiHyperConnectLite
             base.OnFormClosing(e);
         }
 
-        public SavePathForm(
+        public SettingsForm(
             string iconsDir,
             Func<string> getCurrentReceiveDir,
-            Func<string, bool, Task<string>> applyReceiveDirAsync,
-            Action backToStartPage,
+            Func<string, bool> stageReceiveDir,
+            Action backToLogin,
+            Action<bool> goToLaunchStage,
             Func<bool> getAutoStart,
             Action<bool> setAutoStart,
             Func<bool> getShowTray,
-            Action<bool> setShowTray)
+            Action<bool> setShowTray,
+            bool previewMode = false)
         {
             _getCurrentReceiveDir = getCurrentReceiveDir;
-            _applyReceiveDirAsync = applyReceiveDirAsync;
-            _backToStartPage = backToStartPage;
+            _stageReceiveDir = stageReceiveDir;
+            _backToLogin = backToLogin;
+            _goToLaunchStage = goToLaunchStage;
             _getAutoStart = getAutoStart;
             _setAutoStart = setAutoStart;
             _getShowTray = getShowTray;
             _setShowTray = setShowTray;
+            _previewMode = previewMode;
             using (var g = Graphics.FromHwnd(IntPtr.Zero)) _dpi = g.DpiX / 96.0f;
 
             _fontTitle = new Font("Microsoft YaHei UI", 12f, FontStyle.Bold, GraphicsUnit.Point);
-            _fontSub = new Font("Microsoft YaHei UI", 8.2f, FontStyle.Regular, GraphicsUnit.Point);
-            _fontCardTitle = new Font("Microsoft YaHei UI", 10.5f, FontStyle.Bold, GraphicsUnit.Point);
+            _fontSection = new Font("Microsoft YaHei UI", 9.3f, FontStyle.Bold, GraphicsUnit.Point);
             _fontBody = new Font("Microsoft YaHei UI", 8.6f, FontStyle.Regular, GraphicsUnit.Point);
-            _fontBtnBold = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold, GraphicsUnit.Point);
+            _fontBtnBold = new Font("Microsoft YaHei UI", 9.8f, FontStyle.Bold, GraphicsUnit.Point);
             _fontSmall = new Font("Microsoft YaHei UI", 8f, FontStyle.Regular, GraphicsUnit.Point);
             _fontClose = new Font("Segoe UI", 12f, FontStyle.Regular, GraphicsUnit.Point);
 
             AutoScaleMode = AutoScaleMode.None;
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.CenterScreen;
-            ShowInTaskbar = true;
-            Text = Program.AppTitle + " · 自定义文件存储路径";
+            ShowInTaskbar = !previewMode;
+            Text = Program.AppTitle + " · 偏好设置";
             BackColor = Color.FromArgb(252, 253, 255);
-            Size = new Size(S(444), S(524));
+            Size = new Size(S(448), S(516));
             DoubleBuffered = true;
             KeyPreview = true;
             _ownedIcon = UiHelper.LoadAppIcon(iconsDir);
             Icon = _ownedIcon;
 
-            var lblTitle = new Label
-            {
-                Text = Program.AppTitle,
-                ForeColor = Color.FromArgb(24, 28, 34),
-                Font = _fontTitle,
-                Location = new Point(S(22), S(16)),
-                Size = new Size(S(280), S(26)),
-                UseCompatibleTextRendering = false
-            };
+            Label lblSub;
+            var headerDrags = StepHeaderHelper.Attach(
+                this, _dpi, 2, "v" + Program.AppVersion + " · 偏好设置",
+                _fontTitle, _fontSmall, _fontClose,
+                () => Hide(),
+                out lblSub);
 
-            var lblVer = new Label
+            // === 卡片 1：接收文件存储位置 ===
+            var pathCard = new RoundedCardPanel
             {
-                Text = "v" + Program.AppVersion + " · 自定义文件存储路径",
-                ForeColor = Color.FromArgb(120, 128, 140),
-                Font = _fontSub,
-                Location = new Point(S(22), S(43)),
-                Size = new Size(S(320), S(18)),
-                UseCompatibleTextRendering = false
-            };
-
-            var btnClose = new Button
-            {
-                Text = "×",
-                ForeColor = Color.FromArgb(110, 118, 129),
-                BackColor = Color.FromArgb(252, 253, 255),
-                FlatStyle = FlatStyle.Flat,
-                Font = _fontClose,
-                Location = new Point(S(400), S(12)),
-                Size = new Size(S(30), S(28)),
-                Cursor = Cursors.Hand,
-                TabStop = false
-            };
-            btnClose.FlatAppearance.BorderSize = 0;
-            btnClose.FlatAppearance.MouseOverBackColor = Color.FromArgb(236, 240, 246);
-            btnClose.Click += (s, e) => Hide();
-
-            _lblBanner = new Label
-            {
-                Text = "",
-                ForeColor = Color.FromArgb(22, 130, 74),
-                Font = _fontSmall,
-                Location = new Point(S(20), S(68)),
-                Size = new Size(S(404), S(18)),
-                AutoEllipsis = true,
-                UseCompatibleTextRendering = false
+                Location = new Point(S(22), S(96)),
+                Size = new Size(S(404), S(138)),
+                CornerRadius = S(12),
+                CardBackColor = Color.FromArgb(242, 246, 252),
+                CardBorderColor = Color.FromArgb(228, 234, 244)
             };
 
             var lblPathTitle = new Label
             {
-                Text = "自定义接收文件存储路径",
+                Text = "接收文件存储位置",
                 ForeColor = Color.FromArgb(24, 28, 34),
-                Font = _fontCardTitle,
-                Location = new Point(S(20), S(90)),
-                Size = new Size(S(404), S(24)),
+                BackColor = Color.FromArgb(242, 246, 252),
+                Font = _fontSection,
+                Location = new Point(S(14), S(12)),
+                Size = new Size(S(148), S(20)),
                 UseCompatibleTextRendering = false
             };
 
-            var lblPathDesc = new Label
-            {
-                Text = "设置手机、平板发往本机的默认保存目录（与官方小米互联共享设置）",
-                ForeColor = Color.FromArgb(100, 108, 120),
-                Font = _fontSmall,
-                Location = new Point(S(20), S(116)),
-                Size = new Size(S(404), S(18)),
-                UseCompatibleTextRendering = false
-            };
-
-            var curPathCard = new Panel
-            {
-                Location = new Point(S(20), S(140)),
-                Size = new Size(S(404), S(62)),
-                BackColor = Color.FromArgb(242, 246, 252)
-            };
-            UiHelper.RoundControl(curPathCard, S(10), Color.FromArgb(228, 234, 244));
-
-            var lblCurTag = new Label
-            {
-                Text = "当前生效路径",
-                ForeColor = Color.FromArgb(37, 118, 246),
-                Font = _fontSub,
-                Location = new Point(S(14), S(9)),
-                Size = new Size(S(150), S(18)),
-                UseCompatibleTextRendering = false
-            };
-
-            _lblCurFreeSpace = new Label
+            _lblFreeSpace = new Label
             {
                 Text = "",
-                ForeColor = Color.FromArgb(110, 118, 130),
+                ForeColor = Color.FromArgb(110, 120, 134),
+                BackColor = Color.FromArgb(242, 246, 252),
                 Font = _fontSmall,
-                Location = new Point(S(170), S(9)),
-                Size = new Size(S(220), S(18)),
+                Location = new Point(S(162), S(13)),
+                Size = new Size(S(160), S(18)),
                 TextAlign = ContentAlignment.MiddleRight,
                 UseCompatibleTextRendering = false
             };
 
-            _lblCurPath = new Label
-            {
-                Text = "",
-                ForeColor = Color.FromArgb(24, 28, 34),
-                Font = _fontBody,
-                Location = new Point(S(14), S(31)),
-                Size = new Size(S(376), S(22)),
-                AutoEllipsis = true,
-                UseCompatibleTextRendering = false
-            };
+            var lnkOpenDir = UiHelper.CreateQuietLink(
+                "打开目录",
+                _fontSmall,
+                Color.FromArgb(37, 118, 246),
+                Color.FromArgb(25, 103, 228),
+                (s, e) => OpenCurrentReceiveDirectory());
+            lnkOpenDir.BackColor = Color.FromArgb(242, 246, 252);
+            lnkOpenDir.AutoSize = false;
+            lnkOpenDir.TextAlign = ContentAlignment.MiddleRight;
+            lnkOpenDir.Location = new Point(S(332), S(13));
+            lnkOpenDir.Size = new Size(S(58), S(18));
 
-            curPathCard.Controls.Add(lblCurTag);
-            curPathCard.Controls.Add(_lblCurFreeSpace);
-            curPathCard.Controls.Add(_lblCurPath);
-
-            var lblInputTag = new Label
+            var txtBorder = new RoundedCardPanel
             {
-                Text = "选择或输入新的存储路径：",
-                ForeColor = Color.FromArgb(52, 60, 72),
-                Font = _fontBody,
-                Location = new Point(S(20), S(214)),
-                Size = new Size(S(404), S(18)),
-                UseCompatibleTextRendering = false
+                Location = new Point(S(14), S(40)),
+                Size = new Size(S(298), S(34)),
+                CornerRadius = S(8),
+                CardBackColor = Color.White,
+                CardBorderColor = Color.FromArgb(204, 214, 230)
             };
-
-            var txtBorder = new Panel
-            {
-                Location = new Point(S(20), S(236)),
-                Size = new Size(S(312), S(34)),
-                BackColor = Color.White
-            };
-            UiHelper.RoundControl(txtBorder, S(8), Color.FromArgb(202, 212, 228));
 
             _txtSavePath = new TextBox
             {
@@ -3441,47 +3713,34 @@ namespace MiHyperConnectLite
                 BackColor = Color.White,
                 ForeColor = Color.FromArgb(24, 28, 34),
                 Font = _fontBody,
-                Location = new Point(S(9), S(8)),
-                Size = new Size(S(294), S(18))
+                Location = new Point(S(10), S(8)),
+                Size = new Size(S(278), S(18))
             };
             _txtSavePath.TextChanged += (s, e) => UpdatePathValidationPreview();
             txtBorder.Controls.Add(_txtSavePath);
 
-            var btnBrowsePath = new Button
+            var btnBrowse = new RoundedButton
             {
                 Text = "浏览...",
                 ForeColor = Color.FromArgb(40, 48, 60),
-                BackColor = Color.FromArgb(236, 240, 246),
-                FlatStyle = FlatStyle.Flat,
+                NormalBackColor = Color.FromArgb(230, 236, 246),
+                HoverBackColor = Color.FromArgb(214, 224, 238),
+                CornerRadius = S(8),
                 Font = _fontBody,
-                Location = new Point(S(340), S(236)),
-                Size = new Size(S(84), S(34)),
-                Cursor = Cursors.Hand,
-                TabStop = false
+                Location = new Point(S(320), S(40)),
+                Size = new Size(S(70), S(34))
             };
-            btnBrowsePath.FlatAppearance.BorderSize = 0;
-            btnBrowsePath.FlatAppearance.MouseOverBackColor = Color.FromArgb(220, 228, 240);
-            btnBrowsePath.Click += (s, e) => BrowseReceiveFolder();
-            UiHelper.RoundControl(btnBrowsePath, S(8));
+            btnBrowse.Click += (s, e) => BrowseReceiveFolder();
 
             _lblPathValidation = new Label
             {
                 Text = "",
-                ForeColor = Color.FromArgb(100, 108, 120),
-                Font = _fontSmall,
-                Location = new Point(S(20), S(275)),
-                Size = new Size(S(404), S(18)),
-                AutoEllipsis = true,
-                UseCompatibleTextRendering = false
-            };
-
-            var lblPresetTag = new Label
-            {
-                Text = "快捷位置：",
                 ForeColor = Color.FromArgb(90, 99, 114),
+                BackColor = Color.FromArgb(242, 246, 252),
                 Font = _fontSmall,
-                Location = new Point(S(20), S(298)),
-                Size = new Size(S(404), S(18)),
+                Location = new Point(S(14), S(79)),
+                Size = new Size(S(376), S(18)),
+                AutoEllipsis = true,
                 UseCompatibleTextRendering = false
             };
 
@@ -3495,193 +3754,236 @@ namespace MiHyperConnectLite
             presets.Add(new KeyValuePair<string, string>("桌面", Path.Combine(userProfile, "Desktop")));
             presets.Add(new KeyValuePair<string, string>("下载目录", Path.Combine(userProfile, "Downloads")));
 
-            int presetW = S(95);
-            int presetGap = S(8);
+            int pW = S(89);
+            int pGap = S(6);
             for (int i = 0; i < presets.Count; i++)
             {
-                string presetLabel = presets[i].Key;
-                string presetTarget = presets[i].Value;
-                var btnPreset = new Button
+                string pLabel = presets[i].Key;
+                string pTarget = presets[i].Value;
+                var btnPreset = new RoundedButton
                 {
-                    Text = presetLabel,
+                    Text = pLabel,
                     ForeColor = Color.FromArgb(52, 60, 72),
-                    BackColor = Color.FromArgb(241, 245, 251),
-                    FlatStyle = FlatStyle.Flat,
+                    NormalBackColor = Color.White,
+                    HoverBackColor = Color.FromArgb(228, 236, 250),
+                    BorderColor = Color.FromArgb(218, 226, 238),
+                    CornerRadius = S(6),
                     Font = _fontSmall,
-                    Location = new Point(S(20) + i * (presetW + presetGap), S(320)),
-                    Size = new Size(presetW, S(28)),
-                    Cursor = Cursors.Hand,
-                    TabStop = false
+                    Location = new Point(S(14) + i * (pW + pGap), S(101)),
+                    Size = new Size(pW, S(26))
                 };
-                btnPreset.FlatAppearance.BorderSize = 0;
-                btnPreset.FlatAppearance.MouseOverBackColor = Color.FromArgb(228, 236, 248);
-                btnPreset.Click += (s, e) => { _txtSavePath.Text = presetTarget; };
-                UiHelper.RoundControl(btnPreset, S(6), Color.FromArgb(218, 226, 238));
-                Controls.Add(btnPreset);
+                btnPreset.Click += (s, e) => { _txtSavePath.Text = pTarget; };
+                pathCard.Controls.Add(btnPreset);
             }
 
-            _chkRestartOnSave = new CheckBox
+            pathCard.Controls.Add(lblPathTitle);
+            pathCard.Controls.Add(_lblFreeSpace);
+            pathCard.Controls.Add(lnkOpenDir);
+            pathCard.Controls.Add(txtBorder);
+            pathCard.Controls.Add(btnBrowse);
+            pathCard.Controls.Add(_lblPathValidation);
+
+            // === 卡片 2：运行与系统托盘 ===
+            var prefCard = new RoundedCardPanel
             {
-                Text = "保存后自动重启底层互传引擎使其完全生效（推荐）",
-                ForeColor = Color.FromArgb(64, 72, 84),
-                BackColor = Color.Transparent,
-                Font = _fontSmall,
-                Location = new Point(S(22), S(354)),
-                Size = new Size(S(400), S(22)),
-                Checked = true,
-                UseCompatibleTextRendering = false
+                Location = new Point(S(22), S(246)),
+                Size = new Size(S(404), S(104)),
+                CornerRadius = S(12),
+                CardBackColor = Color.FromArgb(242, 246, 252),
+                CardBorderColor = Color.FromArgb(228, 234, 244)
             };
 
-            _chkAutoStart = new CheckBox
+            var lblAutoTitle = new Label
             {
                 Text = "开机自动启动",
-                ForeColor = Color.FromArgb(64, 72, 84),
-                BackColor = Color.Transparent,
-                Font = _fontSmall,
-                Location = new Point(S(22), S(380)),
-                Size = new Size(S(155), S(22)),
-                Checked = _getAutoStart != null ? _getAutoStart() : true,
+                ForeColor = Color.FromArgb(24, 28, 34),
+                BackColor = Color.FromArgb(242, 246, 252),
+                Font = _fontSection,
+                Location = new Point(S(14), S(10)),
+                Size = new Size(S(310), S(20)),
                 UseCompatibleTextRendering = false
             };
-            _chkAutoStart.CheckedChanged += (s, e) =>
+            var lblAutoDesc = new Label
             {
-                if (_syncingPrefs) return;
-                if (_setAutoStart != null) _setAutoStart(_chkAutoStart.Checked);
+                Text = "登录 Windows 后后台静默运行（默认开启）",
+                ForeColor = Color.FromArgb(100, 110, 124),
+                BackColor = Color.FromArgb(242, 246, 252),
+                Font = _fontSmall,
+                Location = new Point(S(14), S(30)),
+                Size = new Size(S(310), S(16)),
+                UseCompatibleTextRendering = false
+            };
+            _tglAutoStart = new ModernToggle
+            {
+                Location = new Point(S(348), S(17)),
+                Size = new Size(S(42), S(22)),
+                BackColor = Color.FromArgb(242, 246, 252),
+                Checked = _getAutoStart != null ? _getAutoStart() : true
+            };
+            _tglAutoStart.CheckedChanged += (s, e) =>
+            {
+                if (_syncingPrefs || _previewMode) return;
+                if (_setAutoStart != null) _setAutoStart(_tglAutoStart.Checked);
             };
 
-            _chkShowTray = new CheckBox
+            var divider = new Panel
+            {
+                Location = new Point(S(14), S(52)),
+                Size = new Size(S(376), 1),
+                BackColor = Color.FromArgb(226, 232, 242)
+            };
+
+            var lblTrayTitle = new Label
             {
                 Text = "在系统托盘显示图标",
-                ForeColor = Color.FromArgb(64, 72, 84),
-                BackColor = Color.Transparent,
-                Font = _fontSmall,
-                Location = new Point(S(196), S(380)),
-                Size = new Size(S(224), S(22)),
-                Checked = _getShowTray != null ? _getShowTray() : true,
+                ForeColor = Color.FromArgb(24, 28, 34),
+                BackColor = Color.FromArgb(242, 246, 252),
+                Font = _fontSection,
+                Location = new Point(S(14), S(60)),
+                Size = new Size(S(310), S(20)),
                 UseCompatibleTextRendering = false
             };
-            _chkShowTray.CheckedChanged += (s, e) =>
+            var lblTrayDesc = new Label
             {
-                if (_syncingPrefs) return;
-                if (_setShowTray != null) _setShowTray(_chkShowTray.Checked);
-                _lblPathResult.ForeColor = Color.FromArgb(100, 108, 120);
-                _lblPathResult.Text = _chkShowTray.Checked
+                Text = "隐藏后仍可双击 EXE 或「打开登录界面.bat」唤起",
+                ForeColor = Color.FromArgb(100, 110, 124),
+                BackColor = Color.FromArgb(242, 246, 252),
+                Font = _fontSmall,
+                Location = new Point(S(14), S(80)),
+                Size = new Size(S(310), S(16)),
+                UseCompatibleTextRendering = false
+            };
+            _tglShowTray = new ModernToggle
+            {
+                Location = new Point(S(348), S(67)),
+                Size = new Size(S(42), S(22)),
+                BackColor = Color.FromArgb(242, 246, 252),
+                Checked = _getShowTray != null ? _getShowTray() : true
+            };
+            _tglShowTray.CheckedChanged += (s, e) =>
+            {
+                if (_syncingPrefs || _previewMode) return;
+                if (_setShowTray != null) _setShowTray(_tglShowTray.Checked);
+                _lblNotice.ForeColor = Color.FromArgb(90, 99, 114);
+                _lblNotice.Text = _tglShowTray.Checked
                     ? "已恢复在系统托盘显示图标。"
-                    : "已隐藏托盘图标；双击 EXE 或「打开登录界面.bat」可唤起窗口。";
+                    : "已隐藏托盘图标；双击 EXE 或启动脚本即可再次唤起。";
             };
 
-            _btnSavePath = new Button
-            {
-                Text = "保存并应用路径",
-                ForeColor = Color.White,
-                BackColor = Color.FromArgb(37, 118, 246),
-                FlatStyle = FlatStyle.Flat,
-                Font = _fontBtnBold,
-                Location = new Point(S(20), S(410)),
-                Size = new Size(S(404), S(38)),
-                Cursor = Cursors.Hand,
-                TabStop = false
-            };
-            _btnSavePath.FlatAppearance.BorderSize = 0;
-            _btnSavePath.FlatAppearance.MouseOverBackColor = Color.FromArgb(25, 103, 228);
-            _btnSavePath.Click += async (s, e) => await OnSavePathClickAsync();
-            UiHelper.RoundControl(_btnSavePath, S(8));
+            prefCard.Controls.Add(lblAutoTitle);
+            prefCard.Controls.Add(lblAutoDesc);
+            prefCard.Controls.Add(_tglAutoStart);
+            prefCard.Controls.Add(divider);
+            prefCard.Controls.Add(lblTrayTitle);
+            prefCard.Controls.Add(lblTrayDesc);
+            prefCard.Controls.Add(_tglShowTray);
 
-            _btnOpenCurPath = new Button
+            // === 卡片 3：内置与扩展功能入口（后续新增功能统一放此界面） ===
+            var extCard = new RoundedCardPanel
             {
-                Text = "打开当前目录",
-                ForeColor = Color.FromArgb(72, 80, 92),
-                BackColor = Color.FromArgb(236, 240, 246),
-                FlatStyle = FlatStyle.Flat,
-                Font = _fontBody,
-                Location = new Point(S(20), S(456)),
-                Size = new Size(S(128), S(32)),
-                Cursor = Cursors.Hand,
-                TabStop = false
+                Location = new Point(S(22), S(360)),
+                Size = new Size(S(404), S(42)),
+                CornerRadius = S(10),
+                CardBackColor = Color.FromArgb(242, 246, 252),
+                CardBorderColor = Color.FromArgb(228, 234, 244)
             };
-            _btnOpenCurPath.FlatAppearance.BorderSize = 0;
-            _btnOpenCurPath.FlatAppearance.MouseOverBackColor = Color.FromArgb(222, 228, 238);
-            _btnOpenCurPath.Click += (s, e) => OpenCurrentReceiveDirectory();
-            UiHelper.RoundControl(_btnOpenCurPath, S(8));
 
-            _btnPathBack = new Button
+            var lblExtTitle = new Label
             {
-                Text = "← 返回启动页",
-                ForeColor = Color.FromArgb(72, 80, 92),
-                BackColor = Color.FromArgb(236, 240, 246),
-                FlatStyle = FlatStyle.Flat,
-                Font = _fontBody,
-                Location = new Point(S(158), S(456)),
-                Size = new Size(S(128), S(32)),
-                Cursor = Cursors.Hand,
-                TabStop = false
+                Text = "跨设备剪贴板（文字 / 图片 / 文件）",
+                ForeColor = Color.FromArgb(52, 60, 72),
+                BackColor = Color.FromArgb(242, 246, 252),
+                Font = _fontSmall,
+                Location = new Point(S(14), S(12)),
+                Size = new Size(S(290), S(18)),
+                UseCompatibleTextRendering = false
             };
-            _btnPathBack.FlatAppearance.BorderSize = 0;
-            _btnPathBack.FlatAppearance.MouseOverBackColor = Color.FromArgb(222, 228, 238);
-            _btnPathBack.Click += (s, e) =>
-            {
-                Hide();
-                if (_backToStartPage != null) _backToStartPage();
-            };
-            UiHelper.RoundControl(_btnPathBack, S(8));
 
-            _btnDone = new Button
+            var lblExtBadge = new RoundedPillLabel
             {
-                Text = "完成并后台运行",
-                ForeColor = Color.FromArgb(28, 86, 196),
-                BackColor = Color.FromArgb(236, 243, 255),
-                FlatStyle = FlatStyle.Flat,
-                Font = _fontBody,
-                Location = new Point(S(296), S(456)),
-                Size = new Size(S(128), S(32)),
-                Cursor = Cursors.Hand,
-                TabStop = false
+                Text = "已启用",
+                ForeColor = Color.FromArgb(22, 130, 74),
+                PillBackColor = Color.FromArgb(228, 247, 236),
+                CornerRadius = S(6),
+                Font = _fontSmall,
+                Location = new Point(S(334), S(10)),
+                Size = new Size(S(56), S(22))
             };
-            _btnDone.FlatAppearance.BorderSize = 0;
-            _btnDone.FlatAppearance.MouseOverBackColor = Color.FromArgb(220, 233, 255);
-            _btnDone.Click += (s, e) => Hide();
-            UiHelper.RoundControl(_btnDone, S(8));
 
-            _lblPathResult = new Label
+            extCard.Controls.Add(lblExtTitle);
+            extCard.Controls.Add(lblExtBadge);
+
+            _lblNotice = new Label
             {
                 Text = "",
-                ForeColor = Color.FromArgb(100, 108, 120),
+                ForeColor = Color.FromArgb(120, 130, 144),
                 Font = _fontSmall,
-                Location = new Point(S(20), S(494)),
-                Size = new Size(S(404), S(20)),
+                Location = new Point(S(22), S(404)),
+                Size = new Size(S(404), S(18)),
+                TextAlign = ContentAlignment.MiddleCenter,
                 AutoEllipsis = true,
                 UseCompatibleTextRendering = false
             };
 
-            Controls.Add(lblTitle);
-            Controls.Add(lblVer);
-            Controls.Add(btnClose);
-            Controls.Add(_lblBanner);
-            Controls.Add(lblPathTitle);
-            Controls.Add(lblPathDesc);
-            Controls.Add(curPathCard);
-            Controls.Add(lblInputTag);
-            Controls.Add(txtBorder);
-            Controls.Add(btnBrowsePath);
-            Controls.Add(_lblPathValidation);
-            Controls.Add(lblPresetTag);
-            Controls.Add(_chkRestartOnSave);
-            Controls.Add(_chkAutoStart);
-            Controls.Add(_chkShowTray);
-            Controls.Add(_btnSavePath);
-            Controls.Add(_btnOpenCurPath);
-            Controls.Add(_btnPathBack);
-            Controls.Add(_btnDone);
-            Controls.Add(_lblPathResult);
+            // 单一主按钮
+            _btnNext = new RoundedButton
+            {
+                Text = "下一步：启动服务 →",
+                ForeColor = Color.White,
+                NormalBackColor = Color.FromArgb(37, 118, 246),
+                HoverBackColor = Color.FromArgb(25, 103, 228),
+                CornerRadius = S(10),
+                Font = _fontBtnBold,
+                Location = new Point(S(22), S(424)),
+                Size = new Size(S(404), S(44))
+            };
+            _btnNext.Click += (s, e) => OnNextClick();
+
+            var lnkBack = UiHelper.CreateQuietLink(
+                "← 返回账号登录",
+                _fontSmall,
+                Color.FromArgb(100, 112, 128),
+                Color.FromArgb(37, 118, 246),
+                (s, e) =>
+                {
+                    if (_previewMode) return;
+                    Hide();
+                    if (_backToLogin != null) _backToLogin();
+                });
+            lnkBack.AutoSize = false;
+            lnkBack.TextAlign = ContentAlignment.MiddleCenter;
+            lnkBack.Location = new Point(S(22), S(476));
+            lnkBack.Size = new Size(S(404), S(24));
+
+            Controls.Add(pathCard);
+            Controls.Add(prefCard);
+            Controls.Add(extCard);
+            Controls.Add(_lblNotice);
+            Controls.Add(_btnNext);
+            Controls.Add(lnkBack);
 
             KeyDown += (s, e) => { if (e.KeyCode == Keys.Escape) Hide(); };
-            UiHelper.AttachWindowDrag(this, lblTitle, lblVer, _lblBanner, lblPathTitle, lblPathDesc, curPathCard, lblCurTag, _lblCurFreeSpace, _lblCurPath, lblInputTag, lblPresetTag);
+            var drags = new List<Control>(headerDrags) { pathCard, lblPathTitle, _lblFreeSpace, prefCard, lblAutoTitle, lblAutoDesc, lblTrayTitle, lblTrayDesc, extCard, lblExtTitle, _lblNotice };
+            UiHelper.AttachWindowDrag(this, drags.ToArray());
+        }
+
+        public void ApplyPreviewState(string demoPath, string freeSpaceText, bool autoStart, bool showTray)
+        {
+            _initialPathOnShow = demoPath;
+            _txtSavePath.Text = demoPath;
+            _txtSavePath.SelectionStart = _txtSavePath.TextLength;
+            _txtSavePath.SelectionLength = 0;
+            ActiveControl = _btnNext;
+            _lblFreeSpace.Text = freeSpaceText;
+            _lblPathValidation.ForeColor = Color.FromArgb(22, 130, 74);
+            _lblPathValidation.Text = "✓ 目录已存在，后续新功能将统一收纳于本页";
+            SyncPreferenceChecks(autoStart, showTray);
         }
 
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
-            _nativeRound = UiHelper.ApplyWindowRounding(this, S(12));
+            _nativeRound = UiHelper.ApplyWindowRounding(this, S(14));
         }
 
         protected override void Dispose(bool disposing)
@@ -3690,8 +3992,7 @@ namespace MiHyperConnectLite
             {
                 if (_ownedIcon != null) _ownedIcon.Dispose();
                 if (_fontTitle != null) _fontTitle.Dispose();
-                if (_fontSub != null) _fontSub.Dispose();
-                if (_fontCardTitle != null) _fontCardTitle.Dispose();
+                if (_fontSection != null) _fontSection.Dispose();
                 if (_fontBody != null) _fontBody.Dispose();
                 if (_fontBtnBold != null) _fontBtnBold.Dispose();
                 if (_fontSmall != null) _fontSmall.Dispose();
@@ -3705,7 +4006,7 @@ namespace MiHyperConnectLite
             base.OnPaint(e);
             if (_nativeRound) return;
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            using (var path = UiHelper.CreateRoundedRect(new Rectangle(0, 0, Width - 1, Height - 1), S(12)))
+            using (var path = UiHelper.CreateRoundedRect(new Rectangle(0, 0, Width - 1, Height - 1), S(14)))
             using (var pen = new Pen(Color.FromArgb(216, 222, 232), Math.Max(1f, _dpi)))
                 e.Graphics.DrawPath(pen, path);
         }
@@ -3716,24 +4017,27 @@ namespace MiHyperConnectLite
             _syncingPrefs = true;
             try
             {
-                if (_chkAutoStart != null) _chkAutoStart.Checked = autoStart;
-                if (_chkShowTray != null) _chkShowTray.Checked = showTray;
+                if (_tglAutoStart != null) _tglAutoStart.Checked = autoStart;
+                if (_tglShowTray != null) _tglShowTray.Checked = showTray;
             }
             finally { _syncingPrefs = false; }
         }
 
-        public void ShowStage(string banner)
+        public void ShowStage(string notice)
         {
             if (IsDisposed) return;
             string cur = _getCurrentReceiveDir != null ? _getCurrentReceiveDir() : HyperConnectLocator.GetReceiveDirectoryFromRegistry();
-            _lblBanner.Text = banner ?? "";
-            _lblCurPath.Text = cur;
-            _lblCurFreeSpace.Text = HyperConnectLocator.GetDriveFreeSpaceText(cur);
+            _initialPathOnShow = cur;
             _txtSavePath.Text = cur;
-            _lblPathResult.Text = "";
-            _lblPathResult.ForeColor = Color.FromArgb(100, 108, 120);
+            _lblNotice.ForeColor = string.IsNullOrEmpty(notice) ? Color.FromArgb(120, 130, 144) : Color.FromArgb(22, 130, 74);
+            _lblNotice.Text = notice ?? "";
             UpdatePathValidationPreview();
-
+            _txtSavePath.SelectionStart = _txtSavePath.TextLength;
+            _txtSavePath.SelectionLength = 0;
+            ActiveControl = _btnNext;
+            SyncPreferenceChecks(
+                _getAutoStart != null ? _getAutoStart() : true,
+                _getShowTray != null ? _getShowTray() : true);
             CenterToScreen();
             Show();
             Activate();
@@ -3741,31 +4045,35 @@ namespace MiHyperConnectLite
 
         private void UpdatePathValidationPreview()
         {
-            if (_lblPathValidation == null || _lblPathValidation.IsDisposed) return;
+            if (_previewMode || _lblPathValidation == null || _lblPathValidation.IsDisposed) return;
             string raw = (_txtSavePath.Text ?? "").Trim().Trim('"');
             if (string.IsNullOrEmpty(raw))
             {
+                _lblFreeSpace.Text = "";
                 _lblPathValidation.ForeColor = Color.FromArgb(180, 35, 24);
-                _lblPathValidation.Text = "请输入完整路径，或点击「浏览...」选择文件夹。";
+                _lblPathValidation.Text = "请输入完整路径，或点击「浏览...」选择文件夹";
                 return;
             }
             if (raw.IndexOfAny(Path.GetInvalidPathChars()) >= 0 || !Path.IsPathRooted(raw))
             {
+                _lblFreeSpace.Text = "";
                 _lblPathValidation.ForeColor = Color.FromArgb(180, 35, 24);
-                _lblPathValidation.Text = "请输入有效的绝对路径（例如 D:\\小米互联服务）。";
+                _lblPathValidation.Text = "请输入有效的绝对路径（例如 D:\\小米互联服务）";
                 return;
             }
             string free = HyperConnectLocator.GetDriveFreeSpaceText(raw);
+            _lblFreeSpace.Text = free;
             bool exists = false;
             try { exists = Directory.Exists(raw); } catch { }
             _lblPathValidation.ForeColor = Color.FromArgb(90, 99, 114);
             _lblPathValidation.Text = string.IsNullOrEmpty(free)
-                ? "请确认目标磁盘存在且可访问。"
-                : (exists ? ("目录已存在 · " + free) : ("保存时将自动创建该目录 · " + free));
+                ? "请确认目标磁盘存在且可访问"
+                : (exists ? "目录已存在 · 进入下一步时自动保存" : "保存时将自动创建该目录");
         }
 
         private void BrowseReceiveFolder()
         {
+            if (_previewMode) return;
             try
             {
                 using (var dlg = new FolderBrowserDialog())
@@ -3776,21 +4084,19 @@ namespace MiHyperConnectLite
                     if (!string.IsNullOrEmpty(cur) && Directory.Exists(cur))
                         dlg.SelectedPath = cur;
                     if (dlg.ShowDialog(this) == DialogResult.OK && !string.IsNullOrWhiteSpace(dlg.SelectedPath))
-                    {
                         _txtSavePath.Text = dlg.SelectedPath;
-                        _lblPathResult.Text = "";
-                    }
                 }
             }
             catch (Exception ex)
             {
-                _lblPathResult.ForeColor = Color.FromArgb(180, 35, 24);
-                _lblPathResult.Text = "打开文件夹选择器失败：" + ex.Message;
+                _lblNotice.ForeColor = Color.FromArgb(180, 35, 24);
+                _lblNotice.Text = "打开选择器失败：" + ex.Message;
             }
         }
 
         private void OpenCurrentReceiveDirectory()
         {
+            if (_previewMode) return;
             try
             {
                 string cur = _getCurrentReceiveDir != null ? _getCurrentReceiveDir() : HyperConnectLocator.GetReceiveDirectoryFromRegistry();
@@ -3799,44 +4105,554 @@ namespace MiHyperConnectLite
             }
             catch (Exception ex)
             {
-                _lblPathResult.ForeColor = Color.FromArgb(180, 35, 24);
-                _lblPathResult.Text = "打开目录失败：" + ex.Message;
+                _lblNotice.ForeColor = Color.FromArgb(180, 35, 24);
+                _lblNotice.Text = "打开目录失败：" + ex.Message;
             }
         }
 
-        private async Task OnSavePathClickAsync()
+        private void OnNextClick()
         {
-            if (_applyReceiveDirAsync == null) return;
-            _btnSavePath.Enabled = false;
-            _btnPathBack.Enabled = false;
-            _btnDone.Enabled = false;
-            _lblPathResult.ForeColor = Color.FromArgb(37, 118, 246);
-            _lblPathResult.Text = "正在校验权限并同步至底层互联引擎...";
+            if (_previewMode) return;
+            string desired = (_txtSavePath.Text ?? "").Trim().Trim('"');
+            bool pathModified = false;
             try
             {
-                string msg = await _applyReceiveDirAsync(_txtSavePath.Text, _chkRestartOnSave.Checked);
-                if (IsDisposed) return;
-                string cur = _getCurrentReceiveDir != null ? _getCurrentReceiveDir() : HyperConnectLocator.GetReceiveDirectoryFromRegistry();
-                _lblCurPath.Text = cur;
-                _lblCurFreeSpace.Text = HyperConnectLocator.GetDriveFreeSpaceText(cur);
-                _txtSavePath.Text = cur;
-                _lblPathResult.ForeColor = Color.FromArgb(22, 130, 74);
-                _lblPathResult.Text = msg;
+                if (!string.Equals(desired, _initialPathOnShow, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (_stageReceiveDir != null)
+                        pathModified = _stageReceiveDir(desired);
+                }
             }
             catch (Exception ex)
             {
-                if (IsDisposed) return;
-                _lblPathResult.ForeColor = Color.FromArgb(180, 35, 24);
-                _lblPathResult.Text = "保存失败：" + ex.Message;
+                _lblNotice.ForeColor = Color.FromArgb(180, 35, 24);
+                _lblNotice.Text = "路径无效：" + ex.Message;
+                return;
             }
-            finally
+            Hide();
+            if (_goToLaunchStage != null) _goToLaunchStage(pathModified);
+        }
+    }
+
+    /// <summary>
+    /// 第三界面（启动运行）：汇总配置并一键启动底层服务，随后自动关闭窗口转入后台静默运行
+    /// </summary>
+    class LaunchReadyForm : Form
+    {
+        private readonly float _dpi;
+        private readonly Func<string> _getAccountSummary;
+        private readonly Func<string> _getReceiveDir;
+        private readonly Func<bool> _getAutoStart;
+        private readonly Func<bool> _getShowTray;
+        private readonly Func<bool> _getPrivacyAccepted;
+        private readonly Func<string> _getEngineSummary;
+        private readonly Func<bool, Task<string>> _startServiceAsync;
+        private readonly Action _backToSettings;
+        private readonly bool _previewMode;
+        private bool _allowClose = false;
+        private bool _nativeRound = false;
+        private bool _launching = false;
+
+        private readonly Label _lblHeroTitle;
+        private readonly Label _lblHeroSub;
+        private readonly Label _lblValAccount;
+        private readonly Label _lblValPath;
+        private readonly Label _lblValPrefs;
+        private readonly Label _lblValEngine;
+        private readonly CheckBox _chkPrivacy;
+        private readonly Label _lblPrivacyOk;
+        private readonly RoundedButton _btnLaunch;
+        private readonly Label _lblResult;
+
+        private readonly Icon _ownedIcon;
+        private readonly Font _fontTitle;
+        private readonly Font _fontHero;
+        private readonly Font _fontBody;
+        private readonly Font _fontBtnBold;
+        private readonly Font _fontSmall;
+        private readonly Font _fontClose;
+
+        private int S(int px) { return (int)Math.Round(px * _dpi); }
+        public void AllowClose() { _allowClose = true; }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (!_allowClose && e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true;
+                Hide();
+                return;
+            }
+            base.OnFormClosing(e);
+        }
+
+        public LaunchReadyForm(
+            string iconsDir,
+            Func<string> getAccountSummary,
+            Func<string> getReceiveDir,
+            Func<bool> getAutoStart,
+            Func<bool> getShowTray,
+            Func<bool> getPrivacyAccepted,
+            Func<string> getEngineSummary,
+            Func<bool, Task<string>> startServiceAsync,
+            Action backToSettings,
+            bool previewMode = false)
+        {
+            _getAccountSummary = getAccountSummary;
+            _getReceiveDir = getReceiveDir;
+            _getAutoStart = getAutoStart;
+            _getShowTray = getShowTray;
+            _getPrivacyAccepted = getPrivacyAccepted;
+            _getEngineSummary = getEngineSummary;
+            _startServiceAsync = startServiceAsync;
+            _backToSettings = backToSettings;
+            _previewMode = previewMode;
+            using (var g = Graphics.FromHwnd(IntPtr.Zero)) _dpi = g.DpiX / 96.0f;
+
+            _fontTitle = new Font("Microsoft YaHei UI", 12f, FontStyle.Bold, GraphicsUnit.Point);
+            _fontHero = new Font("Microsoft YaHei UI", 12.2f, FontStyle.Bold, GraphicsUnit.Point);
+            _fontBody = new Font("Microsoft YaHei UI", 8.6f, FontStyle.Regular, GraphicsUnit.Point);
+            _fontBtnBold = new Font("Microsoft YaHei UI", 9.8f, FontStyle.Bold, GraphicsUnit.Point);
+            _fontSmall = new Font("Microsoft YaHei UI", 8f, FontStyle.Regular, GraphicsUnit.Point);
+            _fontClose = new Font("Segoe UI", 12f, FontStyle.Regular, GraphicsUnit.Point);
+
+            AutoScaleMode = AutoScaleMode.None;
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.CenterScreen;
+            ShowInTaskbar = !previewMode;
+            Text = Program.AppTitle + " · 启动运行";
+            BackColor = Color.FromArgb(252, 253, 255);
+            Size = new Size(S(448), S(516));
+            DoubleBuffered = true;
+            KeyPreview = true;
+            _ownedIcon = UiHelper.LoadAppIcon(iconsDir);
+            Icon = _ownedIcon;
+
+            Label lblSub;
+            var headerDrags = StepHeaderHelper.Attach(
+                this, _dpi, 3, "v" + Program.AppVersion + " · 启动运行",
+                _fontTitle, _fontSmall, _fontClose,
+                () => Hide(),
+                out lblSub);
+
+            var emblem = new Panel
+            {
+                Location = new Point(S(194), S(104)),
+                Size = new Size(S(60), S(60)),
+                BackColor = Color.Transparent
+            };
+            emblem.Paint += (s, e) =>
+            {
+                var g = e.Graphics;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (var br = new LinearGradientBrush(new Rectangle(0, 0, emblem.Width, emblem.Height), Color.FromArgb(228, 247, 236), Color.FromArgb(219, 236, 255), 45f))
+                    g.FillEllipse(br, 1, 1, emblem.Width - 2, emblem.Height - 2);
+                using (var penRing = new Pen(Color.FromArgb(182, 226, 206), 1.5f))
+                    g.DrawEllipse(penRing, 1, 1, emblem.Width - 2, emblem.Height - 2);
+                using (var penCheck = new Pen(Color.FromArgb(22, 148, 86), Math.Max(2.8f, 3.2f * _dpi)))
+                {
+                    penCheck.StartCap = LineCap.Round;
+                    penCheck.EndCap = LineCap.Round;
+                    penCheck.LineJoin = LineJoin.Round;
+                    g.DrawLines(penCheck, new[]
+                    {
+                        new PointF(emblem.Width * 0.30f, emblem.Height * 0.52f),
+                        new PointF(emblem.Width * 0.44f, emblem.Height * 0.66f),
+                        new PointF(emblem.Width * 0.72f, emblem.Height * 0.36f)
+                    });
+                }
+            };
+
+            _lblHeroTitle = new Label
+            {
+                Text = "准备就绪，启动轻量服务",
+                ForeColor = Color.FromArgb(24, 28, 34),
+                Font = _fontHero,
+                Location = new Point(S(22), S(172)),
+                Size = new Size(S(404), S(28)),
+                TextAlign = ContentAlignment.MiddleCenter,
+                UseCompatibleTextRendering = false
+            };
+
+            _lblHeroSub = new Label
+            {
+                Text = "启动后将关闭本窗口并在后台静默运行，平时内存仅 ~90 MB",
+                ForeColor = Color.FromArgb(100, 110, 124),
+                Font = _fontSmall,
+                Location = new Point(S(22), S(202)),
+                Size = new Size(S(404), S(20)),
+                TextAlign = ContentAlignment.MiddleCenter,
+                UseCompatibleTextRendering = false
+            };
+
+            var summaryCard = new RoundedCardPanel
+            {
+                Location = new Point(S(22), S(232)),
+                Size = new Size(S(404), S(138)),
+                CornerRadius = S(12),
+                CardBackColor = Color.FromArgb(242, 246, 252),
+                CardBorderColor = Color.FromArgb(228, 234, 244)
+            };
+
+            _lblValAccount = AddSummaryRow(summaryCard, 0, "登录账号", "—", false);
+            _lblValPath = AddSummaryRow(summaryCard, 1, "接收目录", "—", false);
+            _lblValPrefs = AddSummaryRow(summaryCard, 2, "启动与托盘", "—", false);
+            _lblValEngine = AddSummaryRow(summaryCard, 3, "底层引擎", "—", true);
+
+            _chkPrivacy = new CheckBox
+            {
+                Text = "我已阅读并同意小米互联服务隐私政策",
+                ForeColor = Color.FromArgb(64, 72, 84),
+                BackColor = Color.Transparent,
+                Font = _fontSmall,
+                Location = new Point(S(26), S(380)),
+                Size = new Size(S(396), S(22)),
+                Checked = false,
+                Visible = false,
+                UseCompatibleTextRendering = false
+            };
+            _chkPrivacy.CheckedChanged += (s, e) => UpdateLaunchButtonState();
+
+            _lblPrivacyOk = new Label
+            {
+                Text = "✓ 已同意隐私政策 · 跨设备剪贴板同步将一并启动",
+                ForeColor = Color.FromArgb(22, 130, 74),
+                Font = _fontSmall,
+                Location = new Point(S(22), S(380)),
+                Size = new Size(S(404), S(22)),
+                TextAlign = ContentAlignment.MiddleCenter,
+                Visible = true,
+                UseCompatibleTextRendering = false
+            };
+
+            _lblResult = new Label
+            {
+                Text = "",
+                ForeColor = Color.FromArgb(22, 130, 74),
+                Font = _fontSmall,
+                Location = new Point(S(22), S(402)),
+                Size = new Size(S(404), S(18)),
+                TextAlign = ContentAlignment.MiddleCenter,
+                AutoEllipsis = true,
+                UseCompatibleTextRendering = false
+            };
+
+            _btnLaunch = new RoundedButton
+            {
+                Text = "启动服务并关闭窗口",
+                ForeColor = Color.White,
+                NormalBackColor = Color.FromArgb(37, 118, 246),
+                HoverBackColor = Color.FromArgb(25, 103, 228),
+                CornerRadius = S(10),
+                Font = _fontBtnBold,
+                Location = new Point(S(22), S(424)),
+                Size = new Size(S(404), S(44))
+            };
+            _btnLaunch.Click += async (s, e) => await OnLaunchClickAsync();
+
+            var lnkBack = UiHelper.CreateQuietLink(
+                "← 返回偏好设置",
+                _fontSmall,
+                Color.FromArgb(100, 112, 128),
+                Color.FromArgb(37, 118, 246),
+                (s, e) =>
+                {
+                    if (_previewMode || _launching) return;
+                    Hide();
+                    if (_backToSettings != null) _backToSettings();
+                });
+            lnkBack.AutoSize = false;
+            lnkBack.TextAlign = ContentAlignment.MiddleCenter;
+            lnkBack.Location = new Point(S(22), S(476));
+            lnkBack.Size = new Size(S(404), S(24));
+
+            Controls.Add(emblem);
+            Controls.Add(_lblHeroTitle);
+            Controls.Add(_lblHeroSub);
+            Controls.Add(summaryCard);
+            Controls.Add(_chkPrivacy);
+            Controls.Add(_lblPrivacyOk);
+            Controls.Add(_lblResult);
+            Controls.Add(_btnLaunch);
+            Controls.Add(lnkBack);
+
+            KeyDown += (s, e) => { if (e.KeyCode == Keys.Escape && !_launching) Hide(); };
+            var drags = new List<Control>(headerDrags) { emblem, _lblHeroTitle, _lblHeroSub, summaryCard, _lblPrivacyOk, _lblResult };
+            UiHelper.AttachWindowDrag(this, drags.ToArray());
+        }
+
+        private Label AddSummaryRow(Panel card, int rowIdx, string key, string val, bool isLast)
+        {
+            int y = S(4) + rowIdx * S(33);
+            var lblKey = new Label
+            {
+                Text = key,
+                ForeColor = Color.FromArgb(100, 112, 128),
+                BackColor = Color.FromArgb(242, 246, 252),
+                Font = _fontSmall,
+                Location = new Point(S(14), y),
+                Size = new Size(S(88), S(32)),
+                TextAlign = ContentAlignment.MiddleLeft,
+                UseCompatibleTextRendering = false
+            };
+            var lblVal = new Label
+            {
+                Text = val,
+                ForeColor = Color.FromArgb(24, 28, 34),
+                BackColor = Color.FromArgb(242, 246, 252),
+                Font = _fontBody,
+                Location = new Point(S(102), y),
+                Size = new Size(S(288), S(32)),
+                TextAlign = ContentAlignment.MiddleRight,
+                AutoEllipsis = true,
+                UseCompatibleTextRendering = false
+            };
+            card.Controls.Add(lblKey);
+            card.Controls.Add(lblVal);
+            if (!isLast)
+            {
+                card.Controls.Add(new Panel
+                {
+                    Location = new Point(S(14), y + S(32)),
+                    Size = new Size(S(376), 1),
+                    BackColor = Color.FromArgb(226, 232, 242)
+                });
+            }
+            return lblVal;
+        }
+
+        public void ApplyPreviewState(string account, string path, string prefs, string engine)
+        {
+            _lblValAccount.Text = account;
+            _lblValPath.Text = path;
+            _lblValPrefs.Text = prefs;
+            _lblValEngine.ForeColor = Color.FromArgb(22, 130, 74);
+            _lblValEngine.Text = engine;
+            _chkPrivacy.Visible = false;
+            _lblPrivacyOk.Visible = true;
+            _btnLaunch.Enabled = true;
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            _nativeRound = UiHelper.ApplyWindowRounding(this, S(14));
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                if (_ownedIcon != null) _ownedIcon.Dispose();
+                if (_fontTitle != null) _fontTitle.Dispose();
+                if (_fontHero != null) _fontHero.Dispose();
+                if (_fontBody != null) _fontBody.Dispose();
+                if (_fontBtnBold != null) _fontBtnBold.Dispose();
+                if (_fontSmall != null) _fontSmall.Dispose();
+                if (_fontClose != null) _fontClose.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            if (_nativeRound) return;
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var path = UiHelper.CreateRoundedRect(new Rectangle(0, 0, Width - 1, Height - 1), S(14)))
+            using (var pen = new Pen(Color.FromArgb(216, 222, 232), Math.Max(1f, _dpi)))
+                e.Graphics.DrawPath(pen, path);
+        }
+
+        public void RefreshSummary()
+        {
+            if (IsDisposed || _previewMode) return;
+            _lblValAccount.Text = _getAccountSummary != null ? _getAccountSummary() : "—";
+            _lblValPath.Text = _getReceiveDir != null ? _getReceiveDir() : "—";
+            bool autoStart = _getAutoStart != null ? _getAutoStart() : true;
+            bool showTray = _getShowTray != null ? _getShowTray() : true;
+            _lblValPrefs.Text = string.Format("自启{0} · 托盘{1}", autoStart ? "开启" : "关闭", showTray ? "显示" : "隐藏");
+            string eng = _getEngineSummary != null ? _getEngineSummary() : "等待启动";
+            _lblValEngine.Text = eng;
+            _lblValEngine.ForeColor = eng.Contains("已就绪") || eng.Contains("已连接")
+                ? Color.FromArgb(22, 130, 74)
+                : Color.FromArgb(52, 60, 72);
+
+            bool accepted = _getPrivacyAccepted != null && _getPrivacyAccepted();
+            _chkPrivacy.Visible = !accepted;
+            _lblPrivacyOk.Visible = accepted;
+            if (!accepted) _chkPrivacy.Checked = true;
+            UpdateLaunchButtonState();
+        }
+
+        public void ShowStage()
+        {
+            if (IsDisposed) return;
+            _launching = false;
+            _lblResult.Text = "";
+            _lblResult.ForeColor = Color.FromArgb(22, 130, 74);
+            _btnLaunch.Text = "启动服务并关闭窗口";
+            RefreshSummary();
+            CenterToScreen();
+            Show();
+            Activate();
+        }
+
+        private void UpdateLaunchButtonState()
+        {
+            bool accepted = (_getPrivacyAccepted != null && _getPrivacyAccepted()) || _chkPrivacy.Checked;
+            _btnLaunch.Enabled = !_launching && accepted;
+        }
+
+        private async Task OnLaunchClickAsync()
+        {
+            if (_previewMode || _launching) return;
+            _launching = true;
+            _btnLaunch.Enabled = false;
+            _btnLaunch.Text = "正在启动服务...";
+            _lblResult.ForeColor = Color.FromArgb(37, 118, 246);
+            _lblResult.Text = "正在同步设置并启动后台互传与剪贴板引擎...";
+            try
+            {
+                bool acceptedNow = _chkPrivacy.Visible && _chkPrivacy.Checked;
+                string msg = _startServiceAsync != null ? await _startServiceAsync(acceptedNow) : "已启动";
+                if (IsDisposed) return;
+                _lblResult.ForeColor = Color.FromArgb(22, 130, 74);
+                _lblResult.Text = "✓ " + msg;
+                _btnLaunch.Text = "已启动，正在关闭窗口...";
+                await Task.Delay(550);
+                if (!IsDisposed) Hide();
+            }
+            catch (Exception ex)
             {
                 if (!IsDisposed)
                 {
-                    _btnSavePath.Enabled = true;
-                    _btnPathBack.Enabled = true;
-                    _btnDone.Enabled = true;
+                    _lblResult.ForeColor = Color.FromArgb(180, 35, 24);
+                    _lblResult.Text = "启动遇到问题：" + ex.Message;
+                    _btnLaunch.Text = "重试启动并关闭窗口";
                 }
+            }
+            finally
+            {
+                _launching = false;
+                if (!IsDisposed) UpdateLaunchButtonState();
+            }
+        }
+    }
+
+    /// <summary>
+    /// 隐私安全的界面预览截图导出器（仅使用示例演示数据，不包含任何真实账号或本地隐私）
+    /// </summary>
+    static class PreviewRenderer
+    {
+        private static Bitmap CreateDemoAvatar(int size)
+        {
+            var bmp = new Bitmap(size, size);
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (var bg = new LinearGradientBrush(new Rectangle(0, 0, size, size), Color.FromArgb(72, 149, 255), Color.FromArgb(99, 102, 241), 45f))
+                    g.FillRectangle(bg, 0, 0, size, size);
+                // 柔和光晕
+                using (var glow = new SolidBrush(Color.FromArgb(65, 255, 255, 255)))
+                    g.FillEllipse(glow, (int)(size * -0.15f), (int)(size * -0.18f), (int)(size * 0.85f), (int)(size * 0.85f));
+                // 简约几何人物剪影
+                using (var white = new SolidBrush(Color.FromArgb(245, 255, 255, 255)))
+                {
+                    int head = (int)(size * 0.34f);
+                    g.FillEllipse(white, (size - head) / 2, (int)(size * 0.22f), head, head);
+                    int bodyW = (int)(size * 0.64f);
+                    int bodyH = (int)(size * 0.48f);
+                    g.FillEllipse(white, (size - bodyW) / 2, (int)(size * 0.62f), bodyW, bodyH);
+                }
+            }
+            return bmp;
+        }
+
+        public static void SaveStepPreview(int step, string outputPath)
+        {
+            Form form = null;
+            Bitmap demoAvatar = null;
+            try
+            {
+                if (step == 1)
+                {
+                    var f1 = new AccountLoginForm("", "preview", null, null, null, null, null, null, null, null, true);
+                    demoAvatar = CreateDemoAvatar(160);
+                    f1.ApplyPreviewState(demoAvatar, "小米用户", "小米账号 ID：1234567890 · 凭证就绪", "在线可互传设备：2 台 · 剪贴板已开启");
+                    form = f1;
+                }
+                else if (step == 2)
+                {
+                    var f2 = new SettingsForm("", null, null, null, null, () => true, null, () => true, null, true);
+                    f2.ApplyPreviewState(@"D:\小米互联服务", "可用 214.8 GB", true, true);
+                    form = f2;
+                }
+                else
+                {
+                    var f3 = new LaunchReadyForm("", null, null, null, null, () => true, null, null, null, true);
+                    f3.ApplyPreviewState("小米用户", @"D:\小米互联服务", "自启开启 · 托盘显示", "已就绪 · 在线 2 台设备");
+                    form = f3;
+                }
+
+                form.StartPosition = FormStartPosition.Manual;
+                form.Location = new Point(-3200, -3200);
+                form.Opacity = 0;
+                form.Show();
+                Application.DoEvents();
+                Thread.Sleep(60);
+                Application.DoEvents();
+
+                using (var winBmp = new Bitmap(form.Width, form.Height))
+                {
+                    form.DrawToBitmap(winBmp, new Rectangle(0, 0, form.Width, form.Height));
+                    int pad = 32;
+                    int canvasW = winBmp.Width + pad * 2;
+                    int canvasH = winBmp.Height + pad * 2;
+                    using (var canvas = new Bitmap(canvasW, canvasH))
+                    using (var g = Graphics.FromImage(canvas))
+                    {
+                        g.SmoothingMode = SmoothingMode.AntiAlias;
+                        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        using (var bg = new LinearGradientBrush(new Rectangle(0, 0, canvasW, canvasH), Color.FromArgb(241, 245, 251), Color.FromArgb(228, 236, 247), 135f))
+                            g.FillRectangle(bg, 0, 0, canvasW, canvasH);
+
+                        // 多层柔和投影
+                        var winRect = new Rectangle(pad, pad - 4, winBmp.Width, winBmp.Height);
+                        for (int i = 10; i >= 1; i--)
+                        {
+                            var sr = new Rectangle(winRect.X - i / 2, winRect.Y + i, winRect.Width + i, winRect.Height + i / 2);
+                            using (var sp = UiHelper.CreateRoundedRect(sr, 16))
+                            using (var sbr = new SolidBrush(Color.FromArgb(8, 15, 23, 42)))
+                                g.FillPath(sbr, sp);
+                        }
+
+                        using (var clipPath = UiHelper.CreateRoundedRect(winRect, 14))
+                        {
+                            g.SetClip(clipPath);
+                            g.DrawImage(winBmp, winRect);
+                            g.ResetClip();
+                            using (var border = new Pen(Color.FromArgb(210, 220, 234), 1.2f))
+                                g.DrawPath(border, clipPath);
+                        }
+
+                        string dir = Path.GetDirectoryName(Path.GetFullPath(outputPath));
+                        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                        canvas.Save(outputPath, System.Drawing.Imaging.ImageFormat.Png);
+                    }
+                }
+            }
+            finally
+            {
+                if (form != null)
+                {
+                    if (form is AccountLoginForm) ((AccountLoginForm)form).AllowClose();
+                    else if (form is SettingsForm) ((SettingsForm)form).AllowClose();
+                    else if (form is LaunchReadyForm) ((LaunchReadyForm)form).AllowClose();
+                    form.Close();
+                    form.Dispose();
+                }
+                if (demoAvatar != null) demoAvatar.Dispose();
             }
         }
     }
@@ -4897,8 +5713,10 @@ namespace MiHyperConnectLite
         private readonly ProgressPopupForm _popup;
         private readonly DevicePickerForm _picker;
         private readonly AccountLoginForm _loginForm;
-        private readonly SavePathForm _savePathForm;
+        private readonly SettingsForm _settingsForm;
+        private readonly LaunchReadyForm _launchForm;
         private readonly TransferConfirmForm _confirmForm;
+        private bool _pendingPathRestart = false;
         private readonly NotifyIcon _trayIcon;
         private readonly Icon _trayIconImg;
         private readonly System.Windows.Forms.Timer _uiTimer;
@@ -4971,32 +5789,42 @@ namespace MiHyperConnectLite
             var h4 = _confirmForm.Handle;
             _confirmForm.Hide();
 
-            _savePathForm = new SavePathForm(
+            _settingsForm = new SettingsForm(
                 _iconsDir,
                 GetCurrentReceiveDirectory,
-                ApplyReceiveDirectoryAsync,
+                StageReceiveDirectory,
                 ShowStartPage,
+                ShowLaunchWindow,
                 () => _state.AutoStartEnabled,
                 SetAutoStartPreference,
                 () => _state.ShowTrayIcon,
                 SetShowTrayPreference);
-            var h5 = _savePathForm.Handle;
-            _savePathForm.Hide();
+            var h5 = _settingsForm.Handle;
+            _settingsForm.Hide();
+
+            _launchForm = new LaunchReadyForm(
+                _iconsDir,
+                GetAccountSummaryForLaunch,
+                GetCurrentReceiveDirectory,
+                () => _state.AutoStartEnabled,
+                () => _state.ShowTrayIcon,
+                () => _state.PrivacyAcceptedInLite,
+                GetEngineSummaryForLaunch,
+                StartServiceFromWizardAsync,
+                () => ShowSettingsWindow(""));
+            var h6 = _launchForm.Handle;
+            _launchForm.Hide();
 
             _loginForm = new AccountLoginForm(
                 _iconsDir,
                 _state.DeviceId,
-                _state.PrivacyAcceptedInLite,
                 FetchAccountStatusAsync,
                 OnQrLoginSuccessAsync,
+                OnProfileRefreshed,
                 LogoutAsync,
-                AcceptPrivacyConsentAsync,
-                LaunchOfficialHyperConnect,
                 StopOfficialAndTakeOver,
                 async () => (await FetchOnlineDevicesAsync()).Count(d => d.Online && d.CanFileTransfer),
-                GetEnvironmentSummary,
-                GetCurrentReceiveDirectory,
-                ShowSavePathWindow,
+                () => ShowSettingsWindow(""),
                 () =>
                 {
                     if (!_conflictActive && !_wasHyperRunning)
@@ -5005,11 +5833,7 @@ namespace MiHyperConnectLite
                         _pipeHost.Start();
                         EnsureContinuityConnectedAsync(true, false);
                     }
-                },
-                () => _state.AutoStartEnabled,
-                SetAutoStartPreference,
-                () => _state.ShowTrayIcon,
-                SetShowTrayPreference);
+                });
             var h3 = _loginForm.Handle;
             _loginForm.Hide();
 
@@ -5091,22 +5915,138 @@ namespace MiHyperConnectLite
 
         private void SyncPreferenceUi()
         {
-            try { if (_loginForm != null && !_loginForm.IsDisposed) _loginForm.SyncPreferenceChecks(_state.AutoStartEnabled, _state.ShowTrayIcon); } catch { }
-            try { if (_savePathForm != null && !_savePathForm.IsDisposed) _savePathForm.SyncPreferenceChecks(_state.AutoStartEnabled, _state.ShowTrayIcon); } catch { }
+            try { if (_settingsForm != null && !_settingsForm.IsDisposed) _settingsForm.SyncPreferenceChecks(_state.AutoStartEnabled, _state.ShowTrayIcon); } catch { }
+            try { if (_launchForm != null && !_launchForm.IsDisposed && _launchForm.Visible) _launchForm.RefreshSummary(); } catch { }
         }
 
         private void ShowStartPage()
         {
             if (_exiting) return;
-            try { if (_savePathForm != null && _savePathForm.Visible) _savePathForm.Hide(); } catch { }
+            try { if (_settingsForm != null && _settingsForm.Visible) _settingsForm.Hide(); } catch { }
+            try { if (_launchForm != null && _launchForm.Visible) _launchForm.Hide(); } catch { }
             _loginForm.ShowAndRefresh();
         }
 
-        private void ShowSavePathWindow(string banner)
+        private void ShowSettingsWindow(string banner)
         {
             if (_exiting) return;
             try { if (_loginForm != null && _loginForm.Visible) _loginForm.Hide(); } catch { }
-            _savePathForm.ShowStage(banner);
+            try { if (_launchForm != null && _launchForm.Visible) _launchForm.Hide(); } catch { }
+            _settingsForm.ShowStage(banner);
+        }
+
+        private void ShowLaunchWindow(bool pathModified)
+        {
+            if (_exiting) return;
+            if (pathModified) _pendingPathRestart = true;
+            try { if (_loginForm != null && _loginForm.Visible) _loginForm.Hide(); } catch { }
+            try { if (_settingsForm != null && _settingsForm.Visible) _settingsForm.Hide(); } catch { }
+            _launchForm.ShowStage();
+        }
+
+        private string GetAccountSummaryForLaunch()
+        {
+            if (_savedAccount != null && _savedAccount.IsValid)
+            {
+                string nick = !string.IsNullOrEmpty(_savedAccount.NickName) ? _savedAccount.NickName : "";
+                if (string.IsNullOrEmpty(nick))
+                {
+                    string n, u;
+                    if (HyperConnectLocator.ReadNativeAccountProfile(out n, out u)) nick = n;
+                }
+                return !string.IsNullOrEmpty(nick) ? nick : ("已登录 (" + _savedAccount.UserId + ")");
+            }
+            string ln, lu;
+            if (HyperConnectLocator.ReadNativeAccountProfile(out ln, out lu) && !string.IsNullOrEmpty(ln))
+                return ln;
+            return _pipeHost != null && _pipeHost.IsConnected ? "跟随系统已登录账号" : "未登录（可稍后补充）";
+        }
+
+        private string GetEngineSummaryForLaunch()
+        {
+            if (_conflictActive) return "已避让小米电脑管家";
+            if (_wasHyperRunning) return "原版运行中，待切回轻量版";
+            bool allOk;
+            string svc = HyperConnectLocator.CheckCoreServices(out allOk);
+            if (!allOk) return svc;
+            if (_pipeHost != null && _pipeHost.IsConnected)
+            {
+                return _pendingPathRestart ? "已连接（启动后应用新路径）" : "已就绪 · 剪贴板已开启";
+            }
+            return "等待启动连接...";
+        }
+
+        private bool StageReceiveDirectory(string rawPath)
+        {
+            string normalized, err;
+            if (!HyperConnectLocator.ValidateAndPrepareReceiveDir(rawPath, out normalized, out err))
+                throw new Exception(err);
+            string current = GetCurrentReceiveDirectory();
+            bool changed = !string.Equals(normalized, current, StringComparison.OrdinalIgnoreCase);
+            _state.CustomReceiveDir = normalized;
+            StateStore.Save(_state);
+            _cachedReceiveDir = normalized;
+            bool regOk = HyperConnectLocator.SetReceiveDirectoryInRegistry(normalized);
+            WriteLog(string.Format("Custom receive directory staged: {0} (changed={1}, regOk={2})", normalized, changed, regOk));
+            return changed;
+        }
+
+        private async Task<string> StartServiceFromWizardAsync(bool acceptPrivacyNow)
+        {
+            if (_conflictActive)
+                return "检测到小米电脑管家运行中，退出管家后将自动接管。";
+            if (_wasHyperRunning || IsProcessRunning("hyperConnect"))
+                return "已保存设置；关闭原版小米互联后将自动接管。";
+
+            if (!_pipeHost.ProtocolMismatch)
+            {
+                _pipeHost.Start();
+                if (!_pipeHost.IsConnected)
+                {
+                    _continuityNextRetryUtc = DateTime.MinValue;
+                    EnsureContinuityConnectedAsync(true, false);
+                }
+            }
+
+            for (int i = 0; i < 20 && !_pipeHost.IsConnected; i++)
+                await Task.Delay(200);
+
+            if (!_pipeHost.IsConnected)
+                throw new Exception("底层互联服务尚未连接，请检查系统服务状态");
+
+            if (acceptPrivacyNow || !_state.PrivacyAcceptedInLite)
+            {
+                await AcceptPrivacyConsentAsync();
+            }
+            else if (_savedAccount != null && _savedAccount.IsValid)
+            {
+                await SyncSavedAccountToPipeAsync();
+            }
+
+            try
+            {
+                await _pipeHost.CallRpcAsync("interconnect.setFeatureSetting", new Dictionary<string, object>
+                {
+                    { "key", "crossDeviceClipboardEnabled" },
+                    { "value", true }
+                }, 5000);
+            }
+            catch { }
+
+            string targetDir = GetCurrentReceiveDirectory();
+            if (_pendingPathRestart)
+            {
+                _pendingPathRestart = false;
+                string applyMsg = await ApplyReceiveDirectoryAsync(targetDir, !HasActiveTransfer());
+                WriteLog("Wizard launch applied pending receive dir: " + applyMsg);
+            }
+            else if (!string.IsNullOrWhiteSpace(_state.CustomReceiveDir))
+            {
+                await PushReceiveDirToPipeAsync(targetDir);
+            }
+
+            UpdateTrayTooltip();
+            return "服务已启动并转入后台运行，正在关闭窗口...";
         }
 
         private string GetCurrentReceiveDirectory()
@@ -5164,11 +6104,14 @@ namespace MiHyperConnectLite
             menu.BackColor = Color.FromArgb(252, 253, 255);
             menu.ForeColor = Color.FromArgb(28, 32, 38);
 
-            var mAccount = new ToolStripMenuItem("账号与运行状态...");
+            var mAccount = new ToolStripMenuItem("1. 账号登录...");
             mAccount.Click += (s, e) => ShowStartPage();
 
-            var mSavePath = new ToolStripMenuItem("自定义文件存储路径...");
-            mSavePath.Click += (s, e) => ShowSavePathWindow("");
+            var mSettings = new ToolStripMenuItem("2. 偏好设置...");
+            mSettings.Click += (s, e) => ShowSettingsWindow("");
+
+            var mLaunch = new ToolStripMenuItem("3. 启动运行状态...");
+            mLaunch.Click += (s, e) => ShowLaunchWindow(false);
 
             var mOfficial = new ToolStripMenuItem("打开原版小米互联服务");
             mOfficial.Click += (s, e) => LaunchOfficialHyperConnect();
@@ -5201,9 +6144,10 @@ namespace MiHyperConnectLite
             mExit.Click += (s, e) => ExitDaemon();
 
             menu.Items.Add(mAccount);
-            menu.Items.Add(mSavePath);
-            menu.Items.Add(mOfficial);
+            menu.Items.Add(mSettings);
+            menu.Items.Add(mLaunch);
             menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(mOfficial);
             menu.Items.Add(mLog);
             menu.Items.Add(mExit);
 
@@ -5244,7 +6188,8 @@ namespace MiHyperConnectLite
             try { _popup.AllowClose(); _popup.Close(); _popup.Dispose(); } catch { }
             try { _picker.AllowClose(); _picker.Close(); _picker.Dispose(); } catch { }
             try { _loginForm.AllowClose(); _loginForm.Close(); _loginForm.Dispose(); } catch { }
-            try { _savePathForm.AllowClose(); _savePathForm.Close(); _savePathForm.Dispose(); } catch { }
+            try { _settingsForm.AllowClose(); _settingsForm.Close(); _settingsForm.Dispose(); } catch { }
+            try { _launchForm.AllowClose(); _launchForm.Close(); _launchForm.Dispose(); } catch { }
             try { _confirmForm.AllowClose(); _confirmForm.Close(); _confirmForm.Dispose(); } catch { }
             try { if (_yieldEvent != null) _yieldEvent.Dispose(); } catch { }
             try { if (_showLoginEvent != null) _showLoginEvent.Dispose(); } catch { }
@@ -5278,15 +6223,60 @@ namespace MiHyperConnectLite
             }, null);
         }
 
+        private void OnProfileRefreshed(string userId, string nickName, string avatarUrl)
+        {
+            if (string.IsNullOrEmpty(userId)) return;
+            var acc = _savedAccount;
+            if (acc == null || !acc.IsValid || !string.Equals(acc.UserId, userId, StringComparison.Ordinal)) return;
+            bool changed = false;
+            if (!string.IsNullOrEmpty(nickName) && !string.Equals(acc.NickName, nickName, StringComparison.Ordinal))
+            {
+                acc.NickName = nickName;
+                changed = true;
+            }
+            if (!string.IsNullOrEmpty(avatarUrl) && !string.Equals(acc.AvatarUrl, avatarUrl, StringComparison.Ordinal))
+            {
+                acc.AvatarUrl = avatarUrl;
+                changed = true;
+            }
+            if (changed)
+            {
+                AccountStore.Save(acc);
+                WriteLog("Account profile refreshed from usersCard (avatarOk=" + (!string.IsNullOrEmpty(acc.AvatarUrl)) + ").");
+            }
+        }
+
         private async Task OnQrLoginSuccessAsync(StoredAccount acc)
         {
             if (acc == null || !acc.IsValid) return;
+
+            // 小米扫码登录接口不返回昵称与头像，通过公开 usersCard 接口补齐最新昵称和头像 URL
+            if (string.IsNullOrEmpty(acc.NickName) || string.IsNullOrEmpty(acc.AvatarUrl))
+            {
+                try
+                {
+                    using (var cts = new CancellationTokenSource(8000))
+                    {
+                        var prof = await XiaomiQrLoginClient.FetchUserProfileAsync(acc.UserId, cts.Token);
+                        if (prof != null)
+                        {
+                            if (string.IsNullOrEmpty(acc.NickName) && !string.IsNullOrEmpty(prof.NickName))
+                                acc.NickName = prof.NickName;
+                            if (string.IsNullOrEmpty(acc.AvatarUrl) && !string.IsNullOrEmpty(prof.AvatarUrl))
+                                acc.AvatarUrl = prof.AvatarUrl;
+                        }
+                    }
+                }
+                catch { }
+            }
+
             _savedAccount = acc;
             bool saved = AccountStore.Save(acc);
-            WriteLog(string.Format("QR login succeeded (userId={0}, dpapiSaved={1}).", acc.UserId, saved));
+            WriteLog(string.Format("QR login succeeded (userId={0}, dpapiSaved={1}, hasNick={2}, hasAvatarUrl={3}).",
+                acc.UserId, saved, !string.IsNullOrEmpty(acc.NickName), !string.IsNullOrEmpty(acc.AvatarUrl)));
 
-            // 异步下载并缓存头像到本机（不随软件分发）
-            if (!string.IsNullOrEmpty(acc.AvatarUrl))
+            // 异步下载并缩放缓存头像到本机（不随软件分发）
+            if (HyperConnectLocator.IsAllowedXiaomiAvatarUrl(acc.AvatarUrl))
             {
                 try
                 {
@@ -5295,9 +6285,12 @@ namespace MiHyperConnectLite
                     {
                         if (bmp != null)
                         {
-                            Directory.CreateDirectory(_iconsDir);
                             string p = Path.Combine(_iconsDir, AccountLoginForm.GetAvatarFileName(acc.UserId));
-                            bmp.Save(p, System.Drawing.Imaging.ImageFormat.Png);
+                            if (UiHelper.SaveResizedAvatarPng(bmp, p, 192))
+                            {
+                                try { File.WriteAllText(p + ".urlhash", UiHelper.ComputeShortUrlHash(acc.AvatarUrl), Encoding.UTF8); } catch { }
+                                WriteLog("QR avatar cached locally (ok=True, source=usersCard).");
+                            }
                         }
                     }
                 }
@@ -5342,6 +6335,7 @@ namespace MiHyperConnectLite
                 {
                     string av = Path.Combine(_iconsDir, AccountLoginForm.GetAvatarFileName(oldUid));
                     if (File.Exists(av)) File.Delete(av);
+                    if (File.Exists(av + ".urlhash")) File.Delete(av + ".urlhash");
                 }
                 catch { }
             }
@@ -5873,6 +6867,10 @@ namespace MiHyperConnectLite
                 if (_loginForm.Visible && myGen == _pipeConnGen)
                 {
                     await _loginForm.RefreshStatusAsync();
+                }
+                if (_launchForm.Visible)
+                {
+                    _launchForm.RefreshSummary();
                 }
 
                 // 7. 原生 MiPcContinuity 的 GetUserInfo/GetServiceToken 约需 1~2 秒异步返回，延迟补刷一次状态
