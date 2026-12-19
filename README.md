@@ -23,7 +23,7 @@
   <img alt="Windows 10/11" src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D4?logo=windows&logoColor=white">
   <img alt="RAM ~90MB" src="https://img.shields.io/badge/RAM-~90%20MB%20(%E2%88%92600%20MB)-16A34A">
   <img alt="Zero Dependencies" src="https://img.shields.io/badge/Dependencies-Zero%20(.NET%204.x)-2563EB">
-  <img alt="Release v1.4.1" src="https://img.shields.io/badge/Release-v1.4.1-6366F1">
+  <img alt="Release v1.4.2" src="https://img.shields.io/badge/Release-v1.4.2-6366F1">
   <img alt="MIT License" src="https://img.shields.io/badge/License-MIT-0EA5E9">
 </p>
 
@@ -39,7 +39,7 @@
 <table>
   <tr>
     <th align="center">① 账号登录</th>
-    <th align="center">② 偏好设置（功能扩展入口）</th>
+    <th align="center">② 功能与设置（托盘默认界面）</th>
     <th align="center">③ 启动运行</th>
   </tr>
   <tr>
@@ -49,7 +49,7 @@
   </tr>
   <tr>
     <td align="center"><sub>极简聚焦内置小米账号扫码登录<br>实时加载真实昵称与圆形头像</sub></td>
-    <td align="center"><sub>自定义接收存储路径、开机自启与托盘显示<br>后续新增功能统一收纳至此页面</sub></td>
+    <td align="center"><sub>自定义存储路径、4 项功能开关与自启/托盘开关<br>双击托盘图标默认直接打开此页</sub></td>
     <td align="center"><sub>配置汇总确认后一键启动后台服务<br>并自动关闭窗口，平时静默常驻</sub></td>
   </tr>
 </table>
@@ -100,7 +100,7 @@
 ### 方式一：下载 Release 一键包（无需配置环境）
 
 1. 确保电脑已安装官方 **小米互联服务**（Windows 版 `2.0.x`）。
-2. 前往 [**GitHub Releases**](https://github.com/Aurum807/mi-hyperconnect-lite/releases/latest) 下载最新的 **`MiHyperConnectLite-v1.4.1-win64.zip`**（完整变更见 [CHANGELOG.md](CHANGELOG.md)）。
+2. 前往 [**GitHub Releases**](https://github.com/Aurum807/mi-hyperconnect-lite/releases/latest) 下载最新的 **`MiHyperConnectLite-v1.4.2-win64.zip`**（完整变更见 [CHANGELOG.md](CHANGELOG.md)）。
 3. **解除锁定并完整解压**：右键 `.zip` 文件 → **属性 → 勾选底部「解除锁定」→ 确定**，再完整解压到固定目录（例如 `D:\Tools\MiHyperConnectLite`，切勿在压缩包预览窗口内直接运行）。
 4. 双击运行 **`一键安装.bat`**。
 5. 按照三步向导完成配置即可：
@@ -127,7 +127,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1
 - **电脑 → 手机 / 平板**：在资源管理器中右键单个/多个文件或文件夹 →（Win11 点击「显示更多选项」）→ **「用小米互联发送」**，或 **「发送到 → 小米互联发送」**。
 - **手机 / 平板 → 电脑**：像平时一样使用小米互传发送，电脑右下角自动弹出浅色圆角进度悬浮窗，完成后自动隐藏。
 - **跨设备剪贴板**：在手机或电脑上复制文字、截图、图片或文件，到另一端直接粘贴即可。
-- **托盘菜单**：右键系统托盘图标可快速打开 **1. 账号登录 / 2. 偏好设置 / 3. 启动运行状态 / 打开原版小米互联服务 / 查看运行日志**。若隐藏了托盘图标，直接再次双击 `MiHyperConnectLite.exe` 或 `打开登录界面.bat` 即可唤起界面。
+- **托盘菜单**：双击系统托盘图标（或右键选择加粗默认项 **「功能与设置...」**）直接打开功能自定义界面，可随时调整接收目录、跨设备剪贴板、自动接收、悬浮窗显示、接收后打开目录、开机自启及托盘图标显示；菜单内也可切换 **账号与登录 / 启动运行状态 / 打开原版小米互联服务 / 查看运行日志**。若隐藏了托盘图标，直接再次双击 `MiHyperConnectLite.exe` 即可唤起功能与设置界面。
 
 ---
 

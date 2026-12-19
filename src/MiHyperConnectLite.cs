@@ -29,8 +29,8 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("Aurum807")]
 [assembly: AssemblyProduct("小米互联轻量版 (Mi HyperConnect Lite)")]
 [assembly: AssemblyCopyright("Copyright © 2026 Aurum807 (MIT License)")]
-[assembly: AssemblyVersion("1.4.1.0")]
-[assembly: AssemblyFileVersion("1.4.1.0")]
+[assembly: AssemblyVersion("1.4.2.0")]
+[assembly: AssemblyFileVersion("1.4.2.0")]
 
 namespace MiHyperConnectLite
 {
@@ -65,7 +65,7 @@ namespace MiHyperConnectLite
     static class Program
     {
         public const string AppTitle = "小米互联轻量版";
-        public const string AppVersion = "1.4.1";
+        public const string AppVersion = "1.4.2";
         public const string SendQueuePipeName = "MiHyperConnectLite_SendQueue_v1";
         public const string YieldEventName = "Local\\MiHyperConnectLite_YieldEvent_v1";
         public const string ShowLoginEventName = "Local\\MiHyperConnectLite_ShowLogin_v1";
@@ -822,6 +822,10 @@ namespace MiHyperConnectLite
         public string CustomReceiveDir = "";
         public bool AutoStartEnabled = true;
         public bool ShowTrayIcon = true;
+        public bool ClipboardSyncEnabled = true;
+        public bool AutoAcceptIncoming = false;
+        public bool ShowTransferPopup = true;
+        public bool AutoOpenFolderOnReceive = false;
     }
 
     static class StateStore
@@ -3555,39 +3559,68 @@ namespace MiHyperConnectLite
     }
 
     /// <summary>
-    /// 第二界面（偏好设置）：自定义存储路径、开机自启、托盘显示及后续新增功能的统一入口
+    /// 可自定义功能集合的快照与回调（便于后续持续扩展新功能开关）
+    /// </summary>
+    class FeatureSettingsSnapshot
+    {
+        public bool ClipboardSync = true;
+        public bool AutoAcceptIncoming = false;
+        public bool ShowTransferPopup = true;
+        public bool AutoOpenFolderOnReceive = false;
+        public bool AutoStart = true;
+        public bool ShowTrayIcon = true;
+    }
+
+    /// <summary>
+    /// 第二界面 / 托盘默认主界面（功能与设置中心）：自定义存储路径、功能开关、后台与托盘设置及未来扩展入口
     /// </summary>
     class SettingsForm : Form
     {
         private readonly float _dpi;
         private readonly Func<string> _getCurrentReceiveDir;
         private readonly Func<string, bool> _stageReceiveDir;
+        private readonly Func<string, bool, Task<string>> _applyReceiveDirAsync;
         private readonly Action _backToLogin;
         private readonly Action<bool> _goToLaunchStage;
-        private readonly Func<bool> _getAutoStart;
-        private readonly Action<bool> _setAutoStart;
-        private readonly Func<bool> _getShowTray;
-        private readonly Action<bool> _setShowTray;
+        private readonly Action _openOfficialApp;
+        private readonly Action _openLogs;
+        private readonly Func<string> _getAccountChipText;
+        private readonly Func<bool> _getAccountLoggedIn;
+        private readonly Func<FeatureSettingsSnapshot> _getFeatures;
+        private readonly Action<string, bool> _onFeatureChanged;
         private readonly bool _previewMode;
         private bool _allowClose = false;
         private bool _nativeRound = false;
         private bool _syncingPrefs = false;
+        private bool _hubMode = false;
         private string _initialPathOnShow = "";
 
+        private readonly Label _lblSub;
+        private readonly Panel _wizardHeaderStrip;
+        private readonly RoundedCardPanel _hubAccountBar;
+        private readonly Label _lblHubAccount;
         private readonly TextBox _txtSavePath;
         private readonly Label _lblFreeSpace;
         private readonly Label _lblPathValidation;
+        private readonly ModernToggle _tglClipboard;
+        private readonly ModernToggle _tglAutoAccept;
+        private readonly ModernToggle _tglShowPopup;
+        private readonly ModernToggle _tglAutoOpenFolder;
         private readonly ModernToggle _tglAutoStart;
         private readonly ModernToggle _tglShowTray;
         private readonly Label _lblNotice;
-        private readonly RoundedButton _btnNext;
+        private readonly RoundedButton _btnPrimary;
+        private readonly Label _lnkWizardBack;
+        private readonly FlowLayoutPanel _hubLinksFlow;
 
         private readonly Icon _ownedIcon;
         private readonly Font _fontTitle;
         private readonly Font _fontSection;
+        private readonly Font _fontRowTitle;
         private readonly Font _fontBody;
         private readonly Font _fontBtnBold;
         private readonly Font _fontSmall;
+        private readonly Font _fontSmallSub;
         private readonly Font _fontClose;
 
         private int S(int px) { return (int)Math.Round(px * _dpi); }
@@ -3608,56 +3641,106 @@ namespace MiHyperConnectLite
             string iconsDir,
             Func<string> getCurrentReceiveDir,
             Func<string, bool> stageReceiveDir,
+            Func<string, bool, Task<string>> applyReceiveDirAsync,
             Action backToLogin,
             Action<bool> goToLaunchStage,
-            Func<bool> getAutoStart,
-            Action<bool> setAutoStart,
-            Func<bool> getShowTray,
-            Action<bool> setShowTray,
+            Action openOfficialApp,
+            Action openLogs,
+            Func<string> getAccountChipText,
+            Func<bool> getAccountLoggedIn,
+            Func<FeatureSettingsSnapshot> getFeatures,
+            Action<string, bool> onFeatureChanged,
             bool previewMode = false)
         {
             _getCurrentReceiveDir = getCurrentReceiveDir;
             _stageReceiveDir = stageReceiveDir;
+            _applyReceiveDirAsync = applyReceiveDirAsync;
             _backToLogin = backToLogin;
             _goToLaunchStage = goToLaunchStage;
-            _getAutoStart = getAutoStart;
-            _setAutoStart = setAutoStart;
-            _getShowTray = getShowTray;
-            _setShowTray = setShowTray;
+            _openOfficialApp = openOfficialApp;
+            _openLogs = openLogs;
+            _getAccountChipText = getAccountChipText;
+            _getAccountLoggedIn = getAccountLoggedIn;
+            _getFeatures = getFeatures;
+            _onFeatureChanged = onFeatureChanged;
             _previewMode = previewMode;
             using (var g = Graphics.FromHwnd(IntPtr.Zero)) _dpi = g.DpiX / 96.0f;
 
             _fontTitle = new Font("Microsoft YaHei UI", 12f, FontStyle.Bold, GraphicsUnit.Point);
-            _fontSection = new Font("Microsoft YaHei UI", 9.3f, FontStyle.Bold, GraphicsUnit.Point);
+            _fontSection = new Font("Microsoft YaHei UI", 9.1f, FontStyle.Bold, GraphicsUnit.Point);
+            _fontRowTitle = new Font("Microsoft YaHei UI", 8.8f, FontStyle.Bold, GraphicsUnit.Point);
             _fontBody = new Font("Microsoft YaHei UI", 8.6f, FontStyle.Regular, GraphicsUnit.Point);
-            _fontBtnBold = new Font("Microsoft YaHei UI", 9.8f, FontStyle.Bold, GraphicsUnit.Point);
+            _fontBtnBold = new Font("Microsoft YaHei UI", 9.6f, FontStyle.Bold, GraphicsUnit.Point);
             _fontSmall = new Font("Microsoft YaHei UI", 8f, FontStyle.Regular, GraphicsUnit.Point);
+            _fontSmallSub = new Font("Microsoft YaHei UI", 7.6f, FontStyle.Regular, GraphicsUnit.Point);
             _fontClose = new Font("Segoe UI", 12f, FontStyle.Regular, GraphicsUnit.Point);
 
             AutoScaleMode = AutoScaleMode.None;
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.CenterScreen;
             ShowInTaskbar = !previewMode;
-            Text = Program.AppTitle + " · 偏好设置";
+            Text = Program.AppTitle + " · 功能与设置";
             BackColor = Color.FromArgb(252, 253, 255);
-            Size = new Size(S(448), S(516));
+            Size = new Size(S(448), S(620));
             DoubleBuffered = true;
             KeyPreview = true;
             _ownedIcon = UiHelper.LoadAppIcon(iconsDir);
             Icon = _ownedIcon;
 
-            Label lblSub;
             var headerDrags = StepHeaderHelper.Attach(
-                this, _dpi, 2, "v" + Program.AppVersion + " · 偏好设置",
+                this, _dpi, 2, "v" + Program.AppVersion + " · 功能与设置",
                 _fontTitle, _fontSmall, _fontClose,
                 () => Hide(),
-                out lblSub);
+                out _lblSub);
+
+            // 记录 StepHeaderHelper 中的三步条，以便在「托盘功能中心模式」下切换为简洁账号栏
+            foreach (Control c in Controls)
+            {
+                if (c is RoundedCardPanel) { _wizardHeaderStrip = (Panel)c; break; }
+            }
+
+            // 托盘功能中心模式顶部简洁账号条（取代三步进度条）
+            _hubAccountBar = new RoundedCardPanel
+            {
+                Location = new Point(S(22), S(50)),
+                Size = new Size(S(404), S(32)),
+                CornerRadius = S(8),
+                CardBackColor = Color.FromArgb(242, 246, 252),
+                CardBorderColor = Color.FromArgb(228, 234, 244),
+                Visible = false
+            };
+            _lblHubAccount = new Label
+            {
+                Text = "● 正在检测账号...",
+                ForeColor = Color.FromArgb(34, 52, 74),
+                BackColor = Color.FromArgb(242, 246, 252),
+                Font = _fontSmall,
+                Location = new Point(S(12), S(6)),
+                Size = new Size(S(276), S(20)),
+                AutoEllipsis = true,
+                TextAlign = ContentAlignment.MiddleLeft,
+                UseCompatibleTextRendering = false
+            };
+            var lnkSwitchAcc = UiHelper.CreateQuietLink(
+                "账号与登录 →",
+                _fontSmall,
+                Color.FromArgb(37, 118, 246),
+                Color.FromArgb(25, 103, 228),
+                (s, e) => { if (_previewMode) return; Hide(); if (_backToLogin != null) _backToLogin(); });
+            lnkSwitchAcc.BackColor = Color.FromArgb(242, 246, 252);
+            lnkSwitchAcc.AutoSize = false;
+            lnkSwitchAcc.TextAlign = ContentAlignment.MiddleRight;
+            lnkSwitchAcc.Location = new Point(S(294), S(6));
+            lnkSwitchAcc.Size = new Size(S(98), S(20));
+            _hubAccountBar.Controls.Add(_lblHubAccount);
+            _hubAccountBar.Controls.Add(lnkSwitchAcc);
+            Controls.Add(_hubAccountBar);
 
             // === 卡片 1：接收文件存储位置 ===
             var pathCard = new RoundedCardPanel
             {
-                Location = new Point(S(22), S(96)),
-                Size = new Size(S(404), S(138)),
+                Location = new Point(S(22), S(92)),
+                Size = new Size(S(404), S(128)),
                 CornerRadius = S(12),
                 CardBackColor = Color.FromArgb(242, 246, 252),
                 CardBorderColor = Color.FromArgb(228, 234, 244)
@@ -3669,7 +3752,7 @@ namespace MiHyperConnectLite
                 ForeColor = Color.FromArgb(24, 28, 34),
                 BackColor = Color.FromArgb(242, 246, 252),
                 Font = _fontSection,
-                Location = new Point(S(14), S(12)),
+                Location = new Point(S(14), S(9)),
                 Size = new Size(S(148), S(20)),
                 UseCompatibleTextRendering = false
             };
@@ -3679,8 +3762,8 @@ namespace MiHyperConnectLite
                 Text = "",
                 ForeColor = Color.FromArgb(110, 120, 134),
                 BackColor = Color.FromArgb(242, 246, 252),
-                Font = _fontSmall,
-                Location = new Point(S(162), S(13)),
+                Font = _fontSmallSub,
+                Location = new Point(S(162), S(10)),
                 Size = new Size(S(160), S(18)),
                 TextAlign = ContentAlignment.MiddleRight,
                 UseCompatibleTextRendering = false
@@ -3688,20 +3771,20 @@ namespace MiHyperConnectLite
 
             var lnkOpenDir = UiHelper.CreateQuietLink(
                 "打开目录",
-                _fontSmall,
+                _fontSmallSub,
                 Color.FromArgb(37, 118, 246),
                 Color.FromArgb(25, 103, 228),
                 (s, e) => OpenCurrentReceiveDirectory());
             lnkOpenDir.BackColor = Color.FromArgb(242, 246, 252);
             lnkOpenDir.AutoSize = false;
             lnkOpenDir.TextAlign = ContentAlignment.MiddleRight;
-            lnkOpenDir.Location = new Point(S(332), S(13));
+            lnkOpenDir.Location = new Point(S(332), S(10));
             lnkOpenDir.Size = new Size(S(58), S(18));
 
             var txtBorder = new RoundedCardPanel
             {
-                Location = new Point(S(14), S(40)),
-                Size = new Size(S(298), S(34)),
+                Location = new Point(S(14), S(35)),
+                Size = new Size(S(298), S(32)),
                 CornerRadius = S(8),
                 CardBackColor = Color.White,
                 CardBorderColor = Color.FromArgb(204, 214, 230)
@@ -3713,7 +3796,7 @@ namespace MiHyperConnectLite
                 BackColor = Color.White,
                 ForeColor = Color.FromArgb(24, 28, 34),
                 Font = _fontBody,
-                Location = new Point(S(10), S(8)),
+                Location = new Point(S(10), S(7)),
                 Size = new Size(S(278), S(18))
             };
             _txtSavePath.TextChanged += (s, e) => UpdatePathValidationPreview();
@@ -3727,8 +3810,8 @@ namespace MiHyperConnectLite
                 HoverBackColor = Color.FromArgb(214, 224, 238),
                 CornerRadius = S(8),
                 Font = _fontBody,
-                Location = new Point(S(320), S(40)),
-                Size = new Size(S(70), S(34))
+                Location = new Point(S(320), S(35)),
+                Size = new Size(S(70), S(32))
             };
             btnBrowse.Click += (s, e) => BrowseReceiveFolder();
 
@@ -3737,9 +3820,9 @@ namespace MiHyperConnectLite
                 Text = "",
                 ForeColor = Color.FromArgb(90, 99, 114),
                 BackColor = Color.FromArgb(242, 246, 252),
-                Font = _fontSmall,
-                Location = new Point(S(14), S(79)),
-                Size = new Size(S(376), S(18)),
+                Font = _fontSmallSub,
+                Location = new Point(S(14), S(71)),
+                Size = new Size(S(376), S(17)),
                 AutoEllipsis = true,
                 UseCompatibleTextRendering = false
             };
@@ -3758,19 +3841,18 @@ namespace MiHyperConnectLite
             int pGap = S(6);
             for (int i = 0; i < presets.Count; i++)
             {
-                string pLabel = presets[i].Key;
                 string pTarget = presets[i].Value;
                 var btnPreset = new RoundedButton
                 {
-                    Text = pLabel,
+                    Text = presets[i].Key,
                     ForeColor = Color.FromArgb(52, 60, 72),
                     NormalBackColor = Color.White,
                     HoverBackColor = Color.FromArgb(228, 236, 250),
                     BorderColor = Color.FromArgb(218, 226, 238),
                     CornerRadius = S(6),
-                    Font = _fontSmall,
-                    Location = new Point(S(14) + i * (pW + pGap), S(101)),
-                    Size = new Size(pW, S(26))
+                    Font = _fontSmallSub,
+                    Location = new Point(S(14) + i * (pW + pGap), S(92)),
+                    Size = new Size(pW, S(25))
                 };
                 btnPreset.Click += (s, e) => { _txtSavePath.Text = pTarget; };
                 pathCard.Controls.Add(btnPreset);
@@ -3783,163 +3865,60 @@ namespace MiHyperConnectLite
             pathCard.Controls.Add(btnBrowse);
             pathCard.Controls.Add(_lblPathValidation);
 
-            // === 卡片 2：运行与系统托盘 ===
-            var prefCard = new RoundedCardPanel
+            // === 卡片 2：功能自定义（真实开关，即时生效） ===
+            var featuresCard = new RoundedCardPanel
             {
-                Location = new Point(S(22), S(246)),
-                Size = new Size(S(404), S(104)),
+                Location = new Point(S(22), S(230)),
+                Size = new Size(S(404), S(182)),
                 CornerRadius = S(12),
                 CardBackColor = Color.FromArgb(242, 246, 252),
                 CardBorderColor = Color.FromArgb(228, 234, 244)
             };
 
-            var lblAutoTitle = new Label
-            {
-                Text = "开机自动启动",
-                ForeColor = Color.FromArgb(24, 28, 34),
-                BackColor = Color.FromArgb(242, 246, 252),
-                Font = _fontSection,
-                Location = new Point(S(14), S(10)),
-                Size = new Size(S(310), S(20)),
-                UseCompatibleTextRendering = false
-            };
-            var lblAutoDesc = new Label
-            {
-                Text = "登录 Windows 后后台静默运行（默认开启）",
-                ForeColor = Color.FromArgb(100, 110, 124),
-                BackColor = Color.FromArgb(242, 246, 252),
-                Font = _fontSmall,
-                Location = new Point(S(14), S(30)),
-                Size = new Size(S(310), S(16)),
-                UseCompatibleTextRendering = false
-            };
-            _tglAutoStart = new ModernToggle
-            {
-                Location = new Point(S(348), S(17)),
-                Size = new Size(S(42), S(22)),
-                BackColor = Color.FromArgb(242, 246, 252),
-                Checked = _getAutoStart != null ? _getAutoStart() : true
-            };
-            _tglAutoStart.CheckedChanged += (s, e) =>
-            {
-                if (_syncingPrefs || _previewMode) return;
-                if (_setAutoStart != null) _setAutoStart(_tglAutoStart.Checked);
-            };
+            _tglClipboard = AddToggleRow(featuresCard, 0, "跨设备剪贴板同步", "文字、图片、文件双向同步（实时生效）", "clipboard", false);
+            _tglAutoAccept = AddToggleRow(featuresCard, 1, "自动接收来文件", "免确认弹窗，收到发送请求后直接接收", "autoAccept", false);
+            _tglShowPopup = AddToggleRow(featuresCard, 2, "显示传输进度悬浮窗", "收发文件时在右下角显示进度卡片", "showPopup", false);
+            _tglAutoOpenFolder = AddToggleRow(featuresCard, 3, "接收完成后打开目录", "单批接收完成自动弹出保存文件夹", "autoOpenFolder", true);
 
-            var divider = new Panel
+            // === 卡片 3：后台与系统托盘 ===
+            var systemCard = new RoundedCardPanel
             {
-                Location = new Point(S(14), S(52)),
-                Size = new Size(S(376), 1),
-                BackColor = Color.FromArgb(226, 232, 242)
-            };
-
-            var lblTrayTitle = new Label
-            {
-                Text = "在系统托盘显示图标",
-                ForeColor = Color.FromArgb(24, 28, 34),
-                BackColor = Color.FromArgb(242, 246, 252),
-                Font = _fontSection,
-                Location = new Point(S(14), S(60)),
-                Size = new Size(S(310), S(20)),
-                UseCompatibleTextRendering = false
-            };
-            var lblTrayDesc = new Label
-            {
-                Text = "隐藏后仍可双击 EXE 或「打开登录界面.bat」唤起",
-                ForeColor = Color.FromArgb(100, 110, 124),
-                BackColor = Color.FromArgb(242, 246, 252),
-                Font = _fontSmall,
-                Location = new Point(S(14), S(80)),
-                Size = new Size(S(310), S(16)),
-                UseCompatibleTextRendering = false
-            };
-            _tglShowTray = new ModernToggle
-            {
-                Location = new Point(S(348), S(67)),
-                Size = new Size(S(42), S(22)),
-                BackColor = Color.FromArgb(242, 246, 252),
-                Checked = _getShowTray != null ? _getShowTray() : true
-            };
-            _tglShowTray.CheckedChanged += (s, e) =>
-            {
-                if (_syncingPrefs || _previewMode) return;
-                if (_setShowTray != null) _setShowTray(_tglShowTray.Checked);
-                _lblNotice.ForeColor = Color.FromArgb(90, 99, 114);
-                _lblNotice.Text = _tglShowTray.Checked
-                    ? "已恢复在系统托盘显示图标。"
-                    : "已隐藏托盘图标；双击 EXE 或启动脚本即可再次唤起。";
-            };
-
-            prefCard.Controls.Add(lblAutoTitle);
-            prefCard.Controls.Add(lblAutoDesc);
-            prefCard.Controls.Add(_tglAutoStart);
-            prefCard.Controls.Add(divider);
-            prefCard.Controls.Add(lblTrayTitle);
-            prefCard.Controls.Add(lblTrayDesc);
-            prefCard.Controls.Add(_tglShowTray);
-
-            // === 卡片 3：内置与扩展功能入口（后续新增功能统一放此界面） ===
-            var extCard = new RoundedCardPanel
-            {
-                Location = new Point(S(22), S(360)),
-                Size = new Size(S(404), S(42)),
-                CornerRadius = S(10),
+                Location = new Point(S(22), S(422)),
+                Size = new Size(S(404), S(92)),
+                CornerRadius = S(12),
                 CardBackColor = Color.FromArgb(242, 246, 252),
                 CardBorderColor = Color.FromArgb(228, 234, 244)
             };
 
-            var lblExtTitle = new Label
-            {
-                Text = "跨设备剪贴板（文字 / 图片 / 文件）",
-                ForeColor = Color.FromArgb(52, 60, 72),
-                BackColor = Color.FromArgb(242, 246, 252),
-                Font = _fontSmall,
-                Location = new Point(S(14), S(12)),
-                Size = new Size(S(290), S(18)),
-                UseCompatibleTextRendering = false
-            };
-
-            var lblExtBadge = new RoundedPillLabel
-            {
-                Text = "已启用",
-                ForeColor = Color.FromArgb(22, 130, 74),
-                PillBackColor = Color.FromArgb(228, 247, 236),
-                CornerRadius = S(6),
-                Font = _fontSmall,
-                Location = new Point(S(334), S(10)),
-                Size = new Size(S(56), S(22))
-            };
-
-            extCard.Controls.Add(lblExtTitle);
-            extCard.Controls.Add(lblExtBadge);
+            _tglAutoStart = AddToggleRow(systemCard, 0, "开机自动启动", "登录 Windows 后后台静默运行（默认开启）", "autoStart", false);
+            _tglShowTray = AddToggleRow(systemCard, 1, "在系统托盘显示图标", "隐藏后双击 EXE 或启动脚本即可唤起", "showTray", true);
 
             _lblNotice = new Label
             {
-                Text = "",
-                ForeColor = Color.FromArgb(120, 130, 144),
-                Font = _fontSmall,
-                Location = new Point(S(22), S(404)),
-                Size = new Size(S(404), S(18)),
+                Text = "所有功能开关即时生效并自动保存",
+                ForeColor = Color.FromArgb(124, 134, 148),
+                Font = _fontSmallSub,
+                Location = new Point(S(22), S(518)),
+                Size = new Size(S(404), S(16)),
                 TextAlign = ContentAlignment.MiddleCenter,
                 AutoEllipsis = true,
                 UseCompatibleTextRendering = false
             };
 
-            // 单一主按钮
-            _btnNext = new RoundedButton
+            _btnPrimary = new RoundedButton
             {
-                Text = "下一步：启动服务 →",
+                Text = "保存并收起至后台",
                 ForeColor = Color.White,
                 NormalBackColor = Color.FromArgb(37, 118, 246),
                 HoverBackColor = Color.FromArgb(25, 103, 228),
                 CornerRadius = S(10),
                 Font = _fontBtnBold,
-                Location = new Point(S(22), S(424)),
-                Size = new Size(S(404), S(44))
+                Location = new Point(S(22), S(538)),
+                Size = new Size(S(404), S(42))
             };
-            _btnNext.Click += (s, e) => OnNextClick();
+            _btnPrimary.Click += async (s, e) => await OnPrimaryClickAsync();
 
-            var lnkBack = UiHelper.CreateQuietLink(
+            _lnkWizardBack = UiHelper.CreateQuietLink(
                 "← 返回账号登录",
                 _fontSmall,
                 Color.FromArgb(100, 112, 128),
@@ -3950,34 +3929,182 @@ namespace MiHyperConnectLite
                     Hide();
                     if (_backToLogin != null) _backToLogin();
                 });
-            lnkBack.AutoSize = false;
-            lnkBack.TextAlign = ContentAlignment.MiddleCenter;
-            lnkBack.Location = new Point(S(22), S(476));
-            lnkBack.Size = new Size(S(404), S(24));
+            _lnkWizardBack.AutoSize = false;
+            _lnkWizardBack.TextAlign = ContentAlignment.MiddleCenter;
+            _lnkWizardBack.Location = new Point(S(22), S(586));
+            _lnkWizardBack.Size = new Size(S(404), S(24));
+
+            _hubLinksFlow = new FlowLayoutPanel
+            {
+                Location = new Point(S(22), S(586)),
+                Size = new Size(S(404), S(24)),
+                BackColor = Color.Transparent,
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false,
+                Visible = false
+            };
+            BuildHubLinks();
 
             Controls.Add(pathCard);
-            Controls.Add(prefCard);
-            Controls.Add(extCard);
+            Controls.Add(featuresCard);
+            Controls.Add(systemCard);
             Controls.Add(_lblNotice);
-            Controls.Add(_btnNext);
-            Controls.Add(lnkBack);
+            Controls.Add(_btnPrimary);
+            Controls.Add(_lnkWizardBack);
+            Controls.Add(_hubLinksFlow);
 
             KeyDown += (s, e) => { if (e.KeyCode == Keys.Escape) Hide(); };
-            var drags = new List<Control>(headerDrags) { pathCard, lblPathTitle, _lblFreeSpace, prefCard, lblAutoTitle, lblAutoDesc, lblTrayTitle, lblTrayDesc, extCard, lblExtTitle, _lblNotice };
+            var drags = new List<Control>(headerDrags) { _hubAccountBar, _lblHubAccount, pathCard, lblPathTitle, _lblFreeSpace, featuresCard, systemCard, _lblNotice };
             UiHelper.AttachWindowDrag(this, drags.ToArray());
         }
 
-        public void ApplyPreviewState(string demoPath, string freeSpaceText, bool autoStart, bool showTray)
+        private ModernToggle AddToggleRow(RoundedCardPanel card, int rowIndex, string title, string desc, string key, bool isLast)
         {
+            int rowH = S(45);
+            int y = S(1) + rowIndex * rowH;
+            var bg = Color.FromArgb(242, 246, 252);
+
+            var lblTitle = new Label
+            {
+                Text = title,
+                ForeColor = Color.FromArgb(24, 28, 34),
+                BackColor = bg,
+                Font = _fontRowTitle,
+                Location = new Point(S(14), y + S(6)),
+                Size = new Size(S(318), S(18)),
+                UseCompatibleTextRendering = false
+            };
+            var lblDesc = new Label
+            {
+                Text = desc,
+                ForeColor = Color.FromArgb(106, 116, 130),
+                BackColor = bg,
+                Font = _fontSmallSub,
+                Location = new Point(S(14), y + S(24)),
+                Size = new Size(S(318), S(15)),
+                UseCompatibleTextRendering = false
+            };
+            var toggle = new ModernToggle
+            {
+                Location = new Point(S(348), y + S(12)),
+                Size = new Size(S(42), S(22)),
+                BackColor = bg
+            };
+            string featureKey = key;
+            toggle.CheckedChanged += (s, e) =>
+            {
+                if (_syncingPrefs || _previewMode) return;
+                if (_onFeatureChanged != null) _onFeatureChanged(featureKey, toggle.Checked);
+                UpdateFeatureNotice(featureKey, toggle.Checked);
+            };
+
+            card.Controls.Add(lblTitle);
+            card.Controls.Add(lblDesc);
+            card.Controls.Add(toggle);
+            if (!isLast)
+            {
+                card.Controls.Add(new Panel
+                {
+                    Location = new Point(S(14), y + rowH - 1),
+                    Size = new Size(S(376), 1),
+                    BackColor = Color.FromArgb(226, 232, 242)
+                });
+            }
+            return toggle;
+        }
+
+        private void UpdateFeatureNotice(string key, bool val)
+        {
+            _lblNotice.ForeColor = Color.FromArgb(22, 130, 74);
+            switch (key)
+            {
+                case "clipboard": _lblNotice.Text = val ? "✓ 已开启跨设备剪贴板同步" : "已关闭跨设备剪贴板同步"; break;
+                case "autoAccept": _lblNotice.Text = val ? "✓ 已开启自动接收来文件（免弹窗）" : "已恢复来文件确认弹窗"; break;
+                case "showPopup": _lblNotice.Text = val ? "✓ 已开启传输进度悬浮窗" : "已关闭悬浮窗（后台静默传输）"; break;
+                case "autoOpenFolder": _lblNotice.Text = val ? "✓ 接收完成后将自动打开保存目录" : "已关闭自动打开目录"; break;
+                case "autoStart": _lblNotice.Text = val ? "✓ 已开启开机自动启动" : "已关闭开机自动启动"; break;
+                case "showTray":
+                    _lblNotice.ForeColor = Color.FromArgb(90, 99, 114);
+                    _lblNotice.Text = val ? "已恢复在系统托盘显示图标" : "已隐藏托盘图标；双击 EXE 或启动脚本可唤起";
+                    break;
+            }
+        }
+
+        private void BuildHubLinks()
+        {
+            var items = new[]
+            {
+                new KeyValuePair<string, EventHandler>("启动向导", (s, e) => { if (_previewMode) return; Hide(); if (_goToLaunchStage != null) _goToLaunchStage(false); }),
+                new KeyValuePair<string, EventHandler>("打开原版小米互联", (s, e) => { if (_previewMode) return; if (_openOfficialApp != null) _openOfficialApp(); }),
+                new KeyValuePair<string, EventHandler>("运行日志", (s, e) => { if (_previewMode) return; if (_openLogs != null) _openLogs(); })
+            };
+            int totalW = 0;
+            for (int i = 0; i < items.Length; i++)
+            {
+                if (i > 0)
+                {
+                    var dot = new Label
+                    {
+                        Text = "·",
+                        ForeColor = Color.FromArgb(176, 186, 200),
+                        BackColor = Color.Transparent,
+                        Font = _fontSmall,
+                        AutoSize = true,
+                        Margin = new Padding(S(8), S(2), S(8), 0),
+                        UseCompatibleTextRendering = false
+                    };
+                    _hubLinksFlow.Controls.Add(dot);
+                    totalW += dot.PreferredWidth + dot.Margin.Horizontal;
+                }
+                var lnk = UiHelper.CreateQuietLink(
+                    items[i].Key,
+                    _fontSmall,
+                    Color.FromArgb(88, 100, 118),
+                    Color.FromArgb(37, 118, 246),
+                    items[i].Value);
+                lnk.Margin = new Padding(0, S(2), 0, 0);
+                _hubLinksFlow.Controls.Add(lnk);
+                totalW += lnk.PreferredWidth + lnk.Margin.Horizontal;
+            }
+            _hubLinksFlow.Padding = new Padding(Math.Max(0, (_hubLinksFlow.Width - totalW) / 2), 0, 0, 0);
+        }
+
+        private void ApplyModeChrome(bool hubMode)
+        {
+            _hubMode = hubMode;
+            if (_wizardHeaderStrip != null) _wizardHeaderStrip.Visible = !hubMode;
+            _hubAccountBar.Visible = hubMode;
+            _lnkWizardBack.Visible = !hubMode;
+            _hubLinksFlow.Visible = hubMode;
+            _lblSub.Text = hubMode ? ("v" + Program.AppVersion + " · 功能与设置") : ("v" + Program.AppVersion + " · 偏好设置");
+            Text = hubMode ? (Program.AppTitle + " · 功能与设置") : (Program.AppTitle + " · 偏好设置");
+            _btnPrimary.Text = hubMode ? "保存并收起至后台" : "下一步：启动服务 →";
+            if (hubMode) RefreshAccountBar();
+        }
+
+        public void RefreshAccountBar()
+        {
+            if (IsDisposed) return;
+            string name = _getAccountChipText != null ? _getAccountChipText() : "未登录小米账号";
+            bool loggedIn = _getAccountLoggedIn != null && _getAccountLoggedIn();
+            _lblHubAccount.ForeColor = loggedIn ? Color.FromArgb(22, 110, 68) : Color.FromArgb(146, 98, 18);
+            _lblHubAccount.Text = (loggedIn ? "● " : "○ ") + name;
+        }
+
+        public void ApplyPreviewState(string demoPath, string freeSpaceText, FeatureSettingsSnapshot snap, string accountName)
+        {
+            ApplyModeChrome(true);
             _initialPathOnShow = demoPath;
             _txtSavePath.Text = demoPath;
             _txtSavePath.SelectionStart = _txtSavePath.TextLength;
             _txtSavePath.SelectionLength = 0;
-            ActiveControl = _btnNext;
+            ActiveControl = _btnPrimary;
             _lblFreeSpace.Text = freeSpaceText;
             _lblPathValidation.ForeColor = Color.FromArgb(22, 130, 74);
             _lblPathValidation.Text = "✓ 目录已存在，后续新功能将统一收纳于本页";
-            SyncPreferenceChecks(autoStart, showTray);
+            _lblHubAccount.ForeColor = Color.FromArgb(22, 110, 68);
+            _lblHubAccount.Text = "● " + accountName + "（已连接）";
+            SyncFeatures(snap);
         }
 
         protected override void OnHandleCreated(EventArgs e)
@@ -3993,9 +4120,11 @@ namespace MiHyperConnectLite
                 if (_ownedIcon != null) _ownedIcon.Dispose();
                 if (_fontTitle != null) _fontTitle.Dispose();
                 if (_fontSection != null) _fontSection.Dispose();
+                if (_fontRowTitle != null) _fontRowTitle.Dispose();
                 if (_fontBody != null) _fontBody.Dispose();
                 if (_fontBtnBold != null) _fontBtnBold.Dispose();
                 if (_fontSmall != null) _fontSmall.Dispose();
+                if (_fontSmallSub != null) _fontSmallSub.Dispose();
                 if (_fontClose != null) _fontClose.Dispose();
             }
             base.Dispose(disposing);
@@ -4011,33 +4140,46 @@ namespace MiHyperConnectLite
                 e.Graphics.DrawPath(pen, path);
         }
 
-        public void SyncPreferenceChecks(bool autoStart, bool showTray)
+        public void SyncFeatures(FeatureSettingsSnapshot snap)
         {
-            if (IsDisposed) return;
+            if (IsDisposed || snap == null) return;
             _syncingPrefs = true;
             try
             {
-                if (_tglAutoStart != null) _tglAutoStart.Checked = autoStart;
-                if (_tglShowTray != null) _tglShowTray.Checked = showTray;
+                _tglClipboard.Checked = snap.ClipboardSync;
+                _tglAutoAccept.Checked = snap.AutoAcceptIncoming;
+                _tglShowPopup.Checked = snap.ShowTransferPopup;
+                _tglAutoOpenFolder.Checked = snap.AutoOpenFolderOnReceive;
+                _tglAutoStart.Checked = snap.AutoStart;
+                _tglShowTray.Checked = snap.ShowTrayIcon;
             }
             finally { _syncingPrefs = false; }
         }
 
         public void ShowStage(string notice)
         {
+            ShowInternal(false, notice);
+        }
+
+        public void ShowFeatureHub(string notice)
+        {
+            ShowInternal(true, notice);
+        }
+
+        private void ShowInternal(bool hubMode, string notice)
+        {
             if (IsDisposed) return;
+            ApplyModeChrome(hubMode);
             string cur = _getCurrentReceiveDir != null ? _getCurrentReceiveDir() : HyperConnectLocator.GetReceiveDirectoryFromRegistry();
             _initialPathOnShow = cur;
             _txtSavePath.Text = cur;
-            _lblNotice.ForeColor = string.IsNullOrEmpty(notice) ? Color.FromArgb(120, 130, 144) : Color.FromArgb(22, 130, 74);
-            _lblNotice.Text = notice ?? "";
+            _lblNotice.ForeColor = string.IsNullOrEmpty(notice) ? Color.FromArgb(124, 134, 148) : Color.FromArgb(22, 130, 74);
+            _lblNotice.Text = string.IsNullOrEmpty(notice) ? "所有功能开关即时生效并自动保存" : notice;
             UpdatePathValidationPreview();
             _txtSavePath.SelectionStart = _txtSavePath.TextLength;
             _txtSavePath.SelectionLength = 0;
-            ActiveControl = _btnNext;
-            SyncPreferenceChecks(
-                _getAutoStart != null ? _getAutoStart() : true,
-                _getShowTray != null ? _getShowTray() : true);
+            ActiveControl = _btnPrimary;
+            if (_getFeatures != null) SyncFeatures(_getFeatures());
             CenterToScreen();
             Show();
             Activate();
@@ -4068,7 +4210,7 @@ namespace MiHyperConnectLite
             _lblPathValidation.ForeColor = Color.FromArgb(90, 99, 114);
             _lblPathValidation.Text = string.IsNullOrEmpty(free)
                 ? "请确认目标磁盘存在且可访问"
-                : (exists ? "目录已存在 · 进入下一步时自动保存" : "保存时将自动创建该目录");
+                : (exists ? "目录已存在 · 点击下方按钮保存" : "保存时将自动创建该目录");
         }
 
         private void BrowseReceiveFolder()
@@ -4110,18 +4252,48 @@ namespace MiHyperConnectLite
             }
         }
 
-        private void OnNextClick()
+        private async Task OnPrimaryClickAsync()
         {
             if (_previewMode) return;
             string desired = (_txtSavePath.Text ?? "").Trim().Trim('"');
+            bool pathChanged = !string.Equals(desired, _initialPathOnShow, StringComparison.OrdinalIgnoreCase);
+
+            if (_hubMode)
+            {
+                if (pathChanged && _applyReceiveDirAsync != null)
+                {
+                    _btnPrimary.Enabled = false;
+                    _lblNotice.ForeColor = Color.FromArgb(37, 118, 246);
+                    _lblNotice.Text = "正在校验并应用新存储路径...";
+                    try
+                    {
+                        await _applyReceiveDirAsync(desired, true);
+                        if (IsDisposed) return;
+                    }
+                    catch (Exception ex)
+                    {
+                        if (!IsDisposed)
+                        {
+                            _lblNotice.ForeColor = Color.FromArgb(180, 35, 24);
+                            _lblNotice.Text = "路径无效：" + ex.Message;
+                            _btnPrimary.Enabled = true;
+                        }
+                        return;
+                    }
+                    finally
+                    {
+                        if (!IsDisposed) _btnPrimary.Enabled = true;
+                    }
+                }
+                Hide();
+                return;
+            }
+
             bool pathModified = false;
             try
             {
-                if (!string.Equals(desired, _initialPathOnShow, StringComparison.OrdinalIgnoreCase))
-                {
-                    if (_stageReceiveDir != null)
-                        pathModified = _stageReceiveDir(desired);
-                }
+                if (pathChanged && _stageReceiveDir != null)
+                    pathModified = _stageReceiveDir(desired);
             }
             catch (Exception ex)
             {
@@ -4584,8 +4756,20 @@ namespace MiHyperConnectLite
                 }
                 else if (step == 2)
                 {
-                    var f2 = new SettingsForm("", null, null, null, null, () => true, null, () => true, null, true);
-                    f2.ApplyPreviewState(@"D:\小米互联服务", "可用 214.8 GB", true, true);
+                    var f2 = new SettingsForm("", null, null, null, null, null, null, null, null, null, null, null, true);
+                    f2.ApplyPreviewState(
+                        @"D:\小米互联服务",
+                        "可用 214.8 GB",
+                        new FeatureSettingsSnapshot
+                        {
+                            ClipboardSync = true,
+                            AutoAcceptIncoming = false,
+                            ShowTransferPopup = true,
+                            AutoOpenFolderOnReceive = false,
+                            AutoStart = true,
+                            ShowTrayIcon = true
+                        },
+                        "小米用户");
                     form = f2;
                 }
                 else
@@ -5749,6 +5933,7 @@ namespace MiHyperConnectLite
         private string _lastNetworkSummary = "";
         private string _lastErrorHint = "";
         private DateTime _lastTransferFailToastUtc = DateTime.MinValue;
+        private DateTime _lastAutoOpenFolderUtc = DateTime.MinValue;
         private DateTime _lastPopupRender = DateTime.MinValue;
         private bool _popupDirty = false;
 
@@ -5793,12 +5978,15 @@ namespace MiHyperConnectLite
                 _iconsDir,
                 GetCurrentReceiveDirectory,
                 StageReceiveDirectory,
+                ApplyReceiveDirectoryAsync,
                 ShowStartPage,
                 ShowLaunchWindow,
-                () => _state.AutoStartEnabled,
-                SetAutoStartPreference,
-                () => _state.ShowTrayIcon,
-                SetShowTrayPreference);
+                LaunchOfficialHyperConnect,
+                OpenDaemonLog,
+                GetAccountChipTextForHub,
+                IsAnyAccountLoggedIn,
+                GetFeatureSnapshot,
+                HandleFeatureChanged);
             var h5 = _settingsForm.Handle;
             _settingsForm.Hide();
 
@@ -5913,9 +6101,116 @@ namespace MiHyperConnectLite
             SyncPreferenceUi();
         }
 
+        private FeatureSettingsSnapshot GetFeatureSnapshot()
+        {
+            return new FeatureSettingsSnapshot
+            {
+                ClipboardSync = _state.ClipboardSyncEnabled,
+                AutoAcceptIncoming = _state.AutoAcceptIncoming,
+                ShowTransferPopup = _state.ShowTransferPopup,
+                AutoOpenFolderOnReceive = _state.AutoOpenFolderOnReceive,
+                AutoStart = _state.AutoStartEnabled,
+                ShowTrayIcon = _state.ShowTrayIcon
+            };
+        }
+
+        private void HandleFeatureChanged(string key, bool val)
+        {
+            switch (key)
+            {
+                case "clipboard":
+                    _state.ClipboardSyncEnabled = val;
+                    StateStore.Save(_state);
+                    WriteLog("Clipboard sync preference updated: enabled=" + val);
+                    var _ = PushClipboardSettingAsync(val);
+                    break;
+                case "autoAccept":
+                    _state.AutoAcceptIncoming = val;
+                    StateStore.Save(_state);
+                    WriteLog("Auto-accept incoming preference updated: enabled=" + val);
+                    break;
+                case "showPopup":
+                    _state.ShowTransferPopup = val;
+                    StateStore.Save(_state);
+                    WriteLog("Transfer popup preference updated: enabled=" + val);
+                    if (!val) _popup.HideSilent();
+                    break;
+                case "autoOpenFolder":
+                    _state.AutoOpenFolderOnReceive = val;
+                    StateStore.Save(_state);
+                    WriteLog("Auto-open folder preference updated: enabled=" + val);
+                    break;
+                case "autoStart":
+                    SetAutoStartPreference(val);
+                    break;
+                case "showTray":
+                    SetShowTrayPreference(val);
+                    break;
+            }
+            UpdateTrayTooltip();
+            SyncPreferenceUi();
+        }
+
+        private async Task PushClipboardSettingAsync(bool enabled)
+        {
+            if (_pipeHost == null || !_pipeHost.IsConnected) return;
+            try
+            {
+                var res = await _pipeHost.CallRpcAsync("interconnect.setFeatureSetting", new Dictionary<string, object>
+                {
+                    { "key", "crossDeviceClipboardEnabled" },
+                    { "value", enabled }
+                }, 5000);
+                WriteLog("RPC setFeatureSetting(crossDeviceClipboardEnabled=" + enabled + "): " + (res != null ? new JavaScriptSerializer().Serialize(res) : "ok"));
+            }
+            catch (Exception ex)
+            {
+                WriteLog("RPC setFeatureSetting(crossDeviceClipboardEnabled) warning: " + ex.Message);
+            }
+        }
+
+        private bool IsAnyAccountLoggedIn()
+        {
+            if (_savedAccount != null && _savedAccount.IsValid) return true;
+            string n, u;
+            return HyperConnectLocator.ReadNativeAccountProfile(out n, out u) && !string.IsNullOrEmpty(n);
+        }
+
+        private string GetAccountChipTextForHub()
+        {
+            string baseName = GetAccountSummaryForLaunch();
+            if (_conflictActive) return baseName + "（已避让管家）";
+            if (_wasHyperRunning) return baseName + "（原版运行中）";
+            if (_pipeHost != null && _pipeHost.IsConnected) return baseName + "（已连接）";
+            return baseName + "（连接中...）";
+        }
+
+        private void OpenDaemonLog()
+        {
+            try
+            {
+                if (File.Exists(_daemonLogFile))
+                {
+                    Process.Start("notepad.exe", "\"" + _daemonLogFile + "\"");
+                }
+                else
+                {
+                    string dir = Path.GetDirectoryName(_daemonLogFile);
+                    if (!string.IsNullOrEmpty(dir))
+                    {
+                        Directory.CreateDirectory(dir);
+                        Process.Start("explorer.exe", "\"" + dir + "\"");
+                    }
+                    if (_trayIcon != null)
+                        _trayIcon.ShowBalloonTip(2500, Program.AppTitle, "暂无日志文件，已打开日志目录。", ToolTipIcon.Info);
+                }
+            }
+            catch { }
+        }
+
         private void SyncPreferenceUi()
         {
-            try { if (_settingsForm != null && !_settingsForm.IsDisposed) _settingsForm.SyncPreferenceChecks(_state.AutoStartEnabled, _state.ShowTrayIcon); } catch { }
+            try { if (_settingsForm != null && !_settingsForm.IsDisposed) { _settingsForm.SyncFeatures(GetFeatureSnapshot()); if (_settingsForm.Visible) _settingsForm.RefreshAccountBar(); } } catch { }
             try { if (_launchForm != null && !_launchForm.IsDisposed && _launchForm.Visible) _launchForm.RefreshSummary(); } catch { }
         }
 
@@ -5933,6 +6228,14 @@ namespace MiHyperConnectLite
             try { if (_loginForm != null && _loginForm.Visible) _loginForm.Hide(); } catch { }
             try { if (_launchForm != null && _launchForm.Visible) _launchForm.Hide(); } catch { }
             _settingsForm.ShowStage(banner);
+        }
+
+        private void ShowFeatureHub(string banner)
+        {
+            if (_exiting) return;
+            try { if (_loginForm != null && _loginForm.Visible) _loginForm.Hide(); } catch { }
+            try { if (_launchForm != null && _launchForm.Visible) _launchForm.Hide(); } catch { }
+            _settingsForm.ShowFeatureHub(banner);
         }
 
         private void ShowLaunchWindow(bool pathModified)
@@ -6028,7 +6331,7 @@ namespace MiHyperConnectLite
                 await _pipeHost.CallRpcAsync("interconnect.setFeatureSetting", new Dictionary<string, object>
                 {
                     { "key", "crossDeviceClipboardEnabled" },
-                    { "value", true }
+                    { "value", _state.ClipboardSyncEnabled }
                 }, 5000);
             }
             catch { }
@@ -6104,47 +6407,27 @@ namespace MiHyperConnectLite
             menu.BackColor = Color.FromArgb(252, 253, 255);
             menu.ForeColor = Color.FromArgb(28, 32, 38);
 
-            var mAccount = new ToolStripMenuItem("1. 账号登录...");
+            var mSettings = new ToolStripMenuItem("功能与设置...");
+            mSettings.Font = new Font(menu.Font, FontStyle.Bold);
+            mSettings.Click += (s, e) => ShowFeatureHub("");
+
+            var mAccount = new ToolStripMenuItem("账号与登录...");
             mAccount.Click += (s, e) => ShowStartPage();
 
-            var mSettings = new ToolStripMenuItem("2. 偏好设置...");
-            mSettings.Click += (s, e) => ShowSettingsWindow("");
-
-            var mLaunch = new ToolStripMenuItem("3. 启动运行状态...");
+            var mLaunch = new ToolStripMenuItem("启动运行状态...");
             mLaunch.Click += (s, e) => ShowLaunchWindow(false);
 
             var mOfficial = new ToolStripMenuItem("打开原版小米互联服务");
             mOfficial.Click += (s, e) => LaunchOfficialHyperConnect();
 
             var mLog = new ToolStripMenuItem("查看运行日志");
-            mLog.Click += (s, e) =>
-            {
-                try
-                {
-                    if (File.Exists(_daemonLogFile))
-                    {
-                        Process.Start("notepad.exe", "\"" + _daemonLogFile + "\"");
-                    }
-                    else
-                    {
-                        string dir = Path.GetDirectoryName(_daemonLogFile);
-                        if (!string.IsNullOrEmpty(dir))
-                        {
-                            Directory.CreateDirectory(dir);
-                            Process.Start("explorer.exe", "\"" + dir + "\"");
-                        }
-                        if (_trayIcon != null)
-                            _trayIcon.ShowBalloonTip(2500, Program.AppTitle, "暂无日志文件，已打开日志目录。", ToolTipIcon.Info);
-                    }
-                }
-                catch { }
-            };
+            mLog.Click += (s, e) => OpenDaemonLog();
 
             var mExit = new ToolStripMenuItem("退出轻量版");
             mExit.Click += (s, e) => ExitDaemon();
 
-            menu.Items.Add(mAccount);
             menu.Items.Add(mSettings);
+            menu.Items.Add(mAccount);
             menu.Items.Add(mLaunch);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(mOfficial);
@@ -6158,7 +6441,7 @@ namespace MiHyperConnectLite
                 ContextMenuStrip = menu,
                 Visible = _state.ShowTrayIcon
             };
-            ni.DoubleClick += (s, e) => ShowStartPage();
+            ni.DoubleClick += (s, e) => ShowFeatureHub("");
             return ni;
         }
 
@@ -6461,7 +6744,14 @@ namespace MiHyperConnectLite
                         {
                             continue;
                         }
-                        _uiCtx.Post(_ => { if (!_exiting) ShowStartPage(); }, null);
+                        _uiCtx.Post(_ =>
+                        {
+                            if (_exiting) return;
+                            if (_state.PrivacyAcceptedInLite || _state.FirstRunPrompted)
+                                ShowFeatureHub("");
+                            else
+                                ShowStartPage();
+                        }, null);
                     }
                 });
                 lock (_bgTasks) _bgTasks.Add(loginTask);
@@ -6800,21 +7090,9 @@ namespace MiHyperConnectLite
                     await SyncSavedAccountToPipeAsync();
                 }
 
-                // 3. 开启跨设备剪贴板同步
+                // 3. 同步跨设备剪贴板开关偏好
                 if (_exiting || myGen != _pipeConnGen || !_pipeHost.IsConnected) return;
-                try
-                {
-                    var clipRes = await _pipeHost.CallRpcAsync("interconnect.setFeatureSetting", new Dictionary<string, object>
-                    {
-                        { "key", "crossDeviceClipboardEnabled" },
-                        { "value", true }
-                    }, 5000);
-                    WriteLog("Cross-device clipboard sync ensured enabled: " + (clipRes != null ? new JavaScriptSerializer().Serialize(clipRes) : "ok"));
-                }
-                catch (Exception ex)
-                {
-                    WriteLog("RPC setFeatureSetting(crossDeviceClipboardEnabled) warning: " + ex.Message);
-                }
+                await PushClipboardSettingAsync(_state.ClipboardSyncEnabled);
 
                 // 4. 同步自定义接收目录（若已配置），并缓存原生接收目录（兼容 settings 嵌套结构）
                 if (_exiting || myGen != _pipeConnGen || !_pipeHost.IsConnected) return;
@@ -6992,12 +7270,12 @@ namespace MiHyperConnectLite
                 await _pipeHost.CallRpcAsync("interconnect.setFeatureSetting", new Dictionary<string, object>
                 {
                     { "key", "crossDeviceClipboardEnabled" },
-                    { "value", true }
+                    { "value", _state.ClipboardSyncEnabled }
                 }, 5000);
             }
             catch { }
 
-            return "底层互传与剪贴板引擎已启用。";
+            return "底层互传引擎已启用。";
         }
 
         private static void EnrichAccountFromNativeLog(AccountInfo info)
@@ -7397,6 +7675,26 @@ namespace MiHyperConnectLite
                     if (st == "completed")
                     {
                         _lastErrorHint = "";
+                        if (_state.AutoOpenFolderOnReceive && string.Equals(item.Direction, "receive", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if ((now - _lastAutoOpenFolderUtc).TotalSeconds >= 2.5)
+                            {
+                                _lastAutoOpenFolderUtc = now;
+                                try
+                                {
+                                    string openDir = "";
+                                    if (!string.IsNullOrEmpty(item.DstPath))
+                                    {
+                                        string d = Path.GetDirectoryName(item.DstPath);
+                                        if (!string.IsNullOrEmpty(d) && Directory.Exists(d)) openDir = d;
+                                    }
+                                    if (string.IsNullOrEmpty(openDir)) openDir = GetCurrentReceiveDirectory();
+                                    if (!Directory.Exists(openDir)) Directory.CreateDirectory(openDir);
+                                    Process.Start("explorer.exe", "\"" + openDir + "\"");
+                                }
+                                catch { }
+                            }
+                        }
                     }
                     else if (st == "failed")
                     {
@@ -7493,6 +7791,13 @@ namespace MiHyperConnectLite
                 if (p.ContainsKey("totalSize") && p["totalSize"] != null) tot = ValueHelper.ToInt64(p["totalSize"], 0);
                 if (p.ContainsKey("fileCount") && p["fileCount"] != null) cnt = ValueHelper.ToInt32(p["fileCount"], 1);
 
+                if (_state.AutoAcceptIncoming)
+                {
+                    WriteLog("Auto-accepted incoming transfer: opId=" + opId);
+                    HandleTransferRespond(opId, true);
+                    return;
+                }
+
                 _confirmForm.ShowRequest(new IncomingTransferRequest
                 {
                     OperationId = opId,
@@ -7576,6 +7881,11 @@ namespace MiHyperConnectLite
         {
             _popupDirty = false;
             _lastPopupRender = DateTime.UtcNow;
+            if (!_state.ShowTransferPopup)
+            {
+                _popup.HideSilent();
+                return;
+            }
             var list = _transfers.Values.OrderByDescending(x => x.LastUpdate).ToList();
             _popup.RenderItems(list);
         }
