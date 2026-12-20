@@ -501,25 +501,35 @@ pub fn run_diagnostics(config: &AppConfig) -> DiagnosticReport {
                 let is_tun = (a == 198 && (b == 18 || b == 19))
                     || lower.contains("clash")
                     || lower.contains("mihomo")
-                    || lower.contains("wintun");
+                    || lower.contains("wintun")
+                    || lower.contains("sing-box")
+                    || lower.contains("singbox")
+                    || lower.contains("flclash")
+                    || lower.contains("nekoray")
+                    || lower.contains("verge")
+                    || lower == "meta"
+                    || lower.starts_with("meta ")
+                    || lower.contains("vpn");
                 is_tun.then(|| format!("{} ({})", iface.name, v4.ip))
             })
             .collect();
         if !suspects.is_empty() {
-            extra_issues.push(DiagnosticIssue {
-                severity: Severity::Warn,
-                title: "检测到代理 / 虚拟 TUN 网卡".into(),
-                count: suspects.len(),
-                evidence: suspects.join(", "),
-                cause: "程序已自动过滤 TUN 网卡，但系统级全局代理仍可能拦截局域网直连流量。".into(),
-                suggestion: "请在代理软件中开启「绕过局域网 (192.168.0.0/16)」，或排查时临时关闭 TUN 模式。".into(),
-            });
+            env_notes.push(format!(
+                "已检测到代理 / 虚拟 TUN 网卡（已自动启用物理网卡 IP_UNICAST_IF 绕过）：{}",
+                suspects.join(", ")
+            ));
         }
     }
 
-    // 3. Windows-only checks: leftover official services + scoped firewall rule existence.
+    // 3. Windows-only checks: leftover official services + firewall rule + Explorer shell menus.
     #[cfg(target_os = "windows")]
     {
+        let (ctx_ok, sendto_ok) = crate::shell_menu::registration_status();
+        env_notes.push(format!(
+            "资源管理器入口：经典右键={} · 发送到={}",
+            if ctx_ok { "已注册" } else { "未注册" },
+            if sendto_ok { "已注册" } else { "未注册" }
+        ));
         if let Some(conflicts) = detect_official_services() {
             extra_issues.push(DiagnosticIssue {
                 severity: Severity::Error,

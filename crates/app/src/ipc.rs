@@ -27,6 +27,12 @@ struct AuthHello {
     auth: String,
     #[serde(default)]
     show_only: bool,
+    #[serde(default)]
+    open_send: bool,
+    #[serde(default)]
+    is_send_client: bool,
+    #[serde(default)]
+    append_files: Vec<PathBuf>,
 }
 
 pub fn ipc_file() -> PathBuf {
@@ -53,6 +59,8 @@ pub fn remove_endpoint() {
 pub struct DaemonSnapshot {
     pub account: Option<mi_core::AccountRecord>,
     pub devices: Vec<mi_core::discovery::DeviceEndpoint>,
+    pub connected_peers: Vec<(Ipv4Addr, u16)>,
+    pub pending_send_files: Vec<PathBuf>,
     pub session_state: String,
     pub logs: std::collections::VecDeque<String>,
 }
@@ -62,6 +70,7 @@ impl DaemonSnapshot {
         match ev {
             DaemonEvent::AccountUpdated(a) => self.account = a.clone(),
             DaemonEvent::DevicesUpdated(d) => self.devices = d.clone(),
+            DaemonEvent::ConnectedPeersUpdated(c) => self.connected_peers = c.clone(),
             DaemonEvent::SessionState(s) => self.session_state = s.clone(),
             DaemonEvent::Log(l) => {
                 self.logs.push_back(l.clone());
@@ -77,6 +86,7 @@ impl DaemonSnapshot {
         let mut out = vec![
             DaemonEvent::AccountUpdated(self.account.clone()),
             DaemonEvent::DevicesUpdated(self.devices.clone()),
+            DaemonEvent::ConnectedPeersUpdated(self.connected_peers.clone()),
         ];
         if !self.session_state.is_empty() {
             out.push(DaemonEvent::SessionState(self.session_state.clone()));
@@ -93,6 +103,7 @@ pub async fn run_server(
     bcast_tx: broadcast::Sender<DaemonEvent>,
     snapshot: std::sync::Arc<std::sync::Mutex<DaemonSnapshot>>,
     on_show_settings: impl Fn() + Send + Sync + 'static,
+    on_show_send: impl Fn(&[PathBuf]) + Send + Sync + 'static,
 ) -> Result<()> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let port = listener.local_addr()?.port();
@@ -102,6 +113,8 @@ pub async fn run_server(
         token: token.clone(),
     })?;
     let on_show = std::sync::Arc::new(on_show_settings);
+    let on_send = std::sync::Arc::new(on_show_send);
+    let send_clients = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     tracing::info!("daemon IPC listening on 127.0.0.1:{port}");
 
     loop {
@@ -115,8 +128,11 @@ pub async fn run_server(
         let token = token.clone();
         let cmd_tx = cmd_tx.clone();
         let mut rx = bcast_tx.subscribe();
+        let bcast_fwd = bcast_tx.clone();
         let snapshot = snapshot.clone();
         let on_show = on_show.clone();
+        let on_send = on_send.clone();
+        let send_clients = send_clients.clone();
         tokio::spawn(async move {
             let (read_half, mut write_half) = stream.into_split();
             let mut reader = TokioBufReader::new(read_half);
@@ -141,9 +157,37 @@ pub async fn run_server(
                 on_show();
                 return;
             }
+            if hello.open_send {
+                if !hello.append_files.is_empty() {
+                    if send_clients.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                        let mut g = snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                        for p in &hello.append_files {
+                            if !g.pending_send_files.contains(p) {
+                                g.pending_send_files.push(p.clone());
+                            }
+                        }
+                    } else {
+                        let _ = bcast_fwd.send(DaemonEvent::AppendSendFiles(hello.append_files.clone()));
+                    }
+                }
+                on_send(&hello.append_files);
+                return;
+            }
+            let _send_client_guard = if hello.is_send_client {
+                send_clients.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                Some(SendClientGuard(send_clients.clone()))
+            } else {
+                None
+            };
             let init_events = {
-                let g = snapshot.lock().unwrap_or_else(|e| e.into_inner());
-                g.events()
+                let mut g = snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                let mut evs = g.events();
+                if hello.is_send_client && !g.pending_send_files.is_empty() {
+                    evs.push(DaemonEvent::AppendSendFiles(std::mem::take(
+                        &mut g.pending_send_files,
+                    )));
+                }
+                evs
             };
             for ev in init_events {
                 if let Ok(json) = serde_json::to_string(&ev) {
@@ -205,6 +249,34 @@ pub fn ping_existing_show() -> bool {
     let hello = AuthHello {
         auth: ep.token,
         show_only: true,
+        open_send: false,
+        is_send_client: false,
+        append_files: Vec::new(),
+    };
+    if let Ok(json) = serde_json::to_string(&hello) {
+        let _ = writeln!(stream, "{json}");
+        let _ = stream.flush();
+        return true;
+    }
+    false
+}
+
+/// Forward selected files to an already-open Send Window (coalescing Explorer multi-select).
+pub fn ping_existing_send(files: &[PathBuf]) -> bool {
+    let Some(ep) = load_endpoint() else {
+        return false;
+    };
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, ep.port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(400)) else {
+        return false;
+    };
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+    let hello = AuthHello {
+        auth: ep.token,
+        show_only: false,
+        open_send: true,
+        is_send_client: false,
+        append_files: files.to_vec(),
     };
     if let Ok(json) = serde_json::to_string(&hello) {
         let _ = writeln!(stream, "{json}");
@@ -215,7 +287,7 @@ pub fn ping_existing_show() -> bool {
 }
 
 /// Connect the GUI client to a running daemon, returning a drop-in `DaemonHandle`.
-pub fn connect_client(repaint: egui::Context) -> Result<DaemonHandle> {
+pub fn connect_client(repaint: egui::Context, is_send_client: bool) -> Result<DaemonHandle> {
     let ep = load_endpoint().context("missing daemon.ipc endpoint")?;
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, ep.port));
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(600))
@@ -224,6 +296,9 @@ pub fn connect_client(repaint: egui::Context) -> Result<DaemonHandle> {
     let hello = AuthHello {
         auth: ep.token,
         show_only: false,
+        open_send: false,
+        is_send_client,
+        append_files: Vec::new(),
     };
     writeln!(stream, "{}", serde_json::to_string(&hello)?)?;
     stream.flush()?;
@@ -304,14 +379,50 @@ pub fn spawn_settings_window() {
     let _ = cmd.spawn();
 }
 
-pub fn ensure_daemon_and_connect(repaint: egui::Context) -> Result<DaemonHandle> {
-    if let Ok(h) = connect_client(repaint.clone()) {
+pub fn spawn_send_window(files: &[PathBuf]) {
+    if crate::win32_window::focus_existing_window_by_title("发送文件 · 小米互联轻量版") {
+        if !files.is_empty() {
+            let _ = ping_existing_send(files);
+        }
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--send-ui");
+    for f in files {
+        cmd.arg(f);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0000_0200);
+    }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let _ = cmd.spawn();
+}
+
+struct SendClientGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+impl Drop for SendClientGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+pub fn ensure_daemon_and_connect(
+    repaint: egui::Context,
+    is_send_client: bool,
+) -> Result<DaemonHandle> {
+    if let Ok(h) = connect_client(repaint.clone(), is_send_client) {
         return Ok(h);
     }
     spawn_daemon_detached()?;
     for _ in 0..30 {
         std::thread::sleep(Duration::from_millis(80));
-        if let Ok(h) = connect_client(repaint.clone()) {
+        if let Ok(h) = connect_client(repaint.clone(), is_send_client) {
             return Ok(h);
         }
     }

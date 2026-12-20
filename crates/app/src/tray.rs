@@ -10,6 +10,7 @@ use tray_icon::{
 };
 
 pub enum TrayAction {
+    ShowSend,
     ShowHub,
     Quit,
 }
@@ -22,10 +23,13 @@ pub struct AppTray {
 impl AppTray {
     pub fn new(wake: Arc<dyn Fn() + Send + Sync>) -> Result<Self> {
         let menu = Menu::new();
+        let send_item = MenuItem::new("发送文件...", true, None);
         let open_item = MenuItem::new("功能与设置...", true, None);
         let quit_item = MenuItem::new("退出小米互联轻量版", true, None);
+        let send_id = send_item.id().clone();
         let open_id = open_item.id().clone();
         let quit_id = quit_item.id().clone();
+        menu.append(&send_item)?;
         menu.append(&open_item)?;
         menu.append(&quit_item)?;
 
@@ -33,7 +37,10 @@ impl AppTray {
         let tx_menu = tx.clone();
         let wake_menu = wake.clone();
         MenuEvent::set_event_handler(Some(move |event: tray_icon::menu::MenuEvent| {
-            if event.id == open_id {
+            if event.id == send_id {
+                let _ = tx_menu.send(TrayAction::ShowSend);
+                wake_menu();
+            } else if event.id == open_id {
                 let _ = tx_menu.send(TrayAction::ShowHub);
                 wake_menu();
             } else if event.id == quit_id {
@@ -78,6 +85,7 @@ impl AppTray {
 pub fn run_daemon_tray_loop(
     initial_show: bool,
     show_rx: mpsc::Receiver<bool>,
+    on_show_send: impl Fn() + Send + 'static,
     on_show_hub: impl Fn() + Send + 'static,
     on_quit: impl Fn() + Send + 'static,
 ) {
@@ -145,6 +153,7 @@ pub fn run_daemon_tray_loop(
         if let Some(t) = &tray {
             while let Some(action) = t.poll_action() {
                 match action {
+                    TrayAction::ShowSend => on_show_send(),
                     TrayAction::ShowHub => on_show_hub(),
                     TrayAction::Quit => {
                         on_quit();
@@ -164,6 +173,7 @@ pub fn run_daemon_tray_loop(
 pub fn run_daemon_tray_loop(
     initial_show: bool,
     show_rx: mpsc::Receiver<bool>,
+    on_show_send: impl Fn() + Send + 'static,
     on_show_hub: impl Fn() + Send + 'static,
     on_quit: impl Fn() + Send + 'static,
 ) {
@@ -184,6 +194,7 @@ pub fn run_daemon_tray_loop(
         if let Some(t) = &tray {
             while let Some(action) = t.poll_action() {
                 match action {
+                    TrayAction::ShowSend => on_show_send(),
                     TrayAction::ShowHub => on_show_hub(),
                     TrayAction::Quit => {
                         on_quit();

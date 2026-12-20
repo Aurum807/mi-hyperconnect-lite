@@ -185,24 +185,33 @@ impl PhysicalActor {
             reply: None,
             quick_request,
         });
+        let reply_trust = if trust != 0 {
+            trust
+        } else {
+            crate::session::TRUST_PAIR
+        };
+        let reply_timeout = if timeout_ms != 0 { timeout_ms } else { 10000 };
         let response = LogicalFrame {
             local: connection.local,
             remote: connection.remote,
             full,
             encrypted: false,
             body: LogicalBody::Sync(LogicalSync {
-                timeout_ms: Some(10000),
-                trust: Some(if trust != 0 {
-                    trust
-                } else {
-                    crate::session::TRUST_PAIR
-                }),
+                timeout_ms: Some(reply_timeout),
+                trust: Some(reply_trust),
                 service: Some(connection.service.clone()),
                 uid_feature: Some(uid_feature(&self.session.account().uid)),
                 key_index: None,
                 cache: None,
             }),
         };
+        tracing::info!(
+            target: "session",
+            "[session] outbound LogicalSync reply full={full} local={} remote={} service={} trust={reply_trust} timeout_ms={reply_timeout}",
+            connection.local,
+            connection.remote,
+            connection.service
+        );
         self.queue_on(physical_id, &response.encode())?;
         self.connections.insert(full, connection);
         if self.connections[&full].service == NETWORKING
@@ -435,6 +444,13 @@ impl PhysicalActor {
             )?;
         }
         if let Some(reply) = connection.auth.handle(exchange_payload)? {
+            tracing::debug!(
+                target: "auth",
+                "[auth] reply full={full} service={} exch_kind={:?} reply_bytes={}",
+                connection.service,
+                exchange.kind,
+                reply.len()
+            );
             self.send_inner(
                 connection,
                 &LogicalBody::Auth(AuthExchange {

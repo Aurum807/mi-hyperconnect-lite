@@ -134,7 +134,7 @@ impl Link for ClosedLink {
 pub(crate) async fn open_lan(
     endpoint: &crate::discovery::DeviceEndpoint,
 ) -> Result<super::lan::LanLink> {
-    let socket = tokio::net::UdpSocket::bind((endpoint.local_ip, 0)).await?;
+    let socket = super::net_bypass::bind_udp_to_local(endpoint.local_ip).await?;
     socket.connect((endpoint.ip, endpoint.port)).await?;
     super::lan::LanLink::new(super::lan::PhysicalIo {
         socket: std::sync::Arc::new(socket),

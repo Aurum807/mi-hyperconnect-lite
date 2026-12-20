@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context, bail, ensure};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpSocket, TcpStream},
+    net::TcpStream,
     sync::broadcast,
     time::Instant,
 };
@@ -300,10 +300,7 @@ impl Control {
             result = tokio::time::timeout(SETUP_TIMEOUT, async {
                 let mut sockets = Vec::with_capacity(lanes.into());
                 for _ in 0..lanes {
-                    let socket = TcpSocket::new_v4()?;
-                    let _ = socket.set_send_buffer_size(1024 * 1024);
-                    let _ = socket.set_recv_buffer_size(1024 * 1024);
-                    socket.bind(SocketAddr::from((local, 0)))?;
+                    let socket = crate::transport::net_bypass::bind_tcp_to_local(local)?;
                     let stream = socket.connect(SocketAddr::from((peer, port))).await?;
                     stream.set_nodelay(true)?;
                     sockets.push(stream);

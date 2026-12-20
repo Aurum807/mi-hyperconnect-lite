@@ -88,3 +88,7 @@ pub fn acquire_daemon() -> Option<InstanceGuard> {
 pub fn acquire_settings() -> Option<InstanceGuard> {
     imp::try_acquire("Local\\MiHyperConnectLite_SettingsMutex")
 }
+
+pub fn acquire_send() -> Option<InstanceGuard> {
+    imp::try_acquire("Local\\MiHyperConnectLite_SendMutex")
+}

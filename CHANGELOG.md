@@ -1,5 +1,33 @@
 # Changelog
 
+## v2.2.0 (2026-12-20)
+
+**多设备同时在线 · 代理/TUN 物理网卡直连绕过 · 独立发送文件窗口 · 资源管理器右键与「发送到」菜单**
+
+### 新增功能
+- **多设备同时在线会话池**：将后台单设备 `active_session` 重构为多设备并行会话池（`BTreeMap<(Ipv4Addr, u16), ConnectedPeer>`），局域网内的手机、平板等多台小米设备可同时建立 Lyra 会话并同时在设备互传列表中看到电脑，解决“连了手机就看不到平板”的问题。
+- **集中式跨设备剪贴板广播与中继**：改为单一系统剪贴板监听器（`GetClipboardSequenceNumber()`），电脑复制后自动广播至全部已连接设备；来自任意一台设备的文本/图片剪贴板会同步到电脑并无回声中继至其他在线设备（附带文本与图片哈希去重防抖）。
+- **独立浅色「发送文件」窗口（`--send-ui`）**：支持拖拽文件/文件夹、多文件添加、文件夹递归展开（最多 500 个常规文件，跳过符号链接）、自绘手机/平板/电脑矢量图标、实时「已连接 / 已发现」状态徽章、发送进度条与失败一键解析日志。同时加入系统托盘右键菜单首项「发送文件...」以及设置页底栏入口。
+- **Windows 资源管理器右键菜单与「发送到」自动集成**：
+  - 第一层「发送到」：`%APPDATA%\Microsoft\Windows\SendTo\小米互联发送.lnk`（支持多选一次传入全部文件）。
+  - 第二层经典菜单（「显示更多选项」）：`HKCU\Software\Classes\*\shell\MiHyperConnectLiteSend` 与 `Directory\shell\MiHyperConnectLiteSend`（标题「用小米互联发送」，使用纯 Win32 `advapi32` API 注册避免 `*` 通配符展开），并通过 IPC `pending_send_files` 队列把多选启动合并到同一个发送窗口，避免丢文件或弹多个窗口。
+  - 在设置页「系统开关」卡片新增「右键菜单与「发送到」入口」开关（默认开启），并同步更新 `一键卸载还原.bat` 自动清理全部注册表项与快捷方式。
+- **代理 / TUN 物理网卡直连绕过（`transport/net_bypass.rs`）**：
+  - 在 Windows 上通过 `GetIpAddrTable` / `GetIfEntry` 精确识别并排除 TUN/PPP/环回/虚拟网卡（即使网卡被重命名），并在所有 LAN UDP/KCP 与 MiExpress TCP 出站套接字上设置 `IP_UNICAST_IF`（网络字节序），将局域网互传流量强制固定到物理网卡，开着 Clash / Mihomo / sing-box 等代理或 TUN 模式时也可直接走物理网卡直连（无需关闭系统代理）。
+  - 扩展虚拟/代理网卡名称黑名单（`meta`、`sing-box`、`flclash`、`nekoray`、`verge`、`shadowsocks`、`surge`、`hiddify`、`vpn` 等），并将 RFC 2544 `198.18.0.0/15` 透明代理源 IP 纳入 AES-128-GCM 鉴权后的 MiExpress 入站白名单。
+  - 添加 Windows `MIB_IPADDRROW`（24 B）与 `MIB_IFROW`（860 B）ABI 尺寸单元测试，并实机校验 `GetIpAddrTable` / `GetIfEntry` 返回值。
+
+### 修复与优化
+- **修复日志缓冲导致启动与短命令日志延迟落盘**：初始化 `last_flush` 并在 `INFO`/`WARN`/`ERROR` 行后立即刷新 `BufWriter`，确保 `daemon.log` 与设置页「解析日志」即时可见。
+- **增强 `36018` / `LogicalSync` / `CertificateAuth` 可观测性**：入站 `LogicalSync` 回显对端 `timeout_ms` 与 `trust`，补充非敏感元数据日志，并在 `diagnostics.rs` 新增资源管理器入口状态与 `IP_UNICAST_IF` 物理网卡绕过提示。
+- **桌面端打包增强**：新增 `发送文件.bat` 快捷启动脚本，优化 `WIN_H_SETTINGS` / `WIN_H_SEND` 留白与 `--preview-step 5` 发送窗口演示模式。
+
+### 验证说明
+- `cargo test --workspace`：**38/38 通过**（`mi-core`: 21，`mi-hyperconnect`: 6，`mi-proto`: 11）。
+- 实机验证（Windows 11 x64，125% DPI）：`--daemon` 空载常驻 **`20.18 MB` WS / `2.67 MB` Private WS / `3.54 MB` Commit / `0.00%` Avg CPU**（10 秒采样）。
+
+---
+
 ## v2.1.0 (2026-12-20)
 
 **纯 Rust 原生跨平台版 · 零原厂依赖 · 清晰高 DPI 悬浮窗 · 内置日志诊断**

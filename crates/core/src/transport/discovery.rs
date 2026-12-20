@@ -71,6 +71,23 @@ fn is_excluded_lan_interface_name(name: &str) -> bool {
         || lower.contains("hyper-v")
         || lower.contains("npcap")
         || lower.contains("bluetooth")
+        || lower.contains("sing-box")
+        || lower.contains("singbox")
+        || lower.contains("flclash")
+        || lower.contains("nekoray")
+        || lower.contains("verge")
+        || lower.contains("shadowsocks")
+        || lower.contains("surge")
+        || lower.contains("hiddify")
+        || lower.contains("openvpn")
+        || lower.contains("anyconnect")
+        || lower.contains("outline")
+        || lower.contains("mullvad")
+        || lower.contains("proton")
+        || lower.contains("warp")
+        || lower == "meta"
+        || lower.starts_with("meta ")
+        || lower.contains("vpn")
 }
 
 fn is_usable_lan_ipv4(ip: Ipv4Addr) -> bool {
@@ -137,7 +154,11 @@ fn filter_lan_candidates(
 ) -> Vec<(String, Ipv4Addr, Ipv4Addr)> {
     let mut candidates: Vec<_> = raw
         .into_iter()
-        .filter(|(name, ip, _)| is_usable_lan_ipv4(*ip) && is_interface_usable_in(name, net_root))
+        .filter(|(name, ip, _)| {
+            is_usable_lan_ipv4(*ip)
+                && is_interface_usable_in(name, net_root)
+                && !crate::transport::net_bypass::is_tunnel_or_virtual_adapter_ip(*ip)
+        })
         .collect();
     // Physical hardware NICs (sysfs `device` symlink present) always sort before virtual Ethernet.
     candidates.sort_by(|a, b| {

@@ -18,7 +18,7 @@ use crate::{
 };
 use anyhow::{Context, ensure};
 use std::time::Duration;
-use tokio::{net::UdpSocket, sync::oneshot};
+use tokio::sync::oneshot;
 
 impl PhysicalActor {
     pub(super) fn start_logical(
@@ -294,7 +294,7 @@ impl PhysicalActor {
         c.trans_key = key.to_vec();
         ensure!(c.trans_key.len() == 32, "invalid PeerPort key length");
         let (local_ip, _) = self.route_for(c.physical);
-        let socket = UdpSocket::bind((local_ip, 0)).await?;
+        let socket = crate::transport::net_bypass::bind_udp_to_local(local_ip).await?;
         let port = socket.local_addr()?.port();
         let channel = self.spawn_media(c, socket, None, c.sdk_id, true)?;
         if c.service == crate::protocol::service::CAMERA_METADATA {

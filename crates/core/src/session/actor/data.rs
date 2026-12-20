@@ -14,7 +14,6 @@ use crate::{
 use anyhow::ensure;
 use prost::Message as _;
 use std::net::SocketAddr;
-use tokio::net::UdpSocket;
 
 impl PhysicalActor {
     pub(super) async fn receive_data(&mut self, frame: DataFrame, physical_id: u8) -> Result<()> {
@@ -247,7 +246,7 @@ impl PhysicalActor {
                         );
                     } else {
                         let (local_ip, peer_ip) = self.route_for(c.physical);
-                        match UdpSocket::bind((local_ip, 0))
+                        match crate::transport::net_bypass::bind_udp_to_local(local_ip)
                             .await
                             .map_err(anyhow::Error::from)
                             .and_then(|socket| {
@@ -325,7 +324,7 @@ impl PhysicalActor {
                         return;
                     }
                     let (local_ip, peer_ip) = self.route_for(c.physical);
-                    match UdpSocket::bind((local_ip, 0))
+                    match crate::transport::net_bypass::bind_udp_to_local(local_ip)
                         .await
                         .map_err(anyhow::Error::from)
                         .and_then(|socket| {

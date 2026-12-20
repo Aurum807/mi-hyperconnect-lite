@@ -6,6 +6,7 @@ mod diagnostics;
 mod icon;
 mod ipc;
 mod popup_win32;
+mod shell_menu;
 mod single_instance;
 mod tray;
 mod ui;
@@ -21,7 +22,7 @@ use ui::{MiApp, Screen};
 #[derive(Parser, Debug)]
 #[command(name = "mi-hyperconnect", version, about = "Mi HyperConnect Lite (Rust Edition)")]
 struct Cli {
-    /// Run lightweight background host (daemon + tray + native popups, ~16 MB RAM).
+    /// Run lightweight background host (daemon + tray + native popups, ~22 MB RAM).
     #[arg(long)]
     daemon: bool,
 
@@ -29,15 +30,19 @@ struct Cli {
     #[arg(long)]
     settings: bool,
 
+    /// Open the Light-Mode Send Files window, optionally preloaded with files/folders.
+    #[arg(long, num_args = 0..)]
+    send_ui: Option<Vec<PathBuf>>,
+
     /// Print status, active account, and discovered LAN Xiaomi devices.
     #[arg(long)]
     status: bool,
 
-    /// Send one or more files directly to the first discovered Xiaomi device.
+    /// Send one or more files directly to the first discovered Xiaomi device (headless CLI).
     #[arg(long, num_args = 1..)]
     send: Vec<PathBuf>,
 
-    /// Open directly on step 1, 2, or 3 with synthetic demo preview data.
+    /// Open directly on step 1..5 with synthetic demo preview data.
     #[arg(long)]
     preview_step: Option<u8>,
 }
@@ -61,6 +66,7 @@ fn main() -> Result<()> {
             println!("Receive dir : {}", config.receive_dir.display());
             println!("Clipboard   : {}", config.clipboard_sync_enabled);
             println!("Clip Popup  : {}", config.show_clipboard_popup);
+            println!("Shell Menu  : {}", config.show_shell_menu);
             println!(
                 "Account     : {}",
                 active
@@ -80,8 +86,9 @@ fn main() -> Result<()> {
 
     if !cli.send.is_empty() {
         let rt = tokio::runtime::Runtime::new()?;
-        let files = cli.send;
+        let files = daemon::expand_send_paths(cli.send);
         rt.block_on(async move {
+            anyhow::ensure!(!files.is_empty(), "未找到可发送的常规文件");
             let store = AccountStore::default_store();
             let Some((_, account)) = store.load_active().await? else {
                 anyhow::bail!("请先登录小米账号（运行 GUI 完成扫码登录）");
@@ -109,9 +116,25 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    // Keep Explorer classic context menu + SendTo shortcut synced to the current exe path.
+    if cli.preview_step.is_none() {
+        shell_menu::ensure_registered(config.show_shell_menu);
+    }
+
     if cli.daemon {
         run_daemon_host(config);
         return Ok(());
+    }
+
+    // Dedicated Send Files window (Explorer right-click / SendTo / tray).
+    if let Some(files) = cli.send_ui {
+        let Some(_send_guard) = single_instance::acquire_send() else {
+            // Coalesce multi-select Explorer invocations into the single open Send Window.
+            let _ = win32_window::focus_existing_window_by_title("发送文件 · 小米互联轻量版");
+            let _ = ipc::ping_existing_send(&files);
+            return Ok(());
+        };
+        return open_gui(config, Screen::SendFiles, None, files, _send_guard);
     }
 
     // Normal launch / --settings: single settings window instance.
@@ -126,16 +149,25 @@ fn main() -> Result<()> {
         } else {
             Screen::Login
         };
-        open_gui(config, initial_screen, None, _settings_guard)
+        open_gui(config, initial_screen, None, Vec::new(), _settings_guard)
     } else {
         let initial_screen = match cli.preview_step {
             Some(1) => Screen::Login,
             Some(2) | Some(4) => Screen::Settings,
             Some(3) => Screen::Launch,
+            Some(5) => Screen::SendFiles,
             _ => Screen::Settings,
         };
         let dummy = single_instance::acquire_settings();
-        open_gui(config, initial_screen, cli.preview_step, dummy)
+        let demo_files = if cli.preview_step == Some(5) {
+            vec![
+                PathBuf::from("报告文档.pdf"),
+                PathBuf::from("照片合影.jpg"),
+            ]
+        } else {
+            Vec::new()
+        };
+        open_gui(config, initial_screen, cli.preview_step, demo_files, dummy)
     }
 }
 
@@ -143,37 +175,51 @@ fn open_gui(
     config: AppConfig,
     initial_screen: Screen,
     preview_step: Option<u8>,
+    initial_send_files: Vec<PathBuf>,
     _guard: impl Send + 'static,
 ) -> Result<()> {
+    let title = if initial_screen == Screen::SendFiles {
+        "发送文件 · 小米互联轻量版"
+    } else {
+        "小米互联轻量版"
+    };
     let (rgba, iw, ih) = icon::build_brand_rgba(64);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([ui::WIN_W, initial_screen.window_height()])
             .with_resizable(false)
             .with_decorations(false)
+            .with_drag_and_drop(true)
             .with_icon(egui::IconData {
                 rgba,
                 width: iw,
                 height: ih,
             })
-            .with_title("小米互联轻量版"),
+            .with_title(title),
         ..Default::default()
     };
 
     eframe::run_native(
-        "小米互联轻量版",
+        title,
         options,
-        Box::new(move |cc| Ok(Box::new(MiApp::new(cc, config, initial_screen, preview_step)))),
+        Box::new(move |cc| {
+            Ok(Box::new(MiApp::new(
+                cc,
+                config,
+                initial_screen,
+                preview_step,
+                initial_send_files,
+            )))
+        }),
     )
     .map_err(|e| anyhow::anyhow!("eframe error: {e}"))?;
     Ok(())
 }
 
-/// True lightweight background host (~15-18 MB RAM forever):
-/// single-instance mutex + Tokio daemon + IPC server + Win32 tray (double-click!) + rounded popups.
+/// True lightweight background host (~22 MB RAM):
+/// single-instance mutex + multi-device Tokio daemon + IPC server + Win32 tray + crisp rounded popups.
 fn run_daemon_host(config: AppConfig) {
     let Some(_daemon_guard) = single_instance::acquire_daemon() else {
-        // Another daemon already owns the mutex; exit cleanly (fixes AUDIT 3.1).
         tracing::info!("daemon already running; exiting duplicate instance");
         return;
     };
@@ -247,9 +293,17 @@ fn run_daemon_host(config: AppConfig) {
                         let _ = inner_tx.send(cmd).await;
                     }
                 });
-                let _ = ipc::run_server(ipc_server_tx, ipc_bcast_srv, snap_srv, || {
-                    ipc::spawn_settings_window();
-                })
+                let _ = ipc::run_server(
+                    ipc_server_tx,
+                    ipc_bcast_srv,
+                    snap_srv,
+                    || {
+                        ipc::spawn_settings_window();
+                    },
+                    |files| {
+                        ipc::spawn_send_window(files);
+                    },
+                )
                 .await;
                 fwd.abort();
             });
@@ -262,6 +316,9 @@ fn run_daemon_host(config: AppConfig) {
     tray::run_daemon_tray_loop(
         initial_show_tray,
         tray_vis_rx,
+        || {
+            ipc::spawn_send_window(&[]);
+        },
         || {
             ipc::spawn_settings_window();
         },

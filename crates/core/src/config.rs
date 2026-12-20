@@ -14,6 +14,7 @@ pub struct AppConfig {
     pub show_transfer_popup: bool,
     pub show_clipboard_popup: bool,
     pub auto_open_folder_on_receive: bool,
+    pub show_shell_menu: bool,
     pub setup_completed: bool,
     pub device_name: String,
 }
@@ -38,6 +39,7 @@ impl Default for AppConfig {
             show_transfer_popup: true,
             show_clipboard_popup: true,
             auto_open_folder_on_receive: false,
+            show_shell_menu: true,
             setup_completed: false,
             device_name: host,
         }

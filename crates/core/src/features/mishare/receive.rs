@@ -407,7 +407,8 @@ impl ReceiveLanes {
                     .any(|peer| IpAddr::V4(*peer) == remote.ip());
                 let local_proxy = local_proxies
                     .iter()
-                    .any(|addr| IpAddr::V4(*addr) == remote.ip());
+                    .any(|addr| IpAddr::V4(*addr) == remote.ip())
+                    || matches!(remote.ip(), IpAddr::V4(v4) if crate::transport::net_bypass::is_fake_ip_proxy(v4));
                 if !direct_peer && !local_proxy {
                     tracing::warn!(
                         "[mishare receive] ignoring unexpected MiExpress TCP peer: remote={remote} expected={allowed_peers:?}"

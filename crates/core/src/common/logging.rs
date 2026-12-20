@@ -32,7 +32,9 @@ impl RotatingState {
             backup,
             writer: Some(BufWriter::with_capacity(8 * 1024, file)),
             written: actual_len,
-            last_flush: Instant::now(),
+            last_flush: Instant::now()
+                .checked_sub(FLUSH_INTERVAL)
+                .unwrap_or_else(Instant::now),
         })
     }
 
@@ -61,7 +63,7 @@ struct FileGuard<'a>(&'a Mutex<RotatingState>);
 impl Write for FileGuard<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let should_flush = buf.windows(5).any(|w| w == b"ERROR" || w == b"WARN ");
+        let should_flush = buf.windows(5).any(|w| w == b"ERROR" || w == b"WARN " || w == b"INFO ");
         let buf_len = if let Some(w) = st.writer.as_mut() {
             let _ = w.write_all(buf);
             Some(w.buffer().len())
