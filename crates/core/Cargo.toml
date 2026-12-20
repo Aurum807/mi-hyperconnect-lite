@@ -1,0 +1,46 @@
+[package]
+name = "mi-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Cross-platform Xiaomi HyperConnect / Lyra LAN core (account, auth, session, MiShare, clipboard)"
+
+[dependencies]
+mi-proto.workspace = true
+
+anyhow.workspace = true
+aes-gcm.workspace = true
+base64.workspace = true
+bytes.workspace = true
+der.workspace = true
+directories.workspace = true
+ecdsa.workspace = true
+flate2.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+hkdf.workspace = true
+if-addrs.workspace = true
+image.workspace = true
+mdns-sd.workspace = true
+mime_guess.workspace = true
+p256.workspace = true
+pkcs8.workspace = true
+prost.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+signature.workspace = true
+spki.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+x509-cert.workspace = true
+
+[build-dependencies]
+cc = "1"
