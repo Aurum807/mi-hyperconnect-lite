@@ -8,9 +8,7 @@ use crate::transport::{
     link::{self, Link},
     upgrade::DirectGroup,
 };
-use crate::{
-    Result, discovery::DeviceEndpoint, identity::Account,
-};
+use crate::{Result, discovery::DeviceEndpoint, identity::Account};
 use anyhow::{Context, ensure};
 use std::{
     any::{Any, TypeId},
@@ -147,13 +145,13 @@ impl Session {
         Ok((session, waiting))
     }
 
-
     #[cfg(target_os = "linux")]
     fn hotspot_endpoint(&self, preferred_local_ip: Option<Ipv4Addr>) -> Option<DeviceEndpoint> {
         if self.state().kind() != Some(super::LinkKind::Ble) {
             return None;
         }
-        let port = (*crate::common::lock_or_recover(&self.inner.peer_lan_port, "session.peer_lan_port"))?;
+        let port =
+            (*crate::common::lock_or_recover(&self.inner.peer_lan_port, "session.peer_lan_port"))?;
         let (local_ip, ip) =
             crate::discovery::find_default_gateway_for_lan(preferred_local_ip).ok()??;
         Some(DeviceEndpoint {

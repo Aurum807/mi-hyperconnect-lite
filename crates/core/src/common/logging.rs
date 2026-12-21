@@ -48,7 +48,11 @@ impl RotatingState {
         }
         let _ = std::fs::remove_file(&self.backup);
         let _ = std::fs::rename(&self.path, &self.backup);
-        if let Ok(file) = OpenOptions::new().create(true).append(true).open(&self.path) {
+        if let Ok(file) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+        {
             self.writer = Some(BufWriter::with_capacity(8 * 1024, file));
             self.written = 0;
         }
@@ -63,7 +67,9 @@ struct FileGuard<'a>(&'a Mutex<RotatingState>);
 impl Write for FileGuard<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let should_flush = buf.windows(5).any(|w| w == b"ERROR" || w == b"WARN " || w == b"INFO ");
+        let should_flush = buf
+            .windows(5)
+            .any(|w| w == b"ERROR" || w == b"WARN " || w == b"INFO ");
         let buf_len = if let Some(w) = st.writer.as_mut() {
             let _ = w.write_all(buf);
             Some(w.buffer().len())

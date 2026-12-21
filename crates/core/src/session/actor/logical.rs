@@ -431,7 +431,12 @@ impl PhysicalActor {
             .map(|(k, v)| format!("{k}({}B:{})", v.len(), hex::encode(v)))
             .collect();
         {
-            let mut prev = self.session.inner.peer_services.lock().unwrap_or_else(|e| e.into_inner());
+            let mut prev = self
+                .session
+                .inner
+                .peer_services
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let changed = *prev != services_map;
             *prev = services_map;
             if changed && !service_summary.is_empty() {

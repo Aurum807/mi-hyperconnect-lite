@@ -62,7 +62,9 @@ pub struct TransferSnapshot {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum DaemonEvent {
     AccountUpdated(Option<AccountRecord>),
-    QrReady { png_bytes: Vec<u8> },
+    QrReady {
+        png_bytes: Vec<u8>,
+    },
     QrStatus(String),
     DevicesUpdated(Vec<DeviceEndpoint>),
     ConnectedPeersUpdated(Vec<PeerKey>),
@@ -1045,7 +1047,10 @@ where
             let mut events = task.subscribe();
             let mut session_ended = false;
             while let Ok(ev) = events.recv().await {
-                if matches!(ev, TransferEvent::WaitingForIncoming | TransferEvent::Preparing) {
+                if matches!(
+                    ev,
+                    TransferEvent::WaitingForIncoming | TransferEvent::Preparing
+                ) {
                     continue;
                 }
                 let show_popup = lock_unpoisoned(&cfg_r).show_transfer_popup;
@@ -1104,7 +1109,9 @@ where
             return;
         };
         lock_unpoisoned(&cb_state.peers).insert(key, (peer_label.clone(), cb.clone()));
-        emit(DaemonEvent::Log(format!("跨设备剪贴板通道已连接：{peer_label}")));
+        emit(DaemonEvent::Log(format!(
+            "跨设备剪贴板通道已连接：{peer_label}"
+        )));
 
         let mut incoming = cb.subscribe();
         while let Ok(content) = incoming.recv().await {
@@ -1131,7 +1138,9 @@ where
                 cb_state
                     .last_seq
                     .store(unsafe { GetClipboardSequenceNumber() }, Ordering::Release);
-                emit(DaemonEvent::Log(format!("已同步来自 {peer_label} 的文本剪贴板。")));
+                emit(DaemonEvent::Log(format!(
+                    "已同步来自 {peer_label} 的文本剪贴板。"
+                )));
                 if lock_unpoisoned(&cfg).show_clipboard_popup {
                     emit(DaemonEvent::ClipboardToast {
                         direction: format!("{peer_label} → 电脑"),
@@ -1177,7 +1186,9 @@ where
                 cb_state
                     .last_seq
                     .store(unsafe { GetClipboardSequenceNumber() }, Ordering::Release);
-                emit(DaemonEvent::Log(format!("已同步来自 {peer_label} 的图片剪贴板。")));
+                emit(DaemonEvent::Log(format!(
+                    "已同步来自 {peer_label} 的图片剪贴板。"
+                )));
                 if lock_unpoisoned(&cfg).show_clipboard_popup {
                     emit(DaemonEvent::ClipboardToast {
                         direction: format!("{peer_label} → 电脑"),
@@ -1251,48 +1262,100 @@ async fn central_clipboard_watcher_loop<F>(
     let mut poll = tokio::time::interval(Duration::from_millis(poll_ms));
     let mut cached_cb: Option<arboard::Clipboard> = None;
     loop {
-            poll.tick().await;
-            if !lock_unpoisoned(&cfg).clipboard_sync_enabled {
+        poll.tick().await;
+        if !lock_unpoisoned(&cfg).clipboard_sync_enabled {
+            continue;
+        }
+        let targets: Vec<(String, Clipboard)> =
+            lock_unpoisoned(&cb_state.peers).values().cloned().collect();
+        if targets.is_empty() {
+            continue;
+        }
+        #[cfg(windows)]
+        {
+            // SAFETY: `GetClipboardSequenceNumber` takes no arguments and returns a monotonic u32.
+            let seq = unsafe { GetClipboardSequenceNumber() };
+            if seq != 0 && seq == cb_state.last_seq.load(Ordering::Acquire) {
                 continue;
             }
-            let targets: Vec<(String, Clipboard)> = lock_unpoisoned(&cb_state.peers)
-                .values()
-                .cloned()
-                .collect();
-            if targets.is_empty() {
-                continue;
-            }
-            #[cfg(windows)]
-            {
-                // SAFETY: `GetClipboardSequenceNumber` takes no arguments and returns a monotonic u32.
-                let seq = unsafe { GetClipboardSequenceNumber() };
-                if seq != 0 && seq == cb_state.last_seq.load(Ordering::Acquire) {
-                    continue;
+            cb_state.last_seq.store(seq, Ordering::Release);
+        }
+        if cached_cb.is_none() {
+            cached_cb = arboard::Clipboard::new().ok();
+        }
+        let Some(sys_cb) = cached_cb.as_mut() else {
+            continue;
+        };
+        if let Ok(txt) = sys_cb.get_text()
+            && !txt.is_empty()
+        {
+            let changed = {
+                let mut guard = lock_unpoisoned(&cb_state.last_text);
+                if *guard != txt {
+                    *guard = txt.clone();
+                    true
+                } else {
+                    false
                 }
-                cb_state.last_seq.store(seq, Ordering::Release);
-            }
-            if cached_cb.is_none() {
-                cached_cb = arboard::Clipboard::new().ok();
-            }
-            let Some(sys_cb) = cached_cb.as_mut() else {
-                continue;
             };
-            if let Ok(txt) = sys_cb.get_text()
-                && !txt.is_empty()
-            {
-                let changed = {
-                    let mut guard = lock_unpoisoned(&cb_state.last_text);
-                    if *guard != txt {
-                        *guard = txt.clone();
-                        true
-                    } else {
-                        false
+            if changed {
+                let mut sent_names = Vec::new();
+                for (name, cb) in &targets {
+                    if cb.send_text(&txt).await.is_ok() {
+                        sent_names.push(name.clone());
                     }
-                };
-                if changed {
+                }
+                if !sent_names.is_empty() {
+                    let target_label = if sent_names.len() == 1 {
+                        sent_names[0].clone()
+                    } else {
+                        format!("{} 台设备", sent_names.len())
+                    };
+                    emit(DaemonEvent::Log(format!(
+                        "已同步文本剪贴板至 {target_label}。"
+                    )));
+                    if lock_unpoisoned(&cfg).show_clipboard_popup {
+                        let (preview, meta) = clip_text_preview(&txt);
+                        emit(DaemonEvent::ClipboardToast {
+                            direction: format!("电脑 → {target_label}"),
+                            preview,
+                            kind: "text".into(),
+                            meta,
+                            thumb_path: None,
+                        });
+                    }
+                }
+            }
+            continue;
+        }
+        if let Ok(img) = sys_cb.get_image() {
+            let raw = img.bytes.into_owned();
+            let digest = image_hash(img.width, img.height, &raw);
+            if digest != cb_state.last_img_hash.load(Ordering::Acquire) {
+                cb_state.last_img_hash.store(digest, Ordering::Release);
+                *lock_unpoisoned(&cb_state.last_text) = String::new();
+                let w = img.width as u32;
+                let he = img.height as u32;
+                let tmp = cb_state.cache_dir.join(format!("clip-{digest}.png"));
+                if let Some(buf) = image::RgbaImage::from_raw(w, he, raw)
+                    && buf.save(&tmp).is_ok()
+                {
+                    let byte_len = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+                    prune_clipboard_cache(&cb_state.cache_dir);
                     let mut sent_names = Vec::new();
                     for (name, cb) in &targets {
-                        if cb.send_text(&txt).await.is_ok() {
+                        if cb
+                            .publish(&ClipboardContent {
+                                text: None,
+                                html: None,
+                                files: vec![ClipboardFile {
+                                    path: tmp.clone(),
+                                    mime_type: "image/png".into(),
+                                }],
+                            })
+                            .await
+                            .is_ok()
+                        {
                             sent_names.push(name.clone());
                         }
                     }
@@ -1302,73 +1365,23 @@ async fn central_clipboard_watcher_loop<F>(
                         } else {
                             format!("{} 台设备", sent_names.len())
                         };
-                        emit(DaemonEvent::Log(format!("已同步文本剪贴板至 {target_label}。")));
+                        emit(DaemonEvent::Log(format!(
+                            "已同步图片剪贴板至 {target_label}。"
+                        )));
                         if lock_unpoisoned(&cfg).show_clipboard_popup {
-                            let (preview, meta) = clip_text_preview(&txt);
                             emit(DaemonEvent::ClipboardToast {
                                 direction: format!("电脑 → {target_label}"),
-                                preview,
-                                kind: "text".into(),
-                                meta,
-                                thumb_path: None,
+                                preview: format!("图片 · {w}×{he}"),
+                                kind: "image".into(),
+                                meta: format!("{} · 已同步至对端", format_bytes(byte_len)),
+                                thumb_path: Some(tmp.to_string_lossy().into_owned()),
                             });
-                        }
-                    }
-                }
-                continue;
-            }
-            if let Ok(img) = sys_cb.get_image() {
-                let raw = img.bytes.into_owned();
-                let digest = image_hash(img.width, img.height, &raw);
-                if digest != cb_state.last_img_hash.load(Ordering::Acquire) {
-                    cb_state.last_img_hash.store(digest, Ordering::Release);
-                    *lock_unpoisoned(&cb_state.last_text) = String::new();
-                    let w = img.width as u32;
-                    let he = img.height as u32;
-                    let tmp = cb_state.cache_dir.join(format!("clip-{digest}.png"));
-                    if let Some(buf) = image::RgbaImage::from_raw(w, he, raw)
-                        && buf.save(&tmp).is_ok()
-                    {
-                        let byte_len = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
-                        prune_clipboard_cache(&cb_state.cache_dir);
-                        let mut sent_names = Vec::new();
-                        for (name, cb) in &targets {
-                            if cb
-                                .publish(&ClipboardContent {
-                                    text: None,
-                                    html: None,
-                                    files: vec![ClipboardFile {
-                                        path: tmp.clone(),
-                                        mime_type: "image/png".into(),
-                                    }],
-                                })
-                                .await
-                                .is_ok()
-                            {
-                                sent_names.push(name.clone());
-                            }
-                        }
-                        if !sent_names.is_empty() {
-                            let target_label = if sent_names.len() == 1 {
-                                sent_names[0].clone()
-                            } else {
-                                format!("{} 台设备", sent_names.len())
-                            };
-                            emit(DaemonEvent::Log(format!("已同步图片剪贴板至 {target_label}。")));
-                            if lock_unpoisoned(&cfg).show_clipboard_popup {
-                                emit(DaemonEvent::ClipboardToast {
-                                    direction: format!("电脑 → {target_label}"),
-                                    preview: format!("图片 · {w}×{he}"),
-                                    kind: "image".into(),
-                                    meta: format!("{} · 已同步至对端", format_bytes(byte_len)),
-                                    thumb_path: Some(tmp.to_string_lossy().into_owned()),
-                                });
-                            }
                         }
                     }
                 }
             }
         }
+    }
 }
 
 fn map_transfer_event(direction: &str, ev: &TransferEvent, show_popup: bool) -> TransferSnapshot {

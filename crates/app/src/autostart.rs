@@ -19,7 +19,11 @@ pub fn set_enabled(enabled: bool) -> Result<()> {
             let out = c.output()?;
             if !out.status.success() {
                 let stderr = String::from_utf8_lossy(&out.stderr);
-                anyhow::bail!("reg add autostart failed ({}): {}", out.status, stderr.trim());
+                anyhow::bail!(
+                    "reg add autostart failed ({}): {}",
+                    out.status,
+                    stderr.trim()
+                );
             }
         } else {
             let mut c = Command::new("reg");

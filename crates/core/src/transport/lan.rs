@@ -122,7 +122,12 @@ impl Link for LanLink {
         if self.closed.load(Ordering::Acquire) {
             return Duration::from_secs(1);
         }
-        if !self.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        if !self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+        {
             return Duration::from_millis(10);
         }
         if !self.has_wait_snd.load(Ordering::Acquire) {

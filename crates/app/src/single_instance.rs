@@ -16,7 +16,11 @@ mod imp {
     const ERROR_ALREADY_EXISTS: u32 = 183;
 
     unsafe extern "system" {
-        fn CreateMutexW(lp_mutex_attributes: *const core::ffi::c_void, b_initial_owner: i32, lp_name: *const u16) -> isize;
+        fn CreateMutexW(
+            lp_mutex_attributes: *const core::ffi::c_void,
+            b_initial_owner: i32,
+            lp_name: *const u16,
+        ) -> isize;
         fn GetLastError() -> u32;
         fn CloseHandle(h_object: isize) -> i32;
     }

@@ -67,7 +67,8 @@ mod imp {
         let margin = 40.0;
         let max_x = (vx + vw - win_w.min(vw * 0.5).max(margin)).max(vx);
         let max_y = (vy + vh - win_h.min(vh * 0.5).max(margin)).max(vy);
-        if x < vx - win_w + margin || x > vx + vw - margin || y < vy - 10.0 || y > vy + vh - margin {
+        if x < vx - win_w + margin || x > vx + vw - margin || y < vy - 10.0 || y > vy + vh - margin
+        {
             return None;
         }
         Some([x.clamp(vx, max_x), y.clamp(vy, max_y)])

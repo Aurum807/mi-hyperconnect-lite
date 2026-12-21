@@ -3,7 +3,6 @@
 use crate::daemon::{DaemonCommand, DaemonEvent, DaemonHandle};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use subtle::ConstantTimeEq;
 use std::{
     io::{BufRead, BufReader, Write},
     net::{Ipv4Addr, SocketAddr, TcpStream},
@@ -11,6 +10,7 @@ use std::{
     sync::mpsc,
     time::Duration,
 };
+use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader},
     net::TcpListener,
@@ -142,18 +142,16 @@ pub async fn run_server(
             let (read_half, mut write_half) = stream.into_split();
             let mut reader = TokioBufReader::new(read_half);
             let mut line = String::new();
-            let hello = match tokio::time::timeout(
-                Duration::from_secs(3),
-                reader.read_line(&mut line),
-            )
-            .await
-            {
-                Ok(Ok(n)) if n > 0 => match serde_json::from_str::<AuthHello>(line.trim()) {
-                    Ok(h) => h,
-                    Err(_) => return,
-                },
-                _ => return,
-            };
+            let hello =
+                match tokio::time::timeout(Duration::from_secs(3), reader.read_line(&mut line))
+                    .await
+                {
+                    Ok(Ok(n)) if n > 0 => match serde_json::from_str::<AuthHello>(line.trim()) {
+                        Ok(h) => h,
+                        Err(_) => return,
+                    },
+                    _ => return,
+                };
             if !tokens_equal(&hello.auth, &token) {
                 tracing::warn!("IPC rejected unauthorized client");
                 return;
@@ -172,7 +170,8 @@ pub async fn run_server(
                             }
                         }
                     } else {
-                        let _ = bcast_fwd.send(DaemonEvent::AppendSendFiles(hello.append_files.clone()));
+                        let _ = bcast_fwd
+                            .send(DaemonEvent::AppendSendFiles(hello.append_files.clone()));
                     }
                 }
                 on_send(&hello.append_files);
@@ -385,7 +384,8 @@ pub fn spawn_settings_window() {
 }
 
 pub fn spawn_send_window(files: &[PathBuf]) {
-    if crate::win32_window::focus_existing_window_by_title("发送文件 · 小米互联轻量版") {
+    if crate::win32_window::focus_existing_window_by_title("发送文件 · 小米互联轻量版")
+    {
         if !files.is_empty() {
             let _ = ping_existing_send(files);
         }

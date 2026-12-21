@@ -73,7 +73,10 @@ fn sweep_partial_dir(dir: &Path, max_age: Duration) -> usize {
         match std::fs::remove_file(&path) {
             Ok(()) => {
                 removed += 1;
-                tracing::info!("[mishare receive] removed stale partial file: {}", path.display());
+                tracing::info!(
+                    "[mishare receive] removed stale partial file: {}",
+                    path.display()
+                );
             }
             Err(err) => {
                 tracing::warn!(
@@ -427,7 +430,10 @@ async fn receive_express_task(
         if info.size > 0
             && let Err(err) = file.set_len(info.size).await
         {
-            tracing::debug!("[mishare receive] preallocate set_len({}) skipped: {err}", info.size);
+            tracing::debug!(
+                "[mishare receive] preallocate set_len({}) skipped: {err}",
+                info.size
+            );
         }
         let mut receiver = FileReceiver {
             file,
@@ -793,7 +799,10 @@ mod tests {
         assert!(is_uuid_partial_name(&valid));
         assert!(!is_uuid_partial_name("notes.partial"));
         assert!(!is_uuid_partial_name(".notes.partial"));
-        assert!(!is_uuid_partial_name(&format!("{}.partial", Uuid::new_v4())));
+        assert!(!is_uuid_partial_name(&format!(
+            "{}.partial",
+            Uuid::new_v4()
+        )));
         assert!(!is_uuid_partial_name(&format!(".{}.tmp", Uuid::new_v4())));
     }
 
@@ -811,7 +820,10 @@ mod tests {
         std::fs::write(&user_file, b"keep").unwrap();
 
         // With a 1-hour threshold, newly created staging files are preserved.
-        assert_eq!(cleanup_stale_partial_files(&dir, Duration::from_secs(3600)), 0);
+        assert_eq!(
+            cleanup_stale_partial_files(&dir, Duration::from_secs(3600)),
+            0
+        );
         assert!(p_root.exists());
         assert!(p_sub.exists());
         assert!(user_file.exists());

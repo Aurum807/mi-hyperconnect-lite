@@ -145,7 +145,12 @@ mod imp {
 
     #[link(name = "shcore")]
     unsafe extern "system" {
-        fn GetDpiForMonitor(hmonitor: isize, dpi_type: u32, dpi_x: *mut u32, dpi_y: *mut u32) -> i32;
+        fn GetDpiForMonitor(
+            hmonitor: isize,
+            dpi_type: u32,
+            dpi_x: *mut u32,
+            dpi_y: *mut u32,
+        ) -> i32;
     }
 
     unsafe extern "system" {
@@ -178,7 +183,12 @@ mod imp {
         fn PeekMessageW(msg: *mut Msg, hwnd: isize, min: u32, max: u32, remove: u32) -> i32;
         fn TranslateMessage(msg: *const Msg) -> i32;
         fn DispatchMessageW(msg: *const Msg) -> isize;
-        fn SetTimer(hwnd: isize, id: usize, elapse_ms: u32, func: *const core::ffi::c_void) -> usize;
+        fn SetTimer(
+            hwnd: isize,
+            id: usize,
+            elapse_ms: u32,
+            func: *const core::ffi::c_void,
+        ) -> usize;
         fn KillTimer(hwnd: isize, id: usize) -> i32;
         fn GetDC(hwnd: isize) -> isize;
         fn ReleaseDC(hwnd: isize, hdc: isize) -> i32;
@@ -223,12 +233,16 @@ mod imp {
         ) -> isize;
         fn SetBkMode(hdc: isize, mode: i32) -> i32;
         fn SetTextColor(hdc: isize, color: u32) -> u32;
-        fn DrawTextW(hdc: isize, text: *const u16, count: i32, rect: *mut Rect, format: u32) -> i32;
+        fn DrawTextW(hdc: isize, text: *const u16, count: i32, rect: *mut Rect, format: u32)
+        -> i32;
         fn GetDpiForSystem() -> u32;
     }
 
     fn wide(s: &str) -> Vec<u16> {
-        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
     }
 
     static TR_HWND_ATOMIC: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
@@ -271,12 +285,19 @@ mod imp {
             );
             let mut dx = 0u32;
             let mut dy = 0u32;
-            let dpi = if mon != 0 && GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) == 0 && dx > 0 {
+            let dpi = if mon != 0
+                && GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) == 0
+                && dx > 0
+            {
                 dx
             } else {
                 GetDpiForSystem()
             };
-            let scale = if dpi == 0 { 1.0 } else { (dpi as f32 / 96.0).clamp(1.0, 3.0) };
+            let scale = if dpi == 0 {
+                1.0
+            } else {
+                (dpi as f32 / 96.0).clamp(1.0, 3.0)
+            };
             (r, scale)
         }
     }
@@ -447,7 +468,8 @@ mod imp {
             let y1 = (top + height + 2.0).min(self.h as f32) as i32;
             for y in y0..y1 {
                 for x in x0..x1 {
-                    let sd = Self::sd_round_rect(x as f32 + 0.5, y as f32 + 0.5, cx, cy, hw, hh, radius);
+                    let sd =
+                        Self::sd_round_rect(x as f32 + 0.5, y as f32 + 0.5, cx, cy, hw, hh, radius);
                     let cov = (0.75 - sd).clamp(0.0, 1.0);
                     if cov <= 0.0 {
                         continue;
@@ -690,15 +712,7 @@ mod imp {
                     alpha_format: AC_SRC_ALPHA,
                 };
                 let _ = UpdateLayeredWindow(
-                    hwnd,
-                    screen,
-                    &dst,
-                    &size,
-                    self.hdc,
-                    &src,
-                    0,
-                    &blend,
-                    ULW_ALPHA,
+                    hwnd, screen, &dst, &size, self.hdc, &src, 0, &blend, ULW_ALPHA,
                 );
                 let _ = ReleaseDC(0, screen);
             }
@@ -725,8 +739,12 @@ mod imp {
                 r"C:\Windows\Fonts\MiSans-Regular.ttf".to_string(),
             ];
             if let Ok(local) = std::env::var("LOCALAPPDATA") {
-                candidates.push(format!(r"{local}\Microsoft\Windows\Fonts\MiSans-Regular.otf"));
-                candidates.push(format!(r"{local}\Microsoft\Windows\Fonts\MiSans-Regular.ttf"));
+                candidates.push(format!(
+                    r"{local}\Microsoft\Windows\Fonts\MiSans-Regular.otf"
+                ));
+                candidates.push(format!(
+                    r"{local}\Microsoft\Windows\Fonts\MiSans-Regular.ttf"
+                ));
             }
             candidates.push(r"C:\Windows\Fonts\msyh.ttc".to_string());
             candidates.push(r"C:\Windows\Fonts\simhei.ttf".to_string());
@@ -820,7 +838,11 @@ mod imp {
                 let cw = glyph_advance(&sf, ch, prev);
                 if !cur.is_empty() && cur_w + cw > max_w {
                     if lines.len() + 1 >= max_lines {
-                        lines.push(if ellipsis { fit_with_ellipsis(&cur) } else { cur });
+                        lines.push(if ellipsis {
+                            fit_with_ellipsis(&cur)
+                        } else {
+                            cur
+                        });
                         return lines;
                     }
                     lines.push(std::mem::take(&mut cur));
@@ -885,7 +907,8 @@ mod imp {
                     outlined.draw(|gx, gy, cov| {
                         let px = bounds.min.x as i32 + gx as i32;
                         let py = bounds.min.y as i32 + gy as i32;
-                        if px >= clip.left && px < clip.right && py >= clip.top && py < clip.bottom {
+                        if px >= clip.left && px < clip.right && py >= clip.top && py < clip.bottom
+                        {
                             let a = (cov * gain).clamp(0.0, 1.0).powf(0.84);
                             if a > 0.004 {
                                 cv.blend_px(px, py, color.0, color.1, color.2, a);
@@ -997,7 +1020,13 @@ mod imp {
             measure_text_w(font, text, px_size)
         } else {
             text.chars()
-                .map(|c| if c.is_ascii() { px_size * 0.56 } else { px_size * 1.02 })
+                .map(|c| {
+                    if c.is_ascii() {
+                        px_size * 0.56
+                    } else {
+                        px_size * 1.02
+                    }
+                })
                 .sum()
         }
     }
@@ -1054,7 +1083,14 @@ mod imp {
         };
 
         // Short direction pill ("发送" / "接收") — always sized to fit text cleanly.
-        cv.fill_round_rect(l + 16.0 * s, t + 14.0 * s, badge_w, 25.0 * s, 12.5 * s, badge_bg);
+        cv.fill_round_rect(
+            l + 16.0 * s,
+            t + 14.0 * s,
+            badge_w,
+            25.0 * s,
+            12.5 * s,
+            badge_bg,
+        );
         cv.draw_text(
             badge_label,
             Rect {
@@ -1124,7 +1160,11 @@ mod imp {
             },
             (15.5 * s).round() as i32,
             true,
-            if tr.failed { (185, 28, 28) } else { (30, 41, 59) },
+            if tr.failed {
+                (185, 28, 28)
+            } else {
+                (30, 41, 59)
+            },
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
 
@@ -1241,7 +1281,14 @@ mod imp {
         cv.draw_card(l, t, card_w, card_h, radius, (1.0 * s).max(1.0));
 
         // Header icon circle
-        cv.fill_round_rect(l + 15.0 * s, t + 12.0 * s, 26.0 * s, 26.0 * s, 13.0 * s, badge_bg);
+        cv.fill_round_rect(
+            l + 15.0 * s,
+            t + 12.0 * s,
+            26.0 * s,
+            26.0 * s,
+            13.0 * s,
+            badge_bg,
+        );
         cv.draw_text(
             if is_outgoing { "↑" } else { "↓" },
             Rect {
@@ -1273,14 +1320,7 @@ mod imp {
 
         // Type pill (文本/图片/文件)
         let pill_l = l + card_w - 40.0 * s - pill_w;
-        cv.fill_round_rect(
-            pill_l,
-            t + 13.0 * s,
-            pill_w,
-            24.0 * s,
-            12.0 * s,
-            badge_bg,
-        );
+        cv.fill_round_rect(pill_l, t + 13.0 * s, pill_w, 24.0 * s, 12.0 * s, badge_bg);
         cv.draw_text(
             kind_label,
             Rect {
@@ -1327,10 +1367,16 @@ mod imp {
 
         if is_image {
             let thumb_sz = (58.0 * s).round() as i32;
-            let has_thumb = payload
-                .thumb_path
-                .as_deref()
-                .is_some_and(|p| cv.draw_rounded_image(p, box_l + 11.0 * s, box_t + 11.0 * s, thumb_sz, 8.0 * s, (1.0 * s).max(1.0)));
+            let has_thumb = payload.thumb_path.as_deref().is_some_and(|p| {
+                cv.draw_rounded_image(
+                    p,
+                    box_l + 11.0 * s,
+                    box_t + 11.0 * s,
+                    thumb_sz,
+                    8.0 * s,
+                    (1.0 * s).max(1.0),
+                )
+            });
             let text_left = if has_thumb {
                 (box_l + 11.0 * s + thumb_sz as f32 + 12.0 * s) as i32
             } else {

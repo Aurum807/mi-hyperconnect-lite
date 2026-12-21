@@ -180,7 +180,8 @@ impl PhysicalActor {
     ) -> Result<Self> {
         let peer_type = session.inner.endpoint.device_type;
         let primary_route = (session.inner.endpoint.local_ip, session.inner.endpoint.ip);
-        let own_device = network_device(session.account(), &session.inner.options, primary_route.0)?;
+        let own_device =
+            network_device(session.account(), &session.inner.options, primary_route.0)?;
         let (network_events, media_events) = mpsc::channel(32);
         Ok(Self {
             session,

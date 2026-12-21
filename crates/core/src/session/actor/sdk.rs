@@ -229,7 +229,9 @@ impl MediaActor {
             let now_ms = self.started.elapsed().as_millis() as u32;
             let kcp_delay = if let Some(gate) = &self.pending_ready {
                 let target = gate.settle_until.unwrap_or(gate.ack_deadline);
-                target.saturating_duration_since(Instant::now()).clamp(Duration::from_millis(10), Duration::from_millis(100))
+                target
+                    .saturating_duration_since(Instant::now())
+                    .clamp(Duration::from_millis(10), Duration::from_millis(100))
             } else if self.kcp.wait_snd() == 0 {
                 Duration::from_secs(1)
             } else {

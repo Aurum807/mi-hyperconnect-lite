@@ -145,5 +145,3 @@ pub(crate) async fn open_lan(
         incoming: None,
     })
 }
-
-

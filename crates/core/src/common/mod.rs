@@ -149,7 +149,13 @@ mod win_acl {
         let mut needed: u32 = 0;
         // SAFETY: Null buffer with length 0 queries the required buffer size without writing.
         unsafe {
-            let _ = GetTokenInformation(token, TOKEN_USER_CLASS, core::ptr::null_mut(), 0, &mut needed);
+            let _ = GetTokenInformation(
+                token,
+                TOKEN_USER_CLASS,
+                core::ptr::null_mut(),
+                0,
+                &mut needed,
+            );
         }
         if needed == 0 || needed > 64 * 1024 {
             // SAFETY: `token` was successfully opened by `OpenProcessToken` above.
@@ -275,7 +281,11 @@ mod win_acl {
                 string_sd_len: *mut u32,
             ) -> i32;
         }
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
         let mut sd: *mut c_void = core::ptr::null_mut();
         // SAFETY: `wide` is NUL-terminated; `sd` receives a LocalAlloc descriptor freed below.
         let rc = unsafe {
@@ -415,7 +425,10 @@ mod tests {
                 sddl.starts_with("D:P"),
                 "expected protected DACL (D:P), got: {sddl}"
             );
-            assert!(sddl.contains(";;;SY"), "expected SYSTEM ACE in SDDL: {sddl}");
+            assert!(
+                sddl.contains(";;;SY"),
+                "expected SYSTEM ACE in SDDL: {sddl}"
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -298,7 +298,11 @@ fn is_windows_illegal_char(c: char) -> bool {
 }
 
 fn is_windows_reserved_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or(name).trim_end_matches([' ', '.']);
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim_end_matches([' ', '.']);
     let upper = stem.to_ascii_uppercase();
     matches!(
         upper.as_str(),
@@ -345,9 +349,7 @@ fn truncate_to_limits(s: &str, max_bytes: usize, max_utf16: usize) -> &str {
 }
 
 fn clamp_filename_length(name: &str) -> String {
-    if name.len() <= MAX_SAFE_NAME_UNITS
-        && name.encode_utf16().count() <= MAX_SAFE_NAME_UNITS
-    {
+    if name.len() <= MAX_SAFE_NAME_UNITS && name.encode_utf16().count() <= MAX_SAFE_NAME_UNITS {
         return name.to_owned();
     }
     if let Some((stem, ext)) = name.rsplit_once('.')

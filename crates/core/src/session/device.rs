@@ -87,7 +87,11 @@ pub(super) fn network_device(
         "publicMetadataVersion",
         vec![0, 0],
     ));
-    services.push(device_service("com.milink.service", "miHandoff", Vec::new()));
+    services.push(device_service(
+        "com.milink.service",
+        "miHandoff",
+        Vec::new(),
+    ));
     Ok(NetworkDevice {
         name: Some(o.device_name.clone()),
         device_type: Some(account.device_type as u64),

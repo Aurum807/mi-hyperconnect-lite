@@ -113,7 +113,10 @@ impl DiagnosticReport {
                     issue.count
                 ));
                 if !issue.evidence.is_empty() {
-                    out.push_str(&format!("   - 日志摘要：`{}`\n", redact_sensitive(&issue.evidence)));
+                    out.push_str(&format!(
+                        "   - 日志摘要：`{}`\n",
+                        redact_sensitive(&issue.evidence)
+                    ));
                 }
                 out.push_str(&format!("   - 可能原因：{}\n", issue.cause));
                 out.push_str(&format!("   - 建议操作：{}\n", issue.suggestion));
@@ -335,7 +338,8 @@ pub fn analyze_log_text(
             net_changes += 1;
             ev_net = clip_line(line);
         }
-        if line.contains("Physical link timed out") || line.contains("active session disconnected") {
+        if line.contains("Physical link timed out") || line.contains("active session disconnected")
+        {
             stats.disconnect_count += 1;
             ev_disc = clip_line(line);
         }
@@ -380,7 +384,8 @@ pub fn analyze_log_text(
             count: auth_errs,
             evidence: ev_auth,
             cause: "本机缓存的对端证书不匹配，或双方未登录同一小米账号。".into(),
-            suggestion: "在「① 账号登录」中退出并重新扫码登录；确保手机/平板使用同一小米账号。".into(),
+            suggestion: "在「① 账号登录」中退出并重新扫码登录；确保手机/平板使用同一小米账号。"
+                .into(),
         });
     }
     if rejected > 0 {
@@ -424,7 +429,11 @@ pub fn analyze_log_text(
         });
     }
 
-    issues.sort_by(|a, b| b.severity.cmp(&a.severity).then_with(|| b.count.cmp(&a.count)));
+    issues.sort_by(|a, b| {
+        b.severity
+            .cmp(&a.severity)
+            .then_with(|| b.count.cmp(&a.count))
+    });
     let overall = issues
         .iter()
         .map(|i| i.severity)
@@ -462,7 +471,10 @@ pub fn run_diagnostics(config: &AppConfig) -> DiagnosticReport {
 
     // 1. Check receive directory
     if config.receive_dir.exists() {
-        env_notes.push(format!("接收目录正常存在：{}", config.receive_dir.display()));
+        env_notes.push(format!(
+            "接收目录正常存在：{}",
+            config.receive_dir.display()
+        ));
     } else {
         extra_issues.push(DiagnosticIssue {
             severity: Severity::Warn,
@@ -536,14 +548,19 @@ pub fn run_diagnostics(config: &AppConfig) -> DiagnosticReport {
                 title: "检测到原版小米互联后台服务同时运行".into(),
                 count: conflicts.len(),
                 evidence: conflicts.join(", "),
-                cause: "原版服务与本独立 Rust 版同时监听/应答互传请求时可能产生端口或会话冲突。".into(),
-                suggestion: "如需完全独立运行，请在系统服务中停用或卸载原版小米互联服务后再重启本程序。".into(),
+                cause: "原版服务与本独立 Rust 版同时监听/应答互传请求时可能产生端口或会话冲突。"
+                    .into(),
+                suggestion:
+                    "如需完全独立运行，请在系统服务中停用或卸载原版小米互联服务后再重启本程序。"
+                        .into(),
             });
         } else {
             env_notes.push("原版小米互联服务冲突检查：未检测到残留运行".into());
         }
         match has_windows_firewall_rule() {
-            Some(true) => env_notes.push("Windows 防火墙规则：已检测到 mi-hyperconnect 放行规则".into()),
+            Some(true) => {
+                env_notes.push("Windows 防火墙规则：已检测到 mi-hyperconnect 放行规则".into())
+            }
             Some(false) => {
                 extra_issues.push(DiagnosticIssue {
                     severity: Severity::Warn,
@@ -582,8 +599,15 @@ fn run_hidden_cmd(program: &str, args: &[&str]) -> Option<String> {
 fn detect_official_services() -> Option<Vec<String>> {
     let stdout = run_hidden_cmd("tasklist", &["/FO", "CSV", "/NH"])?;
     let mut found = Vec::new();
-    for name in ["micont_service.exe", "MiPcContinuityService.exe", "MiPcContinuity.exe"] {
-        if stdout.to_ascii_lowercase().contains(&name.to_ascii_lowercase()) {
+    for name in [
+        "micont_service.exe",
+        "MiPcContinuityService.exe",
+        "MiPcContinuity.exe",
+    ] {
+        if stdout
+            .to_ascii_lowercase()
+            .contains(&name.to_ascii_lowercase())
+        {
             found.push(name.to_string());
         }
     }
@@ -592,7 +616,10 @@ fn detect_official_services() -> Option<Vec<String>> {
 
 #[cfg(target_os = "windows")]
 fn has_windows_firewall_rule() -> Option<bool> {
-    let stdout = run_hidden_cmd("netsh", &["advfirewall", "firewall", "show", "rule", "name=all"])?;
+    let stdout = run_hidden_cmd(
+        "netsh",
+        &["advfirewall", "firewall", "show", "rule", "name=all"],
+    )?;
     let lower = stdout.to_ascii_lowercase();
     Some(lower.contains("mi-hyperconnect") || lower.contains("mihyperconnect"))
 }
@@ -641,7 +668,12 @@ mod tests {
         assert_eq!(report.stats.tcp_timeout_count, 1);
         assert_eq!(report.stats.clipboard_sync_count, 1);
         assert!(report.issues.iter().any(|i| i.title.contains("36018")));
-        assert!(report.issues.iter().any(|i| i.title.contains("入站 MiExpress")));
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|i| i.title.contains("入站 MiExpress"))
+        );
     }
 
     #[test]

@@ -11,9 +11,7 @@ use egui::{
     Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions,
     Vec2, ViewportCommand,
 };
-use mi_core::{
-    AccountRecord, AppConfig, config::TrayOpenMode, discovery::DeviceEndpoint, paths,
-};
+use mi_core::{AccountRecord, AppConfig, config::TrayOpenMode, discovery::DeviceEndpoint, paths};
 use std::{
     collections::VecDeque,
     path::PathBuf,
@@ -343,9 +341,8 @@ impl MiApp {
         {
             let is_send = self.screen == Screen::SendFiles;
             if let Some(d) = &self.daemon {
-                let _ = d
-                    .tx
-                    .try_send(DaemonCommand::UpdateWindowPos { is_send, pos });
+                let _ =
+                    d.tx.try_send(DaemonCommand::UpdateWindowPos { is_send, pos });
             } else {
                 let _ = AppConfig::save_window_pos(is_send, pos);
             }
@@ -438,7 +435,8 @@ impl MiApp {
     fn save_config(&mut self, ctx: &egui::Context) {
         self.dir_exists = self.config.receive_dir.exists();
         if let Some(d) = &self.daemon {
-            let _ = d.tx.try_send(DaemonCommand::UpdateConfig(self.config.clone()));
+            let _ =
+                d.tx.try_send(DaemonCommand::UpdateConfig(self.config.clone()));
         } else if !self.preview_mode {
             let cfg = self.config.clone();
             std::thread::spawn(move || {
@@ -555,10 +553,14 @@ impl MiApp {
                 TEXT_MUTED
             },
         );
-        ui.painter()
-            .line_segment([Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)], stroke);
-        ui.painter()
-            .line_segment([Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)], stroke);
+        ui.painter().line_segment(
+            [Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)],
+            stroke,
+        );
+        ui.painter().line_segment(
+            [Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)],
+            stroke,
+        );
         if close_resp.clicked() {
             self.close_or_hide(ctx);
         }
@@ -566,7 +568,8 @@ impl MiApp {
 
     fn render_step_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, width: f32) {
         let (track, _) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::hover());
-        ui.painter().rect_filled(track, CornerRadius::same(9), STEP_TRACK_BG);
+        ui.painter()
+            .rect_filled(track, CornerRadius::same(9), STEP_TRACK_BG);
         ui.painter().rect_stroke(
             track,
             CornerRadius::same(9),
@@ -611,8 +614,13 @@ impl MiApp {
                 ui.painter().rect_filled(r, CornerRadius::same(7), bg);
             }
             let text = if is_done { done_label } else { label };
-            ui.painter()
-                .text(r.center(), Align2::CENTER_CENTER, text, FontId::proportional(12.0), fg);
+            ui.painter().text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                text,
+                FontId::proportional(12.0),
+                fg,
+            );
             let resp = ui.interact(r, ui.id().with(("step_seg", i)), Sense::click());
             if resp.clicked() && target != self.screen {
                 self.navigate(ctx, target, false);
@@ -627,7 +635,8 @@ impl MiApp {
         // Main centered soft card matching step-1-login.png (smoother rounded corners)
         let card_h = 264.0_f32;
         let (card_rect, _) = ui.allocate_exact_size(Vec2::new(width, card_h), Sense::hover());
-        ui.painter().rect_filled(card_rect, CornerRadius::same(18), CARD_BG);
+        ui.painter()
+            .rect_filled(card_rect, CornerRadius::same(18), CARD_BG);
         ui.painter().rect_stroke(
             card_rect,
             CornerRadius::same(18),
@@ -642,11 +651,12 @@ impl MiApp {
                 .layout(Layout::top_down(Align::Center)),
         );
 
-        if let Some(acc) = self.account.clone() && !self.show_qr_panel {
+        if let Some(acc) = self.account.clone()
+            && !self.show_qr_panel
+        {
             child_ui.add_space(10.0);
             let av_size = 76.0_f32;
-            let (av_rect, _) =
-                child_ui.allocate_exact_size(Vec2::splat(av_size), Sense::hover());
+            let (av_rect, _) = child_ui.allocate_exact_size(Vec2::splat(av_size), Sense::hover());
             if let Some(tex) = &self.avatar_tex {
                 child_ui.painter().image(
                     tex.id(),
@@ -720,11 +730,12 @@ impl MiApp {
         } else {
             // QR Login panel (either logged out or user clicked "切换账号")
             if let Some(tex) = &self.qr_tex {
-                let (qr_rect, _) =
-                    child_ui.allocate_exact_size(Vec2::splat(146.0), Sense::hover());
-                child_ui
-                    .painter()
-                    .rect_filled(qr_rect.expand(4.0), CornerRadius::same(8), Color32::WHITE);
+                let (qr_rect, _) = child_ui.allocate_exact_size(Vec2::splat(146.0), Sense::hover());
+                child_ui.painter().rect_filled(
+                    qr_rect.expand(4.0),
+                    CornerRadius::same(8),
+                    Color32::WHITE,
+                );
                 child_ui.painter().image(
                     tex.id(),
                     qr_rect,
@@ -734,8 +745,7 @@ impl MiApp {
             } else if self.preview_mode {
                 draw_demo_qr(&mut child_ui, 146.0);
             } else {
-                let (qr_rect, _) =
-                    child_ui.allocate_exact_size(Vec2::splat(134.0), Sense::hover());
+                let (qr_rect, _) = child_ui.allocate_exact_size(Vec2::splat(134.0), Sense::hover());
                 child_ui
                     .painter()
                     .rect_filled(qr_rect, CornerRadius::same(10), Color32::WHITE);
@@ -756,7 +766,12 @@ impl MiApp {
             child_ui.add_space(10.0);
             child_ui.label(RichText::new(&self.qr_status).size(12.0).color(TEXT_MUTED));
             child_ui.add_space(10.0);
-            if soft_button(&mut child_ui, "生成 / 刷新扫码二维码", Vec2::new(180.0, 32.0)).clicked()
+            if soft_button(
+                &mut child_ui,
+                "生成 / 刷新扫码二维码",
+                Vec2::new(180.0, 32.0),
+            )
+            .clicked()
                 && let Some(d) = &self.daemon
             {
                 let _ = d.tx.try_send(DaemonCommand::StartQrLogin);
@@ -765,7 +780,8 @@ impl MiApp {
 
         // Centered quiet links: 切换账号 · 退出登录 · 刷新
         ui.add_space(16.0);
-        if let Some(clicked) = centered_link_bar(ui, width, &["切换账号", "退出登录", "刷新"]) {
+        if let Some(clicked) = centered_link_bar(ui, width, &["切换账号", "退出登录", "刷新"])
+        {
             match clicked {
                 0 => {
                     self.show_qr_panel = true;
@@ -861,8 +877,11 @@ impl MiApp {
             // Prominent Quick Send Files card inside Settings Hub
             ui.add_space(8.0);
             let (qcard, _) = ui.allocate_exact_size(Vec2::new(width, 48.0), Sense::hover());
-            ui.painter()
-                .rect_filled(qcard, CornerRadius::same(14), Color32::from_rgb(239, 246, 255));
+            ui.painter().rect_filled(
+                qcard,
+                CornerRadius::same(14),
+                Color32::from_rgb(239, 246, 255),
+            );
             ui.painter().rect_stroke(
                 qcard,
                 CornerRadius::same(14),
@@ -920,7 +939,8 @@ impl MiApp {
         // Card 1: 接收文件存储位置 (exact fixed geometry, zero clipping!)
         let card1_h = 114.0_f32;
         let (c1, _) = ui.allocate_exact_size(Vec2::new(width, card1_h), Sense::hover());
-        ui.painter().rect_filled(c1, CornerRadius::same(16), CARD_BG);
+        ui.painter()
+            .rect_filled(c1, CornerRadius::same(16), CARD_BG);
         ui.painter().rect_stroke(
             c1,
             CornerRadius::same(16),
@@ -962,8 +982,10 @@ impl MiApp {
         // Input + Browse row
         let browse_w = 72.0_f32;
         let input_w = inner_w - browse_w - 8.0;
-        let input_rect =
-            Rect::from_min_size(Pos2::new(c1.left() + pad, c1.top() + 34.0), Vec2::new(input_w, 30.0));
+        let input_rect = Rect::from_min_size(
+            Pos2::new(c1.left() + pad, c1.top() + 34.0),
+            Vec2::new(input_w, 30.0),
+        );
         let mut edit_ui = ui.new_child(egui::UiBuilder::new().max_rect(input_rect));
         let te = egui::TextEdit::singleline(&mut self.path_text)
             .desired_width(input_w)
@@ -1024,7 +1046,8 @@ impl MiApp {
         let row_h = 42.0_f32;
         let mut dirty = false;
         let (c2, _) = ui.allocate_exact_size(Vec2::new(width, row_h * 5.0 + 4.0), Sense::hover());
-        ui.painter().rect_filled(c2, CornerRadius::same(16), CARD_BG);
+        ui.painter()
+            .rect_filled(c2, CornerRadius::same(16), CARD_BG);
         ui.painter().rect_stroke(
             c2,
             CornerRadius::same(16),
@@ -1068,7 +1091,10 @@ impl MiApp {
             let r = Rect::from_min_size(Pos2::new(c2.left(), y), Vec2::new(width, row_h));
             if i > 0 {
                 ui.painter().line_segment(
-                    [Pos2::new(r.left() + pad, r.top()), Pos2::new(r.right() - pad, r.top())],
+                    [
+                        Pos2::new(r.left() + pad, r.top()),
+                        Pos2::new(r.right() - pad, r.top()),
+                    ],
                     Stroke::new(1.0_f32, DIVIDER),
                 );
             }
@@ -1079,7 +1105,8 @@ impl MiApp {
 
         // Card 3: 3 System toggles + Tray icon open mode sliding switch
         let (c3, _) = ui.allocate_exact_size(Vec2::new(width, row_h * 4.0 + 4.0), Sense::hover());
-        ui.painter().rect_filled(c3, CornerRadius::same(16), CARD_BG);
+        ui.painter()
+            .rect_filled(c3, CornerRadius::same(16), CARD_BG);
         ui.painter().rect_stroke(
             c3,
             CornerRadius::same(16),
@@ -1111,7 +1138,10 @@ impl MiApp {
             let r = Rect::from_min_size(Pos2::new(c3.left(), y), Vec2::new(width, row_h));
             if i > 0 {
                 ui.painter().line_segment(
-                    [Pos2::new(r.left() + pad, r.top()), Pos2::new(r.right() - pad, r.top())],
+                    [
+                        Pos2::new(r.left() + pad, r.top()),
+                        Pos2::new(r.right() - pad, r.top()),
+                    ],
                     Stroke::new(1.0_f32, DIVIDER),
                 );
             }
@@ -1165,9 +1195,11 @@ impl MiApp {
 
         ui.add_space(8.0);
         if self.feature_hub_mode {
-            if let Some(idx) =
-                centered_link_bar(ui, width, &["局域网设备", "解析日志", "运行日志", "退出程序"])
-            {
+            if let Some(idx) = centered_link_bar(
+                ui,
+                width,
+                &["局域网设备", "解析日志", "运行日志", "退出程序"],
+            ) {
                 match idx {
                     0 => {
                         self.show_devices_modal = true;
@@ -1209,11 +1241,17 @@ impl MiApp {
             .circle_stroke(center, 31.0, Stroke::new(1.5_f32, GREEN_BORDER));
         let ck_stroke = Stroke::new(3.2_f32, GREEN_TEXT);
         ui.painter().line_segment(
-            [Pos2::new(center.x - 11.0, center.y + 1.0), Pos2::new(center.x - 3.0, center.y + 9.0)],
+            [
+                Pos2::new(center.x - 11.0, center.y + 1.0),
+                Pos2::new(center.x - 3.0, center.y + 9.0),
+            ],
             ck_stroke,
         );
         ui.painter().line_segment(
-            [Pos2::new(center.x - 3.0, center.y + 9.0), Pos2::new(center.x + 12.0, center.y - 8.0)],
+            [
+                Pos2::new(center.x - 3.0, center.y + 9.0),
+                Pos2::new(center.x + 12.0, center.y - 8.0),
+            ],
             ck_stroke,
         );
 
@@ -1242,7 +1280,8 @@ impl MiApp {
         // Summary card: 4 fixed rows with clipped/elided values (ZERO overlap!)
         let row_h = 37.0_f32;
         let (card, _) = ui.allocate_exact_size(Vec2::new(width, row_h * 4.0 + 4.0), Sense::hover());
-        ui.painter().rect_filled(card, CornerRadius::same(16), CARD_BG);
+        ui.painter()
+            .rect_filled(card, CornerRadius::same(16), CARD_BG);
         ui.painter().rect_stroke(
             card,
             CornerRadius::same(16),
@@ -1285,7 +1324,10 @@ impl MiApp {
             let r = Rect::from_min_size(Pos2::new(card.left(), y), Vec2::new(width, row_h));
             if i > 0 {
                 ui.painter().line_segment(
-                    [Pos2::new(r.left() + pad, r.top()), Pos2::new(r.right() - pad, r.top())],
+                    [
+                        Pos2::new(r.left() + pad, r.top()),
+                        Pos2::new(r.right() - pad, r.top()),
+                    ],
                     Stroke::new(1.0_f32, DIVIDER),
                 );
             }
@@ -1349,7 +1391,8 @@ impl MiApp {
             } else {
                 ctx.request_repaint_after(std::time::Duration::from_millis(80));
                 let avail_h = (self.last_window_h - 86.0).max(240.0);
-                let (box_rect, _) = ui.allocate_exact_size(Vec2::new(width, avail_h), Sense::hover());
+                let (box_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(width, avail_h), Sense::hover());
                 let center = Pos2::new(box_rect.center().x, box_rect.center().y - 22.0);
                 let r = 46.0_f32;
                 let circle_color = if success { BLUE } else { RED };
@@ -1357,27 +1400,43 @@ impl MiApp {
                 let st = Stroke::new(5.5_f32, Color32::WHITE);
                 if success {
                     ui.painter().line_segment(
-                        [Pos2::new(center.x - 18.0, center.y + 1.0), Pos2::new(center.x - 5.0, center.y + 14.0)],
+                        [
+                            Pos2::new(center.x - 18.0, center.y + 1.0),
+                            Pos2::new(center.x - 5.0, center.y + 14.0),
+                        ],
                         st,
                     );
                     ui.painter().line_segment(
-                        [Pos2::new(center.x - 5.0, center.y + 14.0), Pos2::new(center.x + 20.0, center.y - 13.0)],
+                        [
+                            Pos2::new(center.x - 5.0, center.y + 14.0),
+                            Pos2::new(center.x + 20.0, center.y - 13.0),
+                        ],
                         st,
                     );
                 } else {
                     ui.painter().line_segment(
-                        [Pos2::new(center.x - 15.0, center.y - 15.0), Pos2::new(center.x + 15.0, center.y + 15.0)],
+                        [
+                            Pos2::new(center.x - 15.0, center.y - 15.0),
+                            Pos2::new(center.x + 15.0, center.y + 15.0),
+                        ],
                         st,
                     );
                     ui.painter().line_segment(
-                        [Pos2::new(center.x + 15.0, center.y - 15.0), Pos2::new(center.x - 15.0, center.y + 15.0)],
+                        [
+                            Pos2::new(center.x + 15.0, center.y - 15.0),
+                            Pos2::new(center.x - 15.0, center.y + 15.0),
+                        ],
                         st,
                     );
                 }
                 ui.painter().text(
                     Pos2::new(center.x, center.y + r + 24.0),
                     Align2::CENTER_CENTER,
-                    if success { "发送成功" } else { "发送失败" },
+                    if success {
+                        "发送成功"
+                    } else {
+                        "发送失败"
+                    },
                     FontId::proportional(19.0),
                     TEXT_PRIMARY,
                 );
@@ -1424,9 +1483,14 @@ impl MiApp {
 
         // Card 1: compact file-name card (ContextMenu) OR full add/drag queue (InApp)
         if is_ctx {
-            let card1_h = if self.send_queue.len() <= 1 { 62.0 } else { 88.0 };
+            let card1_h = if self.send_queue.len() <= 1 {
+                62.0
+            } else {
+                88.0
+            };
             let (c1, _) = ui.allocate_exact_size(Vec2::new(width, card1_h), Sense::hover());
-            ui.painter().rect_filled(c1, CornerRadius::same(14), CARD_BG);
+            ui.painter()
+                .rect_filled(c1, CornerRadius::same(14), CARD_BG);
             ui.painter().rect_stroke(
                 c1,
                 CornerRadius::same(14),
@@ -1436,12 +1500,21 @@ impl MiApp {
             let total_bytes: u64 = self
                 .send_queue
                 .iter()
-                .filter_map(|p| std::fs::metadata(p).ok().filter(|m| m.is_file()).map(|m| m.len()))
+                .filter_map(|p| {
+                    std::fs::metadata(p)
+                        .ok()
+                        .filter(|m| m.is_file())
+                        .map(|m| m.len())
+                })
                 .sum();
             let header = if self.send_queue.len() <= 1 {
                 "当前文件".to_string()
             } else {
-                format!("当前所选（{} 项 · {}）", self.send_queue.len(), crate::daemon::format_bytes(total_bytes))
+                format!(
+                    "当前所选（{} 项 · {}）",
+                    self.send_queue.len(),
+                    crate::daemon::format_bytes(total_bytes)
+                )
             };
             ui.painter().text(
                 Pos2::new(c1.left() + pad, c1.top() + 18.0),
@@ -1452,13 +1525,19 @@ impl MiApp {
             );
             let body_y = c1.top() + 31.0;
             let body_h = card1_h - 38.0;
-            let body_rect = Rect::from_min_size(Pos2::new(c1.left() + pad, body_y), Vec2::new(inner_w, body_h));
+            let body_rect = Rect::from_min_size(
+                Pos2::new(c1.left() + pad, body_y),
+                Vec2::new(inner_w, body_h),
+            );
             if self.send_queue.len() <= 1 {
                 let (name, meta) = self
                     .send_queue
                     .first()
                     .map(|p| {
-                        let n = p.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string());
+                        let n = p
+                            .file_name()
+                            .map(|x| x.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| p.display().to_string());
                         let m = match std::fs::metadata(p) {
                             Ok(md) if md.is_dir() => "文件夹".to_string(),
                             Ok(md) => crate::daemon::format_bytes(md.len()),
@@ -1499,7 +1578,10 @@ impl MiApp {
                                 Ok(md) => crate::daemon::format_bytes(md.len()),
                                 Err(_) => String::new(),
                             };
-                            let (rr, _) = ui.allocate_exact_size(Vec2::new(inner_w - 6.0, 21.0), Sense::hover());
+                            let (rr, _) = ui.allocate_exact_size(
+                                Vec2::new(inner_w - 6.0, 21.0),
+                                Sense::hover(),
+                            );
                             ui.painter().text(
                                 Pos2::new(rr.left(), rr.center().y),
                                 Align2::LEFT_CENTER,
@@ -1544,7 +1626,12 @@ impl MiApp {
             let total_bytes: u64 = self
                 .send_queue
                 .iter()
-                .filter_map(|p| std::fs::metadata(p).ok().filter(|m| m.is_file()).map(|m| m.len()))
+                .filter_map(|p| {
+                    std::fs::metadata(p)
+                        .ok()
+                        .filter(|m| m.is_file())
+                        .map(|m| m.len())
+                })
                 .sum();
             let queue_title = if self.send_queue.is_empty() {
                 "待发送文件".to_string()
@@ -1588,7 +1675,8 @@ impl MiApp {
                 Vec2::new(inner_w, 72.0),
             );
             if self.send_queue.is_empty() {
-                ui.painter().rect_filled(list_rect, CornerRadius::same(10), Color32::WHITE);
+                ui.painter()
+                    .rect_filled(list_rect, CornerRadius::same(10), Color32::WHITE);
                 ui.painter().rect_stroke(
                     list_rect,
                     CornerRadius::same(10),
@@ -1619,8 +1707,10 @@ impl MiApp {
                                 Ok(m) => crate::daemon::format_bytes(m.len()),
                                 Err(_) => "预览".to_string(),
                             };
-                            let (rr, _) =
-                                ui.allocate_exact_size(Vec2::new(inner_w - 6.0, 22.0), Sense::hover());
+                            let (rr, _) = ui.allocate_exact_size(
+                                Vec2::new(inner_w - 6.0, 22.0),
+                                Sense::hover(),
+                            );
                             ui.painter().text(
                                 Pos2::new(rr.left() + 2.0, rr.center().y),
                                 Align2::LEFT_CENTER,
@@ -1639,7 +1729,8 @@ impl MiApp {
                                 Pos2::new(rr.right() - 18.0, rr.center().y - 9.0),
                                 Vec2::splat(18.0),
                             );
-                            let xr = ui.interact(x_rect, ui.id().with(("rm_q", idx)), Sense::click());
+                            let xr =
+                                ui.interact(x_rect, ui.id().with(("rm_q", idx)), Sense::click());
                             ui.painter().text(
                                 x_rect.center(),
                                 Align2::CENTER_CENTER,
@@ -1658,8 +1749,10 @@ impl MiApp {
             }
 
             let btn_w = (inner_w - 8.0) * 0.5;
-            let add_f_rect =
-                Rect::from_min_size(Pos2::new(c1.left() + pad, c1.top() + 115.0), Vec2::new(btn_w, 28.0));
+            let add_f_rect = Rect::from_min_size(
+                Pos2::new(c1.left() + pad, c1.top() + 115.0),
+                Vec2::new(btn_w, 28.0),
+            );
             if paint_soft_button(ui, add_f_rect, "添加文件...", "btn_add_files").clicked()
                 && let Some(files) = rfd::FileDialog::new().pick_files()
             {
@@ -1686,7 +1779,8 @@ impl MiApp {
         // Card 2: Circular Device Orbs (click orb directly to send!)
         let card2_h = if is_ctx { 216.0_f32 } else { 196.0_f32 };
         let (c2, _) = ui.allocate_exact_size(Vec2::new(width, card2_h), Sense::hover());
-        ui.painter().rect_filled(c2, CornerRadius::same(16), CARD_BG);
+        ui.painter()
+            .rect_filled(c2, CornerRadius::same(16), CARD_BG);
         ui.painter().rect_stroke(
             c2,
             CornerRadius::same(16),
@@ -1708,7 +1802,11 @@ impl MiApp {
             Pos2::new(c2.right() - pad - 56.0, c2.top() + 8.0),
             Vec2::new(56.0, 24.0),
         );
-        let rf = ui.interact(refresh_rect, ui.id().with("send_refresh_dev"), Sense::click());
+        let rf = ui.interact(
+            refresh_rect,
+            ui.id().with("send_refresh_dev"),
+            Sense::click(),
+        );
         ui.painter().text(
             Pos2::new(refresh_rect.right(), refresh_rect.center().y),
             Align2::RIGHT_CENTER,
@@ -1758,10 +1856,8 @@ impl MiApp {
                 .id_salt("send_orb_scroll")
                 .max_height(orb_area.height())
                 .show(&mut orb_ui, |ui| {
-                    let (grid_rect, _) = ui.allocate_exact_size(
-                        Vec2::new(scroll_inner_w, content_h),
-                        Sense::hover(),
-                    );
+                    let (grid_rect, _) = ui
+                        .allocate_exact_size(Vec2::new(scroll_inner_w, content_h), Sense::hover());
                     for (r_idx, chunk) in devices.chunks(cols).enumerate() {
                         let y = grid_rect.top() + top_pad + r_idx as f32 * row_h;
                         let total_row_w = chunk.len() as f32 * cell_w;
@@ -1773,10 +1869,15 @@ impl MiApp {
                                 Pos2::new(start_x + c_idx as f32 * cell_w, y),
                                 Vec2::new(cell_w, row_h),
                             );
-                            let orb_center = Pos2::new(cell_rect.center().x, cell_rect.top() + 38.0);
+                            let orb_center =
+                                Pos2::new(cell_rect.center().x, cell_rect.top() + 38.0);
                             let orb_r = 31.0_f32;
                             let resp = ui
-                                .interact(cell_rect, ui.id().with(("send_orb", idx)), Sense::click())
+                                .interact(
+                                    cell_rect,
+                                    ui.id().with(("send_orb", idx)),
+                                    Sense::click(),
+                                )
                                 .on_hover_text(if can_send {
                                     format!("点击发送至 {} ({})", ep.name, ep.ip)
                                 } else if self.send_awaiting_result {
@@ -1817,7 +1918,11 @@ impl MiApp {
                             ui.painter().circle_filled(
                                 dot_pos,
                                 4.5,
-                                if is_conn { GREEN } else { Color32::from_rgb(148, 163, 184) },
+                                if is_conn {
+                                    GREEN
+                                } else {
+                                    Color32::from_rgb(148, 163, 184)
+                                },
                             );
 
                             // Clean centered device label below orb
@@ -1844,7 +1949,8 @@ impl MiApp {
                                     self.send_result_overlay = Some((
                                         true,
                                         format!("发送 → {}", ep.name),
-                                        std::time::Instant::now() + std::time::Duration::from_secs(2),
+                                        std::time::Instant::now()
+                                            + std::time::Duration::from_secs(2),
                                     ));
                                     self.send_queue.clear();
                                     ctx.request_repaint_after(std::time::Duration::from_millis(80));
@@ -1863,8 +1969,10 @@ impl MiApp {
             ui.add_space(6.0);
             let ratio = (tr.transferred as f32 / tr.total.max(1) as f32).clamp(0.0, 1.0);
             let (pr, _) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::hover());
-            let bar = Rect::from_min_size(Pos2::new(pr.left(), pr.top() + 16.0), Vec2::new(width, 6.0));
-            ui.painter().rect_filled(bar, CornerRadius::same(3), STEP_TRACK_BG);
+            let bar =
+                Rect::from_min_size(Pos2::new(pr.left(), pr.top() + 16.0), Vec2::new(width, 6.0));
+            ui.painter()
+                .rect_filled(bar, CornerRadius::same(3), STEP_TRACK_BG);
             if ratio > 0.01 {
                 ui.painter().rect_filled(
                     Rect::from_min_size(bar.min, Vec2::new((width * ratio).max(6.0), 6.0)),
@@ -1943,7 +2051,11 @@ impl MiApp {
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(&self.session_status).size(12.0).color(TEXT_MUTED));
+                        ui.label(
+                            RichText::new(&self.session_status)
+                                .size(12.0)
+                                .color(TEXT_MUTED),
+                        );
                         if soft_button(ui, "刷新扫描", Vec2::new(76.0, 26.0)).clicked()
                             && let Some(d) = &self.daemon
                         {
@@ -1952,7 +2064,13 @@ impl MiApp {
                     });
                     ui.separator();
                     if self.devices.is_empty() {
-                        ui.label(RichText::new("暂未发现设备，请确保与手机/平板同一局域网并登录同一小米账号。").size(12.0).color(TEXT_MUTED));
+                        ui.label(
+                            RichText::new(
+                                "暂未发现设备，请确保与手机/平板同一局域网并登录同一小米账号。",
+                            )
+                            .size(12.0)
+                            .color(TEXT_MUTED),
+                        );
                     } else {
                         for ep in self.devices.clone() {
                             let is_conn = self.connected_peers.contains(&(ep.ip, ep.port));
@@ -1964,14 +2082,19 @@ impl MiApp {
                                         if is_conn { "已连接" } else { "已发现" }
                                     ))
                                     .size(12.5)
-                                    .color(if is_conn { GREEN_TEXT } else { TEXT_PRIMARY }),
+                                    .color(if is_conn {
+                                        GREEN_TEXT
+                                    } else {
+                                        TEXT_PRIMARY
+                                    }),
                                 );
                                 if soft_button(ui, "连接", Vec2::new(48.0, 24.0)).clicked()
                                     && let Some(d) = &self.daemon
                                 {
                                     let _ = d.tx.try_send(DaemonCommand::ConnectDevice(ep.clone()));
                                 }
-                                if soft_button(ui, "发送文件", Vec2::new(66.0, 24.0)).clicked() {
+                                if soft_button(ui, "发送文件", Vec2::new(66.0, 24.0)).clicked()
+                                {
                                     self.show_devices_modal = false;
                                     self.send_mode = SendUiMode::InApp;
                                     self.navigate(ctx, Screen::SendFiles, true);
@@ -1981,10 +2104,21 @@ impl MiApp {
                     }
                     if let Some(tr) = &self.transfer {
                         ui.separator();
-                        let ratio = (tr.transferred as f32 / tr.total.max(1) as f32).clamp(0.0, 1.0);
-                        ui.label(RichText::new(format!("{} · {}", tr.status, tr.filename)).size(12.0).color(if tr.failed { RED } else { TEXT_PRIMARY }));
-                        ui.add(egui::ProgressBar::new(ratio).fill(if tr.failed { RED } else { BLUE }));
-                        if tr.failed && soft_button(ui, "解析日志定位原因", Vec2::new(124.0, 26.0)).clicked() {
+                        let ratio =
+                            (tr.transferred as f32 / tr.total.max(1) as f32).clamp(0.0, 1.0);
+                        ui.label(
+                            RichText::new(format!("{} · {}", tr.status, tr.filename))
+                                .size(12.0)
+                                .color(if tr.failed { RED } else { TEXT_PRIMARY }),
+                        );
+                        ui.add(egui::ProgressBar::new(ratio).fill(if tr.failed {
+                            RED
+                        } else {
+                            BLUE
+                        }));
+                        if tr.failed
+                            && soft_button(ui, "解析日志定位原因", Vec2::new(124.0, 26.0)).clicked()
+                        {
                             self.show_devices_modal = false;
                             self.diag_report = Some(diagnostics::run_diagnostics(&self.config));
                             self.diag_copied = false;
@@ -2005,11 +2139,13 @@ impl MiApp {
                 .fixed_size(Vec2::new(388.0, 290.0))
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
-                    egui::ScrollArea::vertical().max_height(206.0).show(ui, |ui| {
-                        for line in self.logs.iter().rev() {
-                            ui.label(RichText::new(line).size(11.5).color(TEXT_SECONDARY));
-                        }
-                    });
+                    egui::ScrollArea::vertical()
+                        .max_height(206.0)
+                        .show(ui, |ui| {
+                            for line in self.logs.iter().rev() {
+                                ui.label(RichText::new(line).size(11.5).color(TEXT_SECONDARY));
+                            }
+                        });
                     ui.separator();
                     ui.horizontal(|ui| {
                         if soft_button(ui, "解析日志", Vec2::new(84.0, 26.0)).clicked() {
@@ -2281,19 +2417,21 @@ impl eframe::App for MiApp {
             .stroke(Stroke::new(1.0_f32, OUTER_BORDER))
             .inner_margin(Margin::symmetric(24, 16));
 
-        egui::CentralPanel::default().frame(outer_frame).show(ctx, |ui| {
-            // Exact manual vertical spacing across all pages so fixed window heights never clip!
-            ui.spacing_mut().item_spacing.y = 0.0;
-            let width = WIN_W - 48.0;
-            self.render_header(ui, ctx, frame, width);
-            ui.add_space(10.0);
-            match self.screen {
-                Screen::Login => self.render_login(ui, ctx, width),
-                Screen::Settings => self.render_settings(ui, ctx, width),
-                Screen::Launch => self.render_launch(ui, ctx, width),
-                Screen::SendFiles => self.render_send_files(ui, ctx, width),
-            }
-        });
+        egui::CentralPanel::default()
+            .frame(outer_frame)
+            .show(ctx, |ui| {
+                // Exact manual vertical spacing across all pages so fixed window heights never clip!
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let width = WIN_W - 48.0;
+                self.render_header(ui, ctx, frame, width);
+                ui.add_space(10.0);
+                match self.screen {
+                    Screen::Login => self.render_login(ui, ctx, width),
+                    Screen::Settings => self.render_settings(ui, ctx, width),
+                    Screen::Launch => self.render_launch(ui, ctx, width),
+                    Screen::SendFiles => self.render_send_files(ui, ctx, width),
+                }
+            });
 
         self.render_modals(ctx);
     }
@@ -2306,9 +2444,8 @@ impl eframe::App for MiApp {
             let is_send = self.screen == Screen::SendFiles;
             let _ = AppConfig::save_window_pos(is_send, pos);
             if let Some(d) = &self.daemon {
-                let _ = d
-                    .tx
-                    .try_send(DaemonCommand::UpdateWindowPos { is_send, pos });
+                let _ =
+                    d.tx.try_send(DaemonCommand::UpdateWindowPos { is_send, pos });
             }
         }
         // Never shut down the background daemon when closing the Settings window!
@@ -2320,12 +2457,7 @@ impl eframe::App for MiApp {
     }
 }
 
-fn paint_tray_mode_row(
-    ui: &mut egui::Ui,
-    row: Rect,
-    pad: f32,
-    mode: &mut TrayOpenMode,
-) -> bool {
+fn paint_tray_mode_row(ui: &mut egui::Ui, row: Rect, pad: f32, mode: &mut TrayOpenMode) -> bool {
     ui.painter().text(
         Pos2::new(row.left() + pad, row.center().y - 7.5),
         Align2::LEFT_CENTER,
@@ -2368,7 +2500,8 @@ fn paint_tray_mode_row(
     }
     let is_right = *mode == TrayOpenMode::RightClick;
     let t = ui.ctx().animate_bool_responsive(resp.id, is_right);
-    ui.painter().rect_filled(track, CornerRadius::same(13), STEP_TRACK_BG);
+    ui.painter()
+        .rect_filled(track, CornerRadius::same(13), STEP_TRACK_BG);
     ui.painter().rect_stroke(
         track,
         CornerRadius::same(13),
@@ -2377,21 +2510,33 @@ fn paint_tray_mode_row(
     );
     let thumb_w = (track_w - 6.0) * 0.5;
     let thumb_x = egui::lerp(track.left() + 3.0..=track.left() + 3.0 + thumb_w, t);
-    let thumb = Rect::from_min_size(Pos2::new(thumb_x, track.top() + 3.0), Vec2::new(thumb_w, track_h - 6.0));
-    ui.painter().rect_filled(thumb, CornerRadius::same(10), BLUE);
+    let thumb = Rect::from_min_size(
+        Pos2::new(thumb_x, track.top() + 3.0),
+        Vec2::new(thumb_w, track_h - 6.0),
+    );
+    ui.painter()
+        .rect_filled(thumb, CornerRadius::same(10), BLUE);
     ui.painter().text(
         Pos2::new(track.left() + track_w * 0.25 + 1.0, track.center().y),
         Align2::CENTER_CENTER,
         "双击",
         FontId::proportional(11.0),
-        if is_right { TEXT_SECONDARY } else { Color32::WHITE },
+        if is_right {
+            TEXT_SECONDARY
+        } else {
+            Color32::WHITE
+        },
     );
     ui.painter().text(
         Pos2::new(track.left() + track_w * 0.75 - 1.0, track.center().y),
         Align2::CENTER_CENTER,
         "右键",
         FontId::proportional(11.0),
-        if is_right { Color32::WHITE } else { TEXT_SECONDARY },
+        if is_right {
+            Color32::WHITE
+        } else {
+            TEXT_SECONDARY
+        },
     );
     changed
 }
@@ -2408,7 +2553,10 @@ fn paint_toggle_row(
     let toggle_w = 40.0_f32;
     let toggle_h = 22.0_f32;
     let toggle_rect = Rect::from_min_size(
-        Pos2::new(row.right() - pad - toggle_w, row.center().y - toggle_h * 0.5),
+        Pos2::new(
+            row.right() - pad - toggle_w,
+            row.center().y - toggle_h * 0.5,
+        ),
         Vec2::new(toggle_w, toggle_h),
     );
     ui.painter().text(
@@ -2437,9 +2585,15 @@ fn paint_toggle_row(
     let fill = if *on { BLUE } else { TOGGLE_OFF };
     ui.painter()
         .rect_filled(toggle_rect, CornerRadius::same(11), fill);
-    let knob_x = egui::lerp(toggle_rect.left() + 11.0..=toggle_rect.right() - 11.0, how_on);
-    ui.painter()
-        .circle_filled(Pos2::new(knob_x, toggle_rect.center().y), 8.5, Color32::WHITE);
+    let knob_x = egui::lerp(
+        toggle_rect.left() + 11.0..=toggle_rect.right() - 11.0,
+        how_on,
+    );
+    ui.painter().circle_filled(
+        Pos2::new(knob_x, toggle_rect.center().y),
+        8.5,
+        Color32::WHITE,
+    );
     changed
 }
 
@@ -2465,13 +2619,31 @@ fn primary_button(ui: &mut egui::Ui, label: &str, width: f32, height: f32) -> eg
 
 fn soft_button(ui: &mut egui::Ui, label: &str, size: Vec2) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    paint_button_body(ui, rect, &resp, label, BTN_SOFT_BG, BTN_SOFT_HOVER, TEXT_PRIMARY, 12.0);
+    paint_button_body(
+        ui,
+        rect,
+        &resp,
+        label,
+        BTN_SOFT_BG,
+        BTN_SOFT_HOVER,
+        TEXT_PRIMARY,
+        12.0,
+    );
     resp
 }
 
 fn paint_soft_button(ui: &mut egui::Ui, rect: Rect, label: &str, id: &str) -> egui::Response {
     let resp = ui.interact(rect, ui.id().with(id), Sense::click());
-    paint_button_body(ui, rect, &resp, label, BTN_SOFT_BG, BTN_SOFT_HOVER, TEXT_PRIMARY, 12.0);
+    paint_button_body(
+        ui,
+        rect,
+        &resp,
+        label,
+        BTN_SOFT_BG,
+        BTN_SOFT_HOVER,
+        TEXT_PRIMARY,
+        12.0,
+    );
     resp
 }
 
@@ -2482,7 +2654,16 @@ fn paint_preset_button(
     id: impl std::hash::Hash,
 ) -> egui::Response {
     let resp = ui.interact(rect, ui.id().with(id), Sense::click());
-    paint_button_body(ui, rect, &resp, label, Color32::WHITE, BTN_SOFT_BG, TEXT_SECONDARY, 11.0);
+    paint_button_body(
+        ui,
+        rect,
+        &resp,
+        label,
+        Color32::WHITE,
+        BTN_SOFT_BG,
+        TEXT_SECONDARY,
+        11.0,
+    );
     resp
 }
 
@@ -2519,9 +2700,19 @@ fn centered_link_bar(ui: &mut egui::Ui, width: f32, items: &[&str]) -> Option<us
     let font = FontId::proportional(12.0);
     let widths: Vec<f32> = items
         .iter()
-        .map(|s| ui.painter().layout_no_wrap((*s).into(), font.clone(), TEXT_SECONDARY).size().x + 8.0)
+        .map(|s| {
+            ui.painter()
+                .layout_no_wrap((*s).into(), font.clone(), TEXT_SECONDARY)
+                .size()
+                .x
+                + 8.0
+        })
         .collect();
-    let sep_w = ui.painter().layout_no_wrap(sep.into(), font.clone(), TEXT_MUTED).size().x;
+    let sep_w = ui
+        .painter()
+        .layout_no_wrap(sep.into(), font.clone(), TEXT_MUTED)
+        .size()
+        .x;
     let total_w: f32 = widths.iter().sum::<f32>() + sep_w * items.len().saturating_sub(1) as f32;
 
     let (row, _) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::hover());
@@ -2535,8 +2726,13 @@ fn centered_link_bar(ui: &mut egui::Ui, width: f32, items: &[&str]) -> Option<us
         } else {
             TEXT_SECONDARY
         };
-        ui.painter()
-            .text(r.center(), Align2::CENTER_CENTER, *label, font.clone(), color);
+        ui.painter().text(
+            r.center(),
+            Align2::CENTER_CENTER,
+            *label,
+            font.clone(),
+            color,
+        );
         if resp.clicked() {
             clicked = Some(i);
         }
@@ -2561,8 +2757,10 @@ fn draw_device_glyph(ui: &egui::Ui, c: Pos2, device_type: u32, fg: Color32, scal
         // Tablet (2)
         2 => {
             let r = Rect::from_center_size(c, Vec2::new(18.0 * scale, 14.0 * scale));
-            ui.painter().rect_stroke(r, CornerRadius::same(2), stroke, StrokeKind::Middle);
-            ui.painter().circle_filled(Pos2::new(r.right() - 2.6 * scale, c.y), 1.1 * scale, fg);
+            ui.painter()
+                .rect_stroke(r, CornerRadius::same(2), stroke, StrokeKind::Middle);
+            ui.painter()
+                .circle_filled(Pos2::new(r.right() - 2.6 * scale, c.y), 1.1 * scale, fg);
         }
         // PC / Laptop (4, 21)
         4 | 21 => {
@@ -2570,7 +2768,8 @@ fn draw_device_glyph(ui: &egui::Ui, c: Pos2, device_type: u32, fg: Color32, scal
                 Pos2::new(c.x, c.y - 1.5 * scale),
                 Vec2::new(16.0 * scale, 11.0 * scale),
             );
-            ui.painter().rect_stroke(screen, CornerRadius::same(2), stroke, StrokeKind::Middle);
+            ui.painter()
+                .rect_stroke(screen, CornerRadius::same(2), stroke, StrokeKind::Middle);
             ui.painter().line_segment(
                 [
                     Pos2::new(c.x - 10.0 * scale, c.y + 6.0 * scale),
@@ -2582,7 +2781,8 @@ fn draw_device_glyph(ui: &egui::Ui, c: Pos2, device_type: u32, fg: Color32, scal
         // Phone (1 or default)
         _ => {
             let r = Rect::from_center_size(c, Vec2::new(12.0 * scale, 19.0 * scale));
-            ui.painter().rect_stroke(r, CornerRadius::same(2), stroke, StrokeKind::Middle);
+            ui.painter()
+                .rect_stroke(r, CornerRadius::same(2), stroke, StrokeKind::Middle);
             ui.painter().line_segment(
                 [
                     Pos2::new(c.x - 2.2 * scale, r.bottom() - 2.5 * scale),
@@ -2606,7 +2806,11 @@ fn ellipsize_orb_name(s: &str, max_chars: usize) -> String {
 #[allow(dead_code)]
 fn draw_device_icon(ui: &egui::Ui, rect: Rect, device_type: u32, connected: bool) {
     let bg = if connected { GREEN_BG } else { STEP_TRACK_BG };
-    let fg = if connected { GREEN_TEXT } else { TEXT_SECONDARY };
+    let fg = if connected {
+        GREEN_TEXT
+    } else {
+        TEXT_SECONDARY
+    };
     ui.painter().rect_filled(rect, CornerRadius::same(9), bg);
     draw_device_glyph(ui, rect.center(), device_type, fg, 1.0);
 }
@@ -2618,8 +2822,11 @@ fn draw_default_avatar(ui: &egui::Ui, rect: Rect) {
         .circle_filled(c, rad, Color32::from_rgb(99, 130, 246));
     ui.painter()
         .circle_filled(Pos2::new(c.x, c.y - rad * 0.16), rad * 0.30, Color32::WHITE);
-    ui.painter()
-        .circle_filled(Pos2::new(c.x, c.y + rad * 0.56), rad * 0.52, Color32::from_rgb(241, 245, 249));
+    ui.painter().circle_filled(
+        Pos2::new(c.x, c.y + rad * 0.56),
+        rad * 0.52,
+        Color32::from_rgb(241, 245, 249),
+    );
 }
 
 fn make_circular_rgba(img: &image::DynamicImage, size: u32) -> Vec<u8> {
@@ -2691,16 +2898,21 @@ fn draw_demo_qr(ui: &mut egui::Ui, size: f32) {
         let matrix = code.to_colors();
         let w = code.width();
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-        ui.painter().rect_filled(rect, CornerRadius::same(8), Color32::WHITE);
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(8), Color32::WHITE);
         let cell = (size - 16.0) / w as f32;
         for y in 0..w {
             for x in 0..w {
                 if matrix[y * w + x] == qrcode::Color::Dark {
                     let r = Rect::from_min_size(
-                        Pos2::new(rect.left() + 8.0 + x as f32 * cell, rect.top() + 8.0 + y as f32 * cell),
+                        Pos2::new(
+                            rect.left() + 8.0 + x as f32 * cell,
+                            rect.top() + 8.0 + y as f32 * cell,
+                        ),
                         Vec2::splat(cell),
                     );
-                    ui.painter().rect_filled(r, CornerRadius::ZERO, TEXT_PRIMARY);
+                    ui.painter()
+                        .rect_filled(r, CornerRadius::ZERO, TEXT_PRIMARY);
                 }
             }
         }
@@ -2729,8 +2941,12 @@ fn install_light_theme_and_fonts(ctx: &egui::Context) {
         r"C:\Windows\Fonts\MiSans-Regular.ttf".to_string(),
     ];
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        candidates.push(format!(r"{local}\Microsoft\Windows\Fonts\MiSans-Regular.otf"));
-        candidates.push(format!(r"{local}\Microsoft\Windows\Fonts\MiSans-Regular.ttf"));
+        candidates.push(format!(
+            r"{local}\Microsoft\Windows\Fonts\MiSans-Regular.otf"
+        ));
+        candidates.push(format!(
+            r"{local}\Microsoft\Windows\Fonts\MiSans-Regular.ttf"
+        ));
     }
     candidates.extend([
         "/usr/share/fonts/opentype/misans/MiSans-Regular.otf".to_string(),

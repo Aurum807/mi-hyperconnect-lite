@@ -406,8 +406,7 @@ async fn with_channel(
         let _ = channel.close().await;
         return Ok(None);
     }
-    crate::common::lock_or_recover(&context.channels, "clipboard.channels")
-        .push(channel.clone());
+    crate::common::lock_or_recover(&context.channels, "clipboard.channels").push(channel.clone());
     Ok(Some(channel))
 }
 async fn release(context: &ContextData, channel: &Channel) {

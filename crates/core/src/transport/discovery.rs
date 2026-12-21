@@ -562,10 +562,7 @@ pub async fn discover_all(duration: Duration) -> Result<Vec<DeviceEndpoint>> {
     Ok(by_peer.into_values().collect())
 }
 
-fn resolve_service_info(
-    info: &mdns_sd::ServiceInfo,
-    local_ip: Ipv4Addr,
-) -> Option<DeviceEndpoint> {
+fn resolve_service_info(info: &mdns_sd::ServiceInfo, local_ip: Ipv4Addr) -> Option<DeviceEndpoint> {
     let instance = info.get_fullname().to_lowercase();
     let encoded: Vec<u8> = info
         .get_properties()
@@ -645,7 +642,9 @@ impl MdnsWatcher {
         self.local_ips = next_ips.clone();
         if changed {
             tracing::info!("mDNS network interfaces updated: {next_ips:?}");
-            let _ = self.tx.try_send(MdnsEvent::NetworkChanged(next_ips.clone()));
+            let _ = self
+                .tx
+                .try_send(MdnsEvent::NetworkChanged(next_ips.clone()));
         }
         for ip in next_ips {
             if let Err(err) = self.spawn_for_ip(ip) {

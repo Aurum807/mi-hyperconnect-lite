@@ -151,8 +151,7 @@ pub(crate) async fn receive_file(
     opts.write(true).create_new(true);
     #[cfg(unix)]
     opts.mode(0o600);
-    let mut file = match opts.open(destination).await
-    {
+    let mut file = match opts.open(destination).await {
         Ok(file) => file,
         Err(error) => {
             let _ = channel.send_raw(&files::event(task, FAILED)).await;

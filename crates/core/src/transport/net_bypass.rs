@@ -8,10 +8,7 @@ use tokio::net::{TcpSocket, UdpSocket};
 
 #[cfg(target_os = "windows")]
 mod imp {
-    use std::{
-        net::Ipv4Addr,
-        os::windows::io::AsRawSocket,
-    };
+    use std::{net::Ipv4Addr, os::windows::io::AsRawSocket};
 
     const IPPROTO_IP: i32 = 0;
     const IP_UNICAST_IF: i32 = 31;
@@ -94,7 +91,9 @@ mod imp {
             )
         };
         if rc == 0 {
-            tracing::debug!("LAN socket pinned to physical if_index={if_index} ({local_ip}) via IP_UNICAST_IF");
+            tracing::debug!(
+                "LAN socket pinned to physical if_index={if_index} ({local_ip}) via IP_UNICAST_IF"
+            );
         } else {
             tracing::debug!("IP_UNICAST_IF failed on if_index={if_index} ({local_ip}), rc={rc}");
         }

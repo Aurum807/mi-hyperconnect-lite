@@ -13,9 +13,9 @@ use std::sync::{
     atomic::{AtomicU8, Ordering},
     mpsc,
 };
-use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 #[cfg(not(target_os = "windows"))]
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 #[cfg_attr(target_os = "windows", allow(dead_code))]
 pub enum TrayAction {
@@ -73,13 +73,12 @@ struct SharedTrayDispatch {
 }
 
 static INIT_HANDLER: Once = Once::new();
-static DISPATCH: std::sync::LazyLock<SharedTrayDispatch> = std::sync::LazyLock::new(|| {
-    SharedTrayDispatch {
+static DISPATCH: std::sync::LazyLock<SharedTrayDispatch> =
+    std::sync::LazyLock::new(|| SharedTrayDispatch {
         mode: AtomicU8::new(0),
         tx: Mutex::new(None),
         wake: Mutex::new(None),
-    }
-});
+    });
 
 fn ensure_global_handler() {
     INIT_HANDLER.call_once(|| {
@@ -118,7 +117,9 @@ pub struct AppTray {
 impl AppTray {
     pub fn new(wake: Arc<dyn Fn() + Send + Sync>, open_mode: TrayOpenMode) -> Result<Self> {
         let (tx, rx) = mpsc::channel();
-        DISPATCH.mode.store(mode_to_u8(open_mode), Ordering::Release);
+        DISPATCH
+            .mode
+            .store(mode_to_u8(open_mode), Ordering::Release);
         *DISPATCH.tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
         *DISPATCH.wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(wake);
         ensure_global_handler();
@@ -159,7 +160,9 @@ impl AppTray {
     }
 
     pub fn set_mode(&self, open_mode: TrayOpenMode) {
-        DISPATCH.mode.store(mode_to_u8(open_mode), Ordering::Release);
+        DISPATCH
+            .mode
+            .store(mode_to_u8(open_mode), Ordering::Release);
         let _ = self.tray.set_tooltip(Some(tooltip_for_mode(open_mode)));
         tracing::info!("[tray] updated open_mode={open_mode:?}");
     }
@@ -344,9 +347,7 @@ pub fn run_daemon_tray_loop(
     let mut cur_show = initial_show;
     let mut cur_mode = initial_mode;
     let mut tray: Option<AppTray> = AppTray::new(wake.clone(), cur_mode).ok();
-    if !cur_show
-        && let Some(t) = &tray
-    {
+    if !cur_show && let Some(t) = &tray {
         t.set_visible(false);
     }
     loop {
@@ -411,23 +412,47 @@ mod tests {
         let m = TrayOpenMode::DoubleClick;
         assert!(should_open_hub(m, &dummy_dblclick(MouseButton::Left)));
         assert!(!should_open_hub(m, &dummy_dblclick(MouseButton::Right)));
-        assert!(!should_open_hub(m, &dummy_click(MouseButton::Left, MouseButtonState::Up)));
-        assert!(!should_open_hub(m, &dummy_click(MouseButton::Right, MouseButtonState::Up)));
-        assert!(!should_open_hub(m, &dummy_click(MouseButton::Right, MouseButtonState::Down)));
+        assert!(!should_open_hub(
+            m,
+            &dummy_click(MouseButton::Left, MouseButtonState::Up)
+        ));
+        assert!(!should_open_hub(
+            m,
+            &dummy_click(MouseButton::Right, MouseButtonState::Up)
+        ));
+        assert!(!should_open_hub(
+            m,
+            &dummy_click(MouseButton::Right, MouseButtonState::Down)
+        ));
     }
 
     #[test]
     fn right_click_mode_only_triggers_on_right_up() {
         let m = TrayOpenMode::RightClick;
-        assert!(should_open_hub(m, &dummy_click(MouseButton::Right, MouseButtonState::Up)));
-        assert!(!should_open_hub(m, &dummy_click(MouseButton::Right, MouseButtonState::Down)));
+        assert!(should_open_hub(
+            m,
+            &dummy_click(MouseButton::Right, MouseButtonState::Up)
+        ));
+        assert!(!should_open_hub(
+            m,
+            &dummy_click(MouseButton::Right, MouseButtonState::Down)
+        ));
         assert!(!should_open_hub(m, &dummy_dblclick(MouseButton::Left)));
-        assert!(!should_open_hub(m, &dummy_click(MouseButton::Left, MouseButtonState::Up)));
+        assert!(!should_open_hub(
+            m,
+            &dummy_click(MouseButton::Left, MouseButtonState::Up)
+        ));
     }
 
     #[test]
     fn mode_u8_encoding_roundtrips() {
-        assert_eq!(u8_to_mode(mode_to_u8(TrayOpenMode::DoubleClick)), TrayOpenMode::DoubleClick);
-        assert_eq!(u8_to_mode(mode_to_u8(TrayOpenMode::RightClick)), TrayOpenMode::RightClick);
+        assert_eq!(
+            u8_to_mode(mode_to_u8(TrayOpenMode::DoubleClick)),
+            TrayOpenMode::DoubleClick
+        );
+        assert_eq!(
+            u8_to_mode(mode_to_u8(TrayOpenMode::RightClick)),
+            TrayOpenMode::RightClick
+        );
     }
 }

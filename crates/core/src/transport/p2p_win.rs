@@ -286,7 +286,8 @@ mod imp {
             let mut negotiated = 0u32;
             let mut handle = 0isize;
             // SAFETY: Out-pointers reference valid writable locals; `reserved` is null per Win32 spec.
-            let rc = unsafe { WlanOpenHandle(2, core::ptr::null_mut(), &mut negotiated, &mut handle) };
+            let rc =
+                unsafe { WlanOpenHandle(2, core::ptr::null_mut(), &mut negotiated, &mut handle) };
             if rc != 0 || handle == 0 {
                 return None;
             }
@@ -619,7 +620,9 @@ mod imp {
                         continue;
                     }
                     match std::fs::remove_file(&path) {
-                        Ok(()) => tracing::info!("[p2p] removed stale temp XML: {}", path.display()),
+                        Ok(()) => {
+                            tracing::info!("[p2p] removed stale temp XML: {}", path.display())
+                        }
                         Err(err) => tracing::warn!(
                             "[p2p] failed to remove stale temp XML {}: {err}",
                             path.display()
@@ -674,7 +677,9 @@ mod imp {
                 .filter(|s| !s.starts_with(P2P_PROFILE_PREFIX))
         {
             let rc = wlan.connect_profile(&prev);
-            tracing::info!("[p2p] restored previous WLAN profile after crash recovery: {prev} (rc={rc})");
+            tracing::info!(
+                "[p2p] restored previous WLAN profile after crash recovery: {prev} (rc={rc})"
+            );
         } else if removed > 0 {
             tracing::info!("[p2p] startup cleanup removed {removed} stale P2P WLAN profile(s)");
         }
@@ -721,11 +726,7 @@ mod imp {
                 return;
             }
             crate::warn_on_err!(
-                run_netsh(&[
-                    "wlan",
-                    "disconnect",
-                    &format!("interface={}", self.iface),
-                ]),
+                run_netsh(&["wlan", "disconnect", &format!("interface={}", self.iface),]),
                 "[p2p] netsh wlan disconnect failed"
             );
             crate::warn_on_err!(
@@ -800,7 +801,10 @@ mod imp {
         client_ip: Option<Ipv4Addr>,
         deadline: Instant,
     ) -> Result<(Ipv4Addr, P2pProfileGuard)> {
-        ensure!(!ssid.is_empty() && ssid.len() <= 32, "invalid P2P SSID length");
+        ensure!(
+            !ssid.is_empty() && ssid.len() <= 32,
+            "invalid P2P SSID length"
+        );
         ensure!(!password.is_empty(), "empty P2P passphrase");
 
         let profile_name = p2p_profile_name(ssid);
@@ -849,7 +853,9 @@ mod imp {
                         std::thread::sleep(Duration::from_millis(20));
                     }
                     guard.cleanup();
-                    bail!("timed out waiting for DHCP address in P2P subnet {kcp_ip}/24 on {iface}");
+                    bail!(
+                        "timed out waiting for DHCP address in P2P subnet {kcp_ip}/24 on {iface}"
+                    );
                 }
                 Err((rc, reason)) => {
                     clear_restore_state();
@@ -1193,10 +1199,26 @@ There is 1 interface on the system:
     fn skip_restore_cleanup_respects_live_owner_pid() {
         let me = std::process::id();
         assert!(!super::imp::should_skip_restore_cleanup(None, me, |_| true));
-        assert!(!super::imp::should_skip_restore_cleanup(Some(0), me, |_| true));
-        assert!(!super::imp::should_skip_restore_cleanup(Some(me), me, |_| true));
-        assert!(super::imp::should_skip_restore_cleanup(Some(me + 1), me, |_| true));
-        assert!(!super::imp::should_skip_restore_cleanup(Some(me + 1), me, |_| false));
+        assert!(!super::imp::should_skip_restore_cleanup(
+            Some(0),
+            me,
+            |_| true
+        ));
+        assert!(!super::imp::should_skip_restore_cleanup(
+            Some(me),
+            me,
+            |_| true
+        ));
+        assert!(super::imp::should_skip_restore_cleanup(
+            Some(me + 1),
+            me,
+            |_| true
+        ));
+        assert!(!super::imp::should_skip_restore_cleanup(
+            Some(me + 1),
+            me,
+            |_| false
+        ));
         assert!(super::imp::is_process_alive(me));
     }
 }

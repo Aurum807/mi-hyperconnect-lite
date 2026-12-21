@@ -31,8 +31,7 @@ use x509_cert::{
 };
 
 const OID_CN: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.3");
-const OID_ECDSA_WITH_SHA256: ObjectIdentifier =
-    ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2");
+const OID_ECDSA_WITH_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2");
 
 fn device_subject(uid: &str, device_id: &str, device_type: u32) -> String {
     let device = URL_SAFE_NO_PAD.encode(Sha256::digest(device_id.as_bytes()));
@@ -647,7 +646,12 @@ impl AccountStore {
         Ok(record)
     }
 
-    pub fn update_profile(&self, id: &str, label: String, avatar_path: Option<PathBuf>) -> Result<()> {
+    pub fn update_profile(
+        &self,
+        id: &str,
+        label: String,
+        avatar_path: Option<PathBuf>,
+    ) -> Result<()> {
         let mut index = self.load_index()?;
         if let Some(rec) = index.accounts.iter_mut().find(|r| r.id == id) {
             if !label.trim().is_empty() {
@@ -739,7 +743,10 @@ impl AccountStore {
         let mut index = self.load_index()?;
         let before = index.accounts.len();
         index.accounts.retain(|r| r.id != id);
-        ensure!(index.accounts.len() < before, "account record not found: {id}");
+        ensure!(
+            index.accounts.len() < before,
+            "account record not found: {id}"
+        );
         if index.active_id.as_deref() == Some(id) {
             index.active_id = index.accounts.first().map(|r| r.id.clone());
         }

@@ -68,7 +68,10 @@ mod imp {
     }
 
     fn to_wide(s: &str) -> Vec<u16> {
-        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
     }
 
     fn set_sz(subkey: &str, name: Option<&str>, val: &str) -> Result<()> {

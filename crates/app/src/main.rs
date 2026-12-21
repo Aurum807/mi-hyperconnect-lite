@@ -1,4 +1,7 @@
-#![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
+#![cfg_attr(
+    all(not(debug_assertions), target_os = "windows"),
+    windows_subsystem = "windows"
+)]
 
 mod autostart;
 mod daemon;
@@ -20,7 +23,11 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use ui::{MiApp, Screen, SendUiMode};
 
 #[derive(Parser, Debug)]
-#[command(name = "mi-hyperconnect", version, about = "Mi HyperConnect Lite (Rust Edition)")]
+#[command(
+    name = "mi-hyperconnect",
+    version,
+    about = "Mi HyperConnect Lite (Rust Edition)"
+)]
 struct Cli {
     /// Run lightweight background host (daemon + tray + native popups, ~22 MB RAM).
     #[arg(long)]
@@ -110,7 +117,11 @@ fn main() -> Result<()> {
             let task = mishare.send_files(files);
             let summary = task.wait().await?;
             let _ = sess.close().await;
-            println!("Sent {} files ({} bytes)", summary.files.len(), summary.bytes);
+            println!(
+                "Sent {} files ({} bytes)",
+                summary.files.len(),
+                summary.bytes
+            );
             Ok::<_, anyhow::Error>(())
         })?;
         return Ok(());
@@ -139,7 +150,14 @@ fn main() -> Result<()> {
         } else {
             SendUiMode::ContextMenu
         };
-        return open_gui(config, Screen::SendFiles, None, files, send_mode, _send_guard);
+        return open_gui(
+            config,
+            Screen::SendFiles,
+            None,
+            files,
+            send_mode,
+            _send_guard,
+        );
     }
 
     // Normal launch / --settings: single settings window instance.
@@ -172,10 +190,7 @@ fn main() -> Result<()> {
         };
         let dummy = single_instance::acquire_settings();
         let demo_files = match cli.preview_step {
-            Some(5) => vec![
-                PathBuf::from("报告文档.pdf"),
-                PathBuf::from("照片合影.jpg"),
-            ],
+            Some(5) => vec![PathBuf::from("报告文档.pdf"), PathBuf::from("照片合影.jpg")],
             Some(6) => vec![PathBuf::from("报告文档.pdf")],
             _ => Vec::new(),
         };
@@ -184,7 +199,14 @@ fn main() -> Result<()> {
         } else {
             SendUiMode::InApp
         };
-        open_gui(config, initial_screen, cli.preview_step, demo_files, mode, dummy)
+        open_gui(
+            config,
+            initial_screen,
+            cli.preview_step,
+            demo_files,
+            mode,
+            dummy,
+        )
     }
 }
 
@@ -210,8 +232,8 @@ fn open_gui(
     } else {
         config.settings_window_pos
     };
-    let valid_pos = saved_pos
-        .and_then(|p| win32_window::clamp_pos_to_virtual_screen(p, ui::WIN_W, win_h));
+    let valid_pos =
+        saved_pos.and_then(|p| win32_window::clamp_pos_to_virtual_screen(p, ui::WIN_W, win_h));
     let (rgba, iw, ih) = icon::build_brand_rgba(64);
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([ui::WIN_W, win_h])

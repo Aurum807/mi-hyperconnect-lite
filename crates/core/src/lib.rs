@@ -10,11 +10,13 @@ pub mod session;
 pub mod transport;
 
 pub const DEFAULT_DEVICE_NAME: &str = "MiHyperConnect";
-pub use mi_proto as protocol;
 pub use common::{Error, Result};
 pub use config::AppConfig;
-pub use identity::{Account, AccountRecord, AccountStore, Credentials, DeviceProfile, QrLogin, ServiceRegion};
-pub use transport::discovery;
 pub use features::{clipboard, mishare};
+pub use identity::{
+    Account, AccountRecord, AccountStore, Credentials, DeviceProfile, QrLogin, ServiceRegion,
+};
+pub use mi_proto as protocol;
 pub use proximity::{BleDevice, WifiCapabilities};
 pub use session::{ConnectOptions, LinkKind, Session};
+pub use transport::discovery;

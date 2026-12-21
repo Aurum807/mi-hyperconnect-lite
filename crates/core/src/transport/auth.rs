@@ -3,10 +3,7 @@ use crate::protocol::messages::auth::{AuthFrame, Credential, EncryptionSuite, ma
 use crate::{
     Result,
     common::{aes_decrypt, aes_encrypt},
-    identity::{
-        Account,
-        account::extract_verifying_key,
-    },
+    identity::{Account, account::extract_verifying_key},
 };
 use anyhow::{Context, ensure};
 use der::Encode;
@@ -429,10 +426,22 @@ mod tests {
     fn p256_ecdh_and_aes_gcm_roundtrip() {
         let a = EphemeralSecret::random(&mut rand::rngs::OsRng);
         let b = EphemeralSecret::random(&mut rand::rngs::OsRng);
-        let pa = PublicKey::from(&a).to_encoded_point(false).as_bytes().to_vec();
-        let pb = PublicKey::from(&b).to_encoded_point(false).as_bytes().to_vec();
-        let sa = a.diffie_hellman(&PublicKey::from_sec1_bytes(&pb).unwrap()).raw_secret_bytes().to_vec();
-        let sb = b.diffie_hellman(&PublicKey::from_sec1_bytes(&pa).unwrap()).raw_secret_bytes().to_vec();
+        let pa = PublicKey::from(&a)
+            .to_encoded_point(false)
+            .as_bytes()
+            .to_vec();
+        let pb = PublicKey::from(&b)
+            .to_encoded_point(false)
+            .as_bytes()
+            .to_vec();
+        let sa = a
+            .diffie_hellman(&PublicKey::from_sec1_bytes(&pb).unwrap())
+            .raw_secret_bytes()
+            .to_vec();
+        let sb = b
+            .diffie_hellman(&PublicKey::from_sec1_bytes(&pa).unwrap())
+            .raw_secret_bytes()
+            .to_vec();
         assert_eq!(sa, sb);
         let key = derive(&sa, b"info", PAIR_SALT).unwrap();
         let enc = aes_encrypt(&key, b"hello-hyperconnect").unwrap();

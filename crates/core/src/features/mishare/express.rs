@@ -78,14 +78,15 @@ impl MiShare {
             }
         };
         let prepare_fut = prepare_outgoing(paths, &self.device_name, context);
-        let (outgoing, (channel, mut control, mut data)) = match tokio::join!(prepare_fut, open_and_handshake) {
-            (Ok(out), Ok(conn)) => (out, conn),
-            (Err(e), Ok((channel, _, _))) => {
-                let _ = channel.close().await;
-                return Err(e);
-            }
-            (_, Err(e)) => return Err(e),
-        };
+        let (outgoing, (channel, mut control, mut data)) =
+            match tokio::join!(prepare_fut, open_and_handshake) {
+                (Ok(out), Ok(conn)) => (out, conn),
+                (Err(e), Ok((channel, _, _))) => {
+                    let _ = channel.close().await;
+                    return Err(e);
+                }
+                (_, Err(e)) => return Err(e),
+            };
         if let Err(error) = context.check_cancel() {
             let _ = channel.close().await;
             return Err(error);
@@ -457,20 +458,29 @@ impl DataSockets {
                             if last_err.is_some() {
                                 continue;
                             }
-                            let pkt = match express::tcp_packet_with_cipher(&cipher_c, id, offset, &data) {
-                                Ok(p) => p,
-                                Err(e) => {
-                                    last_err = Some(e);
-                                    continue;
-                                }
-                            };
-                            match tokio::time::timeout(SETUP_TIMEOUT, socket.write_all(&pkt)).await {
+                            let pkt =
+                                match express::tcp_packet_with_cipher(&cipher_c, id, offset, &data)
+                                {
+                                    Ok(p) => p,
+                                    Err(e) => {
+                                        last_err = Some(e);
+                                        continue;
+                                    }
+                                };
+                            match tokio::time::timeout(SETUP_TIMEOUT, socket.write_all(&pkt)).await
+                            {
                                 Ok(Ok(())) => {}
                                 Ok(Err(e)) => {
-                                    last_err = Some(anyhow::Error::from(e).context("MiExpress TCP write failed"));
+                                    last_err = Some(
+                                        anyhow::Error::from(e)
+                                            .context("MiExpress TCP write failed"),
+                                    );
                                 }
                                 Err(e) => {
-                                    last_err = Some(anyhow::Error::from(e).context("MiExpress TCP write timed out"));
+                                    last_err = Some(
+                                        anyhow::Error::from(e)
+                                            .context("MiExpress TCP write timed out"),
+                                    );
                                 }
                             }
                         }
@@ -534,7 +544,8 @@ impl DataSockets {
     }
 
     async fn send_eof(&mut self, id: i32, offset: i64, context: &TaskContext) -> Result<()> {
-        self.send(StreamMode::Ordered, id, offset, &[], context).await?;
+        self.send(StreamMode::Ordered, id, offset, &[], context)
+            .await?;
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         tokio::select! {
             _ = context.cancelled() => bail!("file transfer task cancelled"),
