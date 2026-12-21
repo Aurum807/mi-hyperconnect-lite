@@ -327,6 +327,7 @@ fn run_daemon_host(config: AppConfig) {
                     while let Some(cmd) = proxy_cmd_rx.recv().await {
                         if let DaemonCommand::UpdateConfig(ref c) = cmd {
                             let _ = tray_state_ev.send((c.show_tray_icon, c.tray_open_mode));
+                            tray::wake_daemon_tray_loop();
                         }
                         let _ = inner_tx.send(cmd).await;
                     }

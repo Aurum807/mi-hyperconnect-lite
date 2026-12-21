@@ -445,11 +445,7 @@ impl MiApp {
         }
         let is_remote = self.daemon.as_ref().is_some_and(|d| d.is_remote_ipc);
         if !is_remote {
-            if self.config.show_tray_icon
-                && (self.tray.is_none() || self.tray_state_mode != self.config.tray_open_mode)
-                && !self.preview_mode
-            {
-                self.tray = None;
+            if self.tray.is_none() && self.config.show_tray_icon && !self.preview_mode {
                 self.tray_state_mode = self.config.tray_open_mode;
                 let ctx_wake = ctx.clone();
                 self.tray = AppTray::new(
@@ -457,8 +453,12 @@ impl MiApp {
                     self.config.tray_open_mode,
                 )
                 .ok();
-            } else if !self.config.show_tray_icon {
-                self.tray = None;
+            } else if let Some(tray) = &self.tray {
+                if self.tray_state_mode != self.config.tray_open_mode {
+                    self.tray_state_mode = self.config.tray_open_mode;
+                    tray.set_mode(self.config.tray_open_mode);
+                }
+                tray.set_visible(self.config.show_tray_icon);
             }
         }
     }
@@ -2334,7 +2334,7 @@ fn paint_tray_mode_row(
     ui.painter().text(
         Pos2::new(row.left() + pad, row.center().y + 9.0),
         Align2::LEFT_CENTER,
-        "右键模式不弹右键菜单，点一次右键直达设置",
+        "两种模式均不弹右键菜单，可在设置底栏退出",
         FontId::proportional(10.6),
         TEXT_MUTED,
     );
