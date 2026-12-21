@@ -2235,15 +2235,26 @@ fn install_light_theme_and_fonts(ctx: &egui::Context) {
         s.animation_time = 0.08;
     });
 
-    let candidates = [
-        r"C:\Windows\Fonts\msyh.ttc",
-        r"C:\Windows\Fonts\simhei.ttf",
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+    let mut candidates = vec![
+        r"C:\Windows\Fonts\MiSans-Regular.otf".to_string(),
+        r"C:\Windows\Fonts\MiSans-Normal.otf".to_string(),
+        r"C:\Windows\Fonts\MiSans-Regular.ttf".to_string(),
     ];
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        candidates.push(format!(r"{local}\Microsoft\Windows\Fonts\MiSans-Regular.otf"));
+        candidates.push(format!(r"{local}\Microsoft\Windows\Fonts\MiSans-Regular.ttf"));
+    }
+    candidates.extend([
+        "/usr/share/fonts/opentype/misans/MiSans-Regular.otf".to_string(),
+        "/usr/share/fonts/truetype/misans/MiSans-Regular.ttf".to_string(),
+        r"C:\Windows\Fonts\msyh.ttc".to_string(),
+        r"C:\Windows\Fonts\simhei.ttf".to_string(),
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc".to_string(),
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc".to_string(),
+        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc".to_string(),
+    ]);
     let mut fonts = FontDefinitions::default();
-    for path in candidates {
+    for path in &candidates {
         if let Ok(bytes) = std::fs::read(path) {
             fonts
                 .font_data

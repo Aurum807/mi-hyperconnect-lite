@@ -349,8 +349,8 @@ pub fn analyze_log_text(
             title: "平板/手机 → 电脑接收被中止（错误码 36018）".into(),
             count: stats.code_36018_count,
             evidence: ev_36018,
-            cause: "对端在认证完成后 20~30ms 内主动关闭了 pcmanager:miLyraShareTransfer，错误码 36018 为 MiShare 的链路/P2P 冲突或不支持状态。常见于对端未认可当前纯局域网链路、旧版官方后台服务冲突，或特定机型 HyperOS 互传通道校验差异。".into(),
-            suggestion: "1) 确认已完全卸载/停用原版小米互联的 micont_service 与 MiPcContinuityService；2) 升级至本版后重试一次并重新解析日志（已新增 LogicalSync trust 回显与服务能力日志）；3) 若仍出现 36018，请点击下方「复制反馈报告」发送给我们以便进一步适配该机型。".into(),
+            cause: "对端在认证完成后 5~36ms 内主动关闭了 pcmanager:miLyraShareTransfer（错误码 36018）。在 HyperOS 上常见于：电脑端未通过 PhysicalSync 声明 WifiCapabilities（v2.2.1 已自动检测本机 Wi-Fi 网卡并支持原生 P2P 接入）、电脑无可用 Wi-Fi 网卡/无线开关被关闭，或原版后台服务冲突。".into(),
+            suggestion: "1) 确认已升级至 v2.2.1 并开启本机 Wi-Fi 无线开关（无需断开有线网，软件会自动临时接入手机 5GHz SoftAP 并在传完后自动恢复原 Wi-Fi）；2) 确认已卸载/停用原版 micont_service 与 MiPcContinuityService；3) 若仍出现 36018，请点击下方「复制反馈报告」发送给我们。".into(),
         });
     }
     if tcp_rx_timeouts > 0 {

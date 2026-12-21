@@ -87,6 +87,9 @@ pub trait Link: Send + Sync {
     fn next_flush_delay(&self) -> Duration {
         Duration::from_millis(500)
     }
+    fn local_port(&self) -> Option<u16> {
+        None
+    }
     fn queue(&self, message: &[u8]) -> Result<()>;
     fn flush(&self) -> BoxFuture<'_, Result<()>>;
     fn recv(&mut self) -> BoxFuture<'_, Result<Vec<u8>>>;

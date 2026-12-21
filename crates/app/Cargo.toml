@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 mi-core.workspace = true
 
+ab_glyph = "0.2.33"
 anyhow.workspace = true
 arboard.workspace = true
 clap.workspace = true

@@ -280,6 +280,11 @@ where
                                         done_tx: &tmpsc::Sender<(PeerKey, DeviceEndpoint, Result<Session, String>)>,
                                         force: bool| {
                     let key = (ep.ip, ep.port);
+                    // Ignore the temporary Wi-Fi Direct SoftAP subnet (192.168.49.0/24) so
+                    // we do not open a duplicate LAN session while a secondary P2P transfer runs.
+                    if ep.ip.octets()[..3] == [192, 168, 49] {
+                        return;
+                    }
                     if !force {
                         if sessions_ref.contains_key(&key) || connecting_ref.contains(&key) {
                             return;
@@ -297,13 +302,42 @@ where
                     let dev_name = lock_unpoisoned(cfg_arc).device_name.clone();
                     let tx_c = done_tx.clone();
                     tokio::spawn(async move {
+                        let wlan = tokio::task::spawn_blocking(mi_core::transport::p2p_win::detect_windows_wlan)
+                            .await
+                            .ok()
+                            .flatten();
+                        let mut ep = ep;
+                        if let Some(ref w) = wlan
+                            && let Some(wired_ip) = mi_core::discovery::prefer_other_interface_in_subnet(
+                                ep.ip,
+                                ep.local_ip,
+                                &w.interface_name,
+                            )
+                        {
+                            tracing::info!(
+                                "preferring non-WLAN interface {} over {} for {}",
+                                wired_ip, ep.local_ip, ep.name
+                            );
+                            ep.local_ip = wired_ip;
+                        }
                         let opts = ConnectOptions {
                             device_name: dev_name,
+                            wifi_capabilities: wlan.as_ref().map(|_| mi_core::WifiCapabilities::gc_capable()),
+                            p2p_device_address: wlan.as_ref().map(|w| w.mac_address.clone()),
                             ..Default::default()
                         };
                         let res = Session::connect(&acc_c, &ep, opts)
                             .await
                             .map_err(|e| format!("{e:#}"));
+                        if let Ok(ref sess) = res {
+                            if let Some(w) = wlan {
+                                mi_core::transport::p2p_win::spawn_inbound_p2p_handler(
+                                    sess.clone(),
+                                    w.interface_name,
+                                    w.mac_address,
+                                );
+                            }
+                        }
                         let _ = tx_c.send((key, ep, res)).await;
                     });
                 };
@@ -413,6 +447,13 @@ where
                         Some(mdns_ev) = mdns_rx.recv() => {
                             match mdns_ev {
                                 MdnsEvent::Upsert(ep) => {
+                                    if ep.ip.octets()[..3] == [192, 168, 49] {
+                                        tracing::debug!(
+                                            "ignoring temporary P2P subnet mDNS endpoint: {} ({}:{})",
+                                            ep.name, ep.ip, ep.port
+                                        );
+                                        continue;
+                                    }
                                     let is_new = !devices_by_instance.contains_key(&ep.instance);
                                     let key = (ep.ip, ep.port);
                                     if is_new {
@@ -461,15 +502,29 @@ where
                                     }
                                 }
                                 MdnsEvent::NetworkChanged(new_ips) => {
-                                    emit(DaemonEvent::Log(format!(
-                                        "检测到网络变更：{new_ips:?}，已立即重置发现通道"
-                                    )));
-                                    devices_by_instance.clear();
-                                    connect_backoff.clear();
-                                    broadcast_devices(&devices_by_instance, &emit);
+                                    let p2p_busy = mi_core::transport::p2p_win::is_p2p_busy();
+                                    let has_direct = sessions.values().any(|p| {
+                                        p.session.link_kind() == Some(mi_core::session::LinkKind::Direct)
+                                    });
+                                    if p2p_busy || has_direct {
+                                        emit(DaemonEvent::Log(format!(
+                                            "检测到网络变更：{new_ips:?}（P2P 直连传输中，保留当前会话与设备列表）"
+                                        )));
+                                    } else {
+                                        emit(DaemonEvent::Log(format!(
+                                            "检测到网络变更：{new_ips:?}，已立即重置发现通道"
+                                        )));
+                                        devices_by_instance.clear();
+                                        connect_backoff.clear();
+                                        broadcast_devices(&devices_by_instance, &emit);
+                                    }
                                     let stale: Vec<PeerKey> = sessions
                                         .iter()
-                                        .filter(|(_, p)| !new_ips.contains(&p.endpoint.local_ip))
+                                        .filter(|(_, p)| {
+                                            !new_ips.contains(&p.endpoint.local_ip)
+                                                && !p2p_busy
+                                                && p.session.link_kind() != Some(mi_core::session::LinkKind::Direct)
+                                        })
                                         .map(|(&k, _)| k)
                                         .collect();
                                     for key in stale {

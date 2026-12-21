@@ -100,8 +100,12 @@ fn is_usable_lan_ipv4(ip: Ipv4Addr) -> bool {
         return false;
     }
     // RFC 2544 benchmarking / proxy TUN fake-IP pool (198.18.0.0/15, e.g. Clash/Mihomo/sing-box).
-    let [a, b, ..] = ip.octets();
-    !(a == 198 && (b == 18 || b == 19))
+    let [a, b, c, ..] = ip.octets();
+    if a == 198 && (b == 18 || b == 19) {
+        return false;
+    }
+    // Temporary Wi-Fi Direct / P2P SoftAP subnet (192.168.49.0/24) used only during MiShare upgrades.
+    !(a == 192 && b == 168 && c == 49)
 }
 
 fn is_safe_sysfs_name(name: &str) -> bool {
@@ -243,6 +247,44 @@ pub fn find_local_ip_in_subnet(
         raw_ipv4_interfaces()?,
         Path::new("/sys/class/net"),
     ))
+}
+
+fn prefer_other_interface_in_subnet_from(
+    peer_ip: Ipv4Addr,
+    current_local_ip: Ipv4Addr,
+    avoid_iface: &str,
+    raw: Vec<(String, Ipv4Addr, Ipv4Addr)>,
+    net_root: &Path,
+) -> Option<Ipv4Addr> {
+    let on_avoid = raw
+        .iter()
+        .any(|(name, ip, _)| *ip == current_local_ip && name.eq_ignore_ascii_case(avoid_iface));
+    if !on_avoid {
+        return None;
+    }
+    let others: Vec<(Ipv4Addr, Ipv4Addr)> = filter_lan_candidates(raw, net_root)
+        .into_iter()
+        .filter(|(name, _, _)| !name.eq_ignore_ascii_case(avoid_iface))
+        .map(|(_, ip, mask)| (ip, mask))
+        .collect();
+    select_local_ip_for_peer(peer_ip, None, &others)
+}
+
+/// If `current_local_ip` belongs to `avoid_iface` (e.g. a WLAN adapter that may temporarily
+/// join a phone's P2P SoftAP), prefer another usable LAN interface in `peer_ip`'s subnet.
+pub fn prefer_other_interface_in_subnet(
+    peer_ip: Ipv4Addr,
+    current_local_ip: Ipv4Addr,
+    avoid_iface: &str,
+) -> Option<Ipv4Addr> {
+    let raw = raw_ipv4_interfaces().ok()?;
+    prefer_other_interface_in_subnet_from(
+        peer_ip,
+        current_local_ip,
+        avoid_iface,
+        raw,
+        Path::new("/sys/class/net"),
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1076,6 +1118,55 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn excludes_p2p_softap_subnet_and_prefers_non_wlan_on_same_subnet() {
+        assert!(!is_usable_lan_ipv4(Ipv4Addr::new(192, 168, 49, 228)));
+        assert!(is_usable_lan_ipv4(Ipv4Addr::new(192, 168, 5, 7)));
+        let root = std::env::temp_dir().join(format!(
+            "hyperclix-nonwlan-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mask24 = Ipv4Addr::new(255, 255, 255, 0);
+        let raw = vec![
+            ("WLAN".into(), Ipv4Addr::new(192, 168, 5, 35), mask24),
+            ("以太网 3".into(), Ipv4Addr::new(192, 168, 5, 7), mask24),
+        ];
+        assert_eq!(
+            prefer_other_interface_in_subnet_from(
+                Ipv4Addr::new(192, 168, 5, 36),
+                Ipv4Addr::new(192, 168, 5, 35),
+                "WLAN",
+                raw.clone(),
+                &root,
+            ),
+            Some(Ipv4Addr::new(192, 168, 5, 7))
+        );
+        assert_eq!(
+            prefer_other_interface_in_subnet_from(
+                Ipv4Addr::new(192, 168, 5, 36),
+                Ipv4Addr::new(192, 168, 5, 7),
+                "WLAN",
+                raw,
+                &root,
+            ),
+            None
+        );
+        // Wi-Fi-only host keeps None.
+        assert_eq!(
+            prefer_other_interface_in_subnet_from(
+                Ipv4Addr::new(192, 168, 5, 36),
+                Ipv4Addr::new(192, 168, 5, 35),
+                "WLAN",
+                vec![("WLAN".into(), Ipv4Addr::new(192, 168, 5, 35), mask24)],
+                &root,
+            ),
+            None
+        );
     }
 
     #[test]

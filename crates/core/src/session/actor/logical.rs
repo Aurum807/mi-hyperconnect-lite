@@ -190,7 +190,7 @@ impl PhysicalActor {
                 .is_some_and(crate::WifiCapabilities::supports_gc)
             {
                 // Reply with an accepted `ServiceResponse` carrying a GC-only `ServerQuery`
-                // so the phone starts its own P2P GO while Linux joins as GC.
+                // so the phone starts its own P2P GO while PC joins as GC.
                 let address = self
                     .session
                     .inner

@@ -1,5 +1,29 @@
 # Changelog
 
+## v2.2.1 (2026-12-21)
+
+**彻底修复手机/平板 → 电脑 `36018` 连接失败（原生 Windows Wi-Fi Direct GC）· 统一 `MiSans` 字体与清晰悬浮窗**
+
+### 根因与重大修复
+- **彻底解决 `36018`（手机/平板无法向电脑发送文件）**：
+  - 通过逐项 A/B 对照实测定位出 HyperOS CN 的真实要求：`PhysicalSync` 必须携带 `WifiCapabilities`（`0x00601840`），否则手机在认证完成 3–36 ms 后即拒绝发出 `ServiceRequest` 并返回 `36018`。
+  - 补全 `crates/core/src/proximity.rs` 的 `WifiCapabilities` 编码，并新增原生纯 Rust Windows P2P 接入模块 `crates/core/src/transport/p2p_win.rs`：
+    - 自动检测本机 Wi-Fi 网卡与硬件开关（无无线网卡的台式机保持纯 LAN 模式）；
+    - 收到手机 `LinkUpgradeFrame::ServerAvailable`（如 5 GHz WPA2-PSK `DIRECT-...` SoftAP）后，通过隐藏 `netsh wlan` 临时接入 `192.168.49.x` 子网（**临时 XML 配置文件在 `add profile` 后立即删除，绝不落盘明文密码或打印日志**）；
+    - 次链路 UDP/KCP 同样通过 `IP_UNICAST_IF` 绑定至 P2P 无线网卡，**全程不断开有线以太网**，并在传输结束/断开后自动删除临时配置、恢复原 Wi-Fi SSID；
+    - 在 `discovery.rs` 排除临时 `192.168.49.0/24` P2P 子网，防止 mDNS 绑定或重复发现同一台手机产生冗余会话；
+    - **双网卡与单 Wi-Fi 稳态保护**：双网卡电脑优先将主 LAN 会话绑定至非 WLAN 有线网卡，并在 `p2p_win` 执行 SoftAP 切换、直连传输及恢复原 Wi-Fi 期间（`is_p2p_busy()` / `LinkKind::Direct`）拦截 `NetworkChanged` 对活跃会话与接收任务的误取消；
+    - **缩短 P2P 建连前等待**：并行读取原 SSID 与写入/导入临时配置，DHCP 轮询间隔由 `160 ms` 降至 `40 ms`；未命中热点时 `350 ms` 快速重试（已发起关联后 `2.5 s` 再重试，避免打断握手）。
+  - **实机验证（`Xiaomi 17 Pro` → 电脑）**：12.24 MB 文件经 8 通道 MiExpress TCP **`292 ms` 完成（约 `40 MB/s`）**，传完 3 秒自动恢复原 Wi-Fi `今川金`。
+
+### 界面与排版优化
+- **统一优先加载 `MiSans` 字体**：主界面与原生悬浮窗优先加载系统 `MiSans-Regular.otf`（缺省自动回退 `Microsoft YaHei UI` / `NotoSansCJK`）。
+- **彻底修复剪贴板与传输悬浮窗字体发虚、笔画粗细不均、圆角过大的问题**：
+  - 改用纯 Rust `ab_glyph` 直接光栅化 `MiSans`（取代 GDI 遮罩/ClearType），并放大字号约 30%（正文/标题 `16 px`、标签/底栏 `13 px`）；
+  - 外框圆角从 `20 px` 收敛至利落的 `12 px`（剪贴板内框 `8 px`）。
+
+---
+
 ## v2.2.0 (2026-12-20)
 
 **多设备同时在线 · 代理/TUN 物理网卡直连绕过 · 独立发送文件窗口 · 资源管理器右键与「发送到」菜单**

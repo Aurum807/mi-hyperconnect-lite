@@ -5,6 +5,7 @@ pub mod kcp;
 pub mod lan;
 pub mod link;
 pub mod net_bypass;
+pub mod p2p_win;
 
 /// Placeholder for Wi-Fi Direct group state (used on Linux P2P builds).
 pub mod upgrade {

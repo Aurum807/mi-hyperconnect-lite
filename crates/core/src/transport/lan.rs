@@ -42,6 +42,7 @@ pub struct LanLink {
     /// Relative ms (from `started`) when KCP next wants an update while packets are in flight.
     next_kcp_due_ms: AtomicU64,
     has_wait_snd: AtomicBool,
+    local_port: Option<u16>,
     state: tokio::sync::Mutex<State>,
 }
 
@@ -53,6 +54,7 @@ impl LanLink {
     /// Explicit medium tag for upgraded links (e.g. LAN 0x80/0x100, P2P 0x20).
     pub fn with_medium(io: PhysicalIo, kind: LinkKind, medium: u64) -> Result<Self> {
         let started = Instant::now();
+        let local_port = io.socket.local_addr().ok().map(|a| a.port());
         Ok(Self {
             id: LinkId::new(kind, io.peer.to_string()),
             kind,
@@ -63,6 +65,7 @@ impl LanLink {
             started,
             next_kcp_due_ms: AtomicU64::new(0),
             has_wait_snd: AtomicBool::new(false),
+            local_port,
             state: tokio::sync::Mutex::new(State {
                 socket: io.socket,
                 peer: io.peer,
@@ -128,6 +131,9 @@ impl Link for LanLink {
         let now_ms = self.started.elapsed().as_millis() as u64;
         let due_ms = self.next_kcp_due_ms.load(Ordering::Acquire);
         Duration::from_millis(due_ms.saturating_sub(now_ms).clamp(10, 200))
+    }
+    fn local_port(&self) -> Option<u16> {
+        self.local_port
     }
     fn queue(&self, message: &[u8]) -> Result<()> {
         anyhow::ensure!(

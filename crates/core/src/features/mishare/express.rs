@@ -404,7 +404,7 @@ impl Control {
                     return Ok(Reply::StreamEnd { id, result });
                 }
                 express::Event::Other(kind) => {
-                    tracing::debug!("[mishare] MiExpress event {kind}")
+                    tracing::info!("[mishare] MiExpress event kind={kind}")
                 }
                 express::Event::Bytes {
                     serial,

@@ -192,6 +192,42 @@ impl PhysicalActor {
         outgoing: bool,
         frame: &[u8],
     ) {
+        if let Ok(decoded) =
+            <crate::protocol::wire::lyra::LinkUpgradeFrame as prost::Message>::decode(frame)
+        {
+            let kind = decoded.upgrade_type();
+            if let Some(q) = &decoded.server_query {
+                let med = q.config.as_ref().and_then(|c| c.medium);
+                tracing::info!(
+                    target: "session",
+                    "[session] LinkUpgrade ServerQuery full={full} type={kind} medium={med:?} can_server={:?} can_client={:?} roles={}",
+                    q.can_be_server,
+                    q.can_be_client,
+                    q.roles.as_ref().map_or(0, |r| r.entries.len())
+                );
+            } else if let Some(a) = &decoded.server_available {
+                let med = a.config.as_ref().and_then(|c| c.medium);
+                let wifi = a.config.as_ref().and_then(|c| c.wifi.as_ref());
+                let lan_kcp = a.config.as_ref().and_then(|c| c.lan_kcp.as_ref());
+                tracing::info!(
+                    target: "session",
+                    "[session] LinkUpgrade ServerAvailable full={full} type={kind} medium={med:?} ssid={:?} ch={:?} has_pw={} client_ip={:?} server_mac={:?} kcp={:?} lan_kcp={:?}",
+                    wifi.and_then(|w| w.ssid.as_deref()),
+                    wifi.and_then(|w| w.channel),
+                    wifi.and_then(|w| w.password.as_deref()).is_some_and(|p| !p.is_empty()),
+                    wifi.and_then(|w| w.client_ip.as_deref()),
+                    wifi.and_then(|w| w.server_mac.as_deref()),
+                    wifi.and_then(|w| w.kcp.as_ref()).map(|k| (k.ip.as_deref(), k.port)),
+                    lan_kcp.map(|k| (k.ip.as_deref(), k.port)),
+                );
+            } else {
+                tracing::info!(
+                    target: "session",
+                    "[session] LinkUpgrade frame full={full} type={kind} bytes={}",
+                    frame.len()
+                );
+            }
+        }
         let event = SessionEvent::LinkUpgrade {
             full,
             local,

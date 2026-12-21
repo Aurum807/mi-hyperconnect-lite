@@ -24,10 +24,12 @@ pub enum PopupUpdate {
 mod imp {
     use super::{ClipboardToastPayload, PopupUpdate};
     use crate::daemon::TransferSnapshot;
+    use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
     use std::{
         ffi::OsStr,
         os::windows::ffi::OsStrExt,
         sync::{
+            OnceLock,
             atomic::{AtomicBool, Ordering},
             mpsc,
         },
@@ -62,7 +64,7 @@ mod imp {
     const DT_END_ELLIPSIS: u32 = 0x8000;
     const FW_NORMAL: i32 = 400;
     const FW_SEMIBOLD: i32 = 600;
-    const ANTIALIASED_QUALITY: u32 = 4;
+    const CLEARTYPE_QUALITY: u32 = 5;
     const DEFAULT_CHARSET: u32 = 1;
     const MONITOR_DEFAULTTOPRIMARY: u32 = 1;
     const MDT_EFFECTIVE_DPI: u32 = 0;
@@ -520,9 +522,8 @@ mod imp {
             true
         }
 
-        /// Render white grayscale text onto a scratch DIB (`ANTIALIASED_QUALITY`) and composite
-        /// coverage onto premultiplied BGRA — razor-sharp at native monitor DPI, zero alpha holes,
-        /// zero ClearType RGB fringes!
+        /// Render text with pure-Rust `ab_glyph` using MiSans (crisp, uniform stroke width,
+        /// zero GDI ClearType blur/fringing). Falls back to GDI if no font file is available.
         #[allow(clippy::too_many_arguments)]
         fn draw_text(
             &mut self,
@@ -533,13 +534,94 @@ mod imp {
             color: (u8, u8, u8),
             flags: u32,
         ) {
-            let tw = (rect.right - rect.left).max(1);
-            let th = (rect.bottom - rect.top).max(1);
+            if let Some(font) = popup_font() {
+                let px = (px_size.max(9)) as f32;
+                let max_w = (rect.right - rect.left).max(1) as f32;
+                let single_line = (flags & DT_SINGLELINE) != 0;
+                let ellipsis = (flags & DT_END_ELLIPSIS) != 0;
+                let lines = layout_lines(font, text, px, max_w, single_line, 4, ellipsis);
+                let sf = font.as_scaled(PxScale::from(px));
+                let ascent = sf.ascent();
+                let line_h = (sf.height() + sf.line_gap()).max(px * 1.24);
+                let total_h = if lines.len() == 1 {
+                    px
+                } else {
+                    (lines.len() - 1) as f32 * line_h + ascent - sf.descent()
+                };
+                let start_y = if (flags & DT_VCENTER) != 0 && single_line {
+                    let mid = (rect.top + rect.bottom) as f32 * 0.5;
+                    mid + (ascent + sf.descent()) * 0.5
+                } else if (flags & DT_VCENTER) != 0 {
+                    let mid = (rect.top + rect.bottom) as f32 * 0.5;
+                    mid - total_h * 0.5 + ascent
+                } else {
+                    rect.top as f32 + ascent
+                };
+                let clip = Rect {
+                    left: rect.left.max(0),
+                    top: rect.top.max(0),
+                    right: rect.right.min(self.w),
+                    bottom: rect.bottom.min(self.h),
+                };
+                for (idx, line) in lines.iter().enumerate() {
+                    let line_w = measure_text_w(font, line, px);
+                    let start_x = if (flags & DT_CENTER) != 0 {
+                        rect.left as f32 + (max_w - line_w) * 0.5
+                    } else if (flags & DT_RIGHT) != 0 {
+                        rect.right as f32 - line_w
+                    } else {
+                        rect.left as f32
+                    };
+                    render_line_ab_glyph(
+                        self,
+                        font,
+                        line,
+                        start_x,
+                        start_y + idx as f32 * line_h,
+                        px,
+                        bold,
+                        color,
+                        clip,
+                    );
+                }
+                return;
+            }
+            self.draw_text_gdi(text, rect, px_size, bold, color, flags);
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn draw_text_gdi(
+            &mut self,
+            text: &str,
+            rect: Rect,
+            px_size: i32,
+            bold: bool,
+            color: (u8, u8, u8),
+            flags: u32,
+        ) {
+            let x0 = (rect.left - 2).clamp(0, self.w);
+            let y0 = (rect.top - 2).clamp(0, self.h);
+            let x1 = (rect.right + 2).clamp(0, self.w);
+            let y1 = (rect.bottom + 2).clamp(0, self.h);
+            if x1 <= x0 || y1 <= y0 {
+                return;
+            }
+            let sw = (x1 - x0) as usize;
+            let sh = (y1 - y0) as usize;
+            let mut saved_alpha = vec![0u8; sw * sh];
+            unsafe {
+                for yy in 0..sh {
+                    let sy = y0 + yy as i32;
+                    for xx in 0..sw {
+                        let sx = x0 + xx as i32;
+                        let off = ((sy * self.w + sx) * 4 + 3) as usize;
+                        saved_alpha[yy * sw + xx] = *self.bits.add(off);
+                    }
+                }
+            }
             let face = wide("Microsoft YaHei UI");
             let wtext = wide(text);
-            let Some((mhdc, mhbm, mold, mbits)) = create_dib(self.hdc, tw, th) else {
-                return;
-            };
+            let colorref = (color.0 as u32) | ((color.1 as u32) << 8) | ((color.2 as u32) << 16);
             unsafe {
                 let font = CreateFontW(
                     -px_size.max(8),
@@ -553,49 +635,35 @@ mod imp {
                     DEFAULT_CHARSET,
                     0,
                     0,
-                    ANTIALIASED_QUALITY,
+                    CLEARTYPE_QUALITY,
                     0,
                     face.as_ptr(),
                 );
-                let old_font = SelectObject(mhdc, font);
-                SetBkMode(mhdc, TRANSPARENT_BK);
-                SetTextColor(mhdc, 0x00FF_FFFF); // pure white on black mask
-                let mut local_r = Rect {
-                    left: 0,
-                    top: 0,
-                    right: tw,
-                    bottom: th,
-                };
+                let old_font = SelectObject(self.hdc, font);
+                SetBkMode(self.hdc, TRANSPARENT_BK);
+                SetTextColor(self.hdc, colorref);
+                let mut r = rect;
                 DrawTextW(
-                    mhdc,
+                    self.hdc,
                     wtext.as_ptr(),
                     (wtext.len().saturating_sub(1)) as i32,
-                    &mut local_r,
+                    &mut r,
                     flags | DT_NOPREFIX,
                 );
-                for y in 0..th {
-                    let dy = rect.top + y;
-                    if dy < 0 || dy >= self.h {
-                        continue;
-                    }
-                    for x in 0..tw {
-                        let dx = rect.left + x;
-                        if dx < 0 || dx >= self.w {
-                            continue;
-                        }
-                        let off = ((y * tw + x) * 4) as usize;
-                        let lum = (*mbits.add(off) as u16 + *mbits.add(off + 1) as u16 + *mbits.add(off + 2) as u16) / 3;
-                        if lum > 0 {
-                            let cov = lum as f32 / 255.0;
-                            self.blend_px(dx, dy, color.0, color.1, color.2, cov);
+                SelectObject(self.hdc, old_font);
+                DeleteObject(font);
+                // Restore original alpha bytes (GDI zeroes alpha on pixels it draws).
+                for yy in 0..sh {
+                    let sy = y0 + yy as i32;
+                    for xx in 0..sw {
+                        let orig_a = saved_alpha[yy * sw + xx];
+                        if orig_a > 0 {
+                            let sx = x0 + xx as i32;
+                            let off = ((sy * self.w + sx) * 4 + 3) as usize;
+                            *self.bits.add(off) = orig_a;
                         }
                     }
                 }
-                SelectObject(mhdc, old_font);
-                DeleteObject(font);
-                SelectObject(mhdc, mold);
-                DeleteObject(mhbm);
-                DeleteDC(mhdc);
             }
         }
 
@@ -640,7 +708,196 @@ mod imp {
         }
     }
 
+    fn popup_font() -> Option<&'static FontArc> {
+        static FONT: OnceLock<Option<FontArc>> = OnceLock::new();
+        FONT.get_or_init(|| {
+            let mut candidates = vec![
+                r"C:\Windows\Fonts\MiSans-Regular.otf".to_string(),
+                r"C:\Windows\Fonts\MiSans-Normal.otf".to_string(),
+                r"C:\Windows\Fonts\MiSans-Regular.ttf".to_string(),
+            ];
+            if let Ok(local) = std::env::var("LOCALAPPDATA") {
+                candidates.push(format!(r"{local}\Microsoft\Windows\Fonts\MiSans-Regular.otf"));
+                candidates.push(format!(r"{local}\Microsoft\Windows\Fonts\MiSans-Regular.ttf"));
+            }
+            candidates.push(r"C:\Windows\Fonts\msyh.ttc".to_string());
+            candidates.push(r"C:\Windows\Fonts\simhei.ttf".to_string());
+            for path in candidates {
+                if let Ok(bytes) = std::fs::read(&path) {
+                    if let Ok(f) = ab_glyph::FontVec::try_from_vec_and_index(bytes, 0) {
+                        return Some(FontArc::new(f));
+                    }
+                }
+            }
+            None
+        })
+        .as_ref()
+    }
+
+    fn glyph_advance<F: Font>(font: &impl ScaleFont<F>, ch: char, prev: Option<char>) -> f32 {
+        let gid = font.glyph_id(ch);
+        let mut adv = font.h_advance(gid);
+        if let Some(p) = prev {
+            adv += font.kern(font.glyph_id(p), gid);
+        }
+        adv
+    }
+
+    fn layout_lines(
+        font: &FontArc,
+        text: &str,
+        px_size: f32,
+        max_w: f32,
+        single_line: bool,
+        max_lines: usize,
+        ellipsis: bool,
+    ) -> Vec<String> {
+        let sf = font.as_scaled(PxScale::from(px_size));
+        let mut lines = Vec::new();
+        let ellipsis_w = glyph_advance(&sf, '…', None);
+        let fit_with_ellipsis = |s: &str| -> String {
+            let mut out = String::new();
+            let mut w = 0.0f32;
+            let mut prev = None;
+            for ch in s.chars() {
+                let cw = glyph_advance(&sf, ch, prev);
+                if w + cw + ellipsis_w > max_w && !out.is_empty() {
+                    break;
+                }
+                w += cw;
+                prev = Some(ch);
+                out.push(ch);
+            }
+            out.push('…');
+            out
+        };
+
+        if single_line {
+            let cleaned: String = text
+                .chars()
+                .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+                .collect();
+            let mut w = 0.0f32;
+            let mut prev = None;
+            let mut overflows = false;
+            for ch in cleaned.chars() {
+                w += glyph_advance(&sf, ch, prev);
+                prev = Some(ch);
+                if w > max_w {
+                    overflows = true;
+                    break;
+                }
+            }
+            lines.push(if overflows && ellipsis {
+                fit_with_ellipsis(&cleaned)
+            } else {
+                cleaned
+            });
+            return lines;
+        }
+
+        for raw_line in text.split('\n') {
+            let line_str = raw_line.trim_end_matches('\r');
+            if line_str.is_empty() {
+                lines.push(String::new());
+                if lines.len() >= max_lines {
+                    break;
+                }
+                continue;
+            }
+            let mut cur = String::new();
+            let mut cur_w = 0.0f32;
+            let mut prev = None;
+            for ch in line_str.chars() {
+                let cw = glyph_advance(&sf, ch, prev);
+                if !cur.is_empty() && cur_w + cw > max_w {
+                    if lines.len() + 1 >= max_lines {
+                        lines.push(if ellipsis { fit_with_ellipsis(&cur) } else { cur });
+                        return lines;
+                    }
+                    lines.push(std::mem::take(&mut cur));
+                    cur_w = 0.0;
+                    prev = None;
+                }
+                cur_w += glyph_advance(&sf, ch, prev);
+                prev = Some(ch);
+                cur.push(ch);
+            }
+            if !cur.is_empty() {
+                lines.push(cur);
+            }
+            if lines.len() >= max_lines {
+                break;
+            }
+        }
+        if lines.is_empty() {
+            lines.push(String::new());
+        }
+        lines
+    }
+
+    fn measure_text_w(font: &FontArc, text: &str, px_size: f32) -> f32 {
+        let sf = font.as_scaled(PxScale::from(px_size));
+        let mut w = 0.0f32;
+        let mut prev = None;
+        for ch in text.chars() {
+            w += glyph_advance(&sf, ch, prev);
+            prev = Some(ch);
+        }
+        w
+    }
+
+    fn render_line_ab_glyph(
+        cv: &mut Canvas,
+        font: &FontArc,
+        line: &str,
+        start_x: f32,
+        baseline_y: f32,
+        px_size: f32,
+        bold: bool,
+        color: (u8, u8, u8),
+        clip: Rect,
+    ) {
+        let scale = PxScale::from(px_size);
+        let sf = font.as_scaled(scale);
+        let passes: &[f32] = if bold { &[0.0, 0.42] } else { &[0.0] };
+        let pass_gain: &[f32] = if bold { &[1.0, 0.68] } else { &[1.0] };
+        for (&dx_off, &gain) in passes.iter().zip(pass_gain.iter()) {
+            let mut pen_x = start_x + dx_off;
+            let mut prev = None;
+            for ch in line.chars() {
+                let gid = font.glyph_id(ch);
+                if let Some(p) = prev {
+                    pen_x += sf.kern(font.glyph_id(p), gid);
+                }
+                let glyph = gid.with_scale_and_position(scale, ab_glyph::point(pen_x, baseline_y));
+                if let Some(outlined) = font.outline_glyph(glyph) {
+                    let bounds = outlined.px_bounds();
+                    outlined.draw(|gx, gy, cov| {
+                        let px = bounds.min.x as i32 + gx as i32;
+                        let py = bounds.min.y as i32 + gy as i32;
+                        if px >= clip.left && px < clip.right && py >= clip.top && py < clip.bottom {
+                            let a = (cov * gain).clamp(0.0, 1.0).powf(0.84);
+                            if a > 0.004 {
+                                cv.blend_px(px, py, color.0, color.1, color.2, a);
+                            }
+                        }
+                    });
+                }
+                pen_x += sf.h_advance(gid);
+                prev = Some(ch);
+            }
+        }
+    }
+
     fn measure_wrapped_height(screen_dc: isize, text: &str, max_w: i32, px_size: i32) -> i32 {
+        if let Some(font) = popup_font() {
+            let px = (px_size.max(9)) as f32;
+            let lines = layout_lines(font, text, px, max_w.max(40) as f32, false, 4, true);
+            let sf = font.as_scaled(PxScale::from(px));
+            let line_h = (sf.height() + sf.line_gap()).max(px * 1.24);
+            return ((lines.len().max(1) as f32) * line_h).ceil() as i32;
+        }
         let face = wide("Microsoft YaHei UI");
         let wtext = wide(text);
         unsafe {
@@ -660,7 +917,7 @@ mod imp {
                 DEFAULT_CHARSET,
                 0,
                 0,
-                ANTIALIASED_QUALITY,
+                CLEARTYPE_QUALITY,
                 0,
                 face.as_ptr(),
             );
@@ -709,11 +966,11 @@ mod imp {
     fn render_transfer(hwnd: isize, tr: &TransferSnapshot, bottom_offset: i32) {
         let (wa, s) = work_area_and_scale();
         let pad = (12.0 * s).round() as i32;
-        let card_w = (348.0 * s).round();
-        let card_h = (98.0 * s).round();
+        let card_w = (376.0 * s).round();
+        let card_h = (114.0 * s).round();
         let w = card_w as i32 + pad * 2;
         let h = card_h as i32 + pad * 2;
-        let radius = 20.0 * s;
+        let radius = 12.0 * s;
 
         let screen = unsafe { GetDC(0) };
         let Some(mut cv) = Canvas::new(screen, w, h) else {
@@ -746,16 +1003,16 @@ mod imp {
         };
 
         // Pill badge
-        cv.fill_round_rect(l + 16.0 * s, t + 14.0 * s, 46.0 * s, 21.0 * s, 10.5 * s, badge_bg);
+        cv.fill_round_rect(l + 16.0 * s, t + 14.0 * s, 52.0 * s, 25.0 * s, 12.5 * s, badge_bg);
         cv.draw_text(
             &tr.direction,
             Rect {
                 left: (l + 16.0 * s) as i32,
                 top: (t + 14.0 * s) as i32,
-                right: (l + 62.0 * s) as i32,
-                bottom: (t + 35.0 * s) as i32,
+                right: (l + 68.0 * s) as i32,
+                bottom: (t + 39.0 * s) as i32,
             },
-            (11.5 * s).round() as i32,
+            (14.0 * s).round() as i32,
             true,
             accent,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
@@ -765,12 +1022,12 @@ mod imp {
         cv.draw_text(
             &tr.status,
             Rect {
-                left: (l + 70.0 * s) as i32,
+                left: (l + 76.0 * s) as i32,
                 top: (t + 14.0 * s) as i32,
-                right: (l + card_w - 38.0 * s) as i32,
-                bottom: (t + 35.0 * s) as i32,
+                right: (l + card_w - 40.0 * s) as i32,
+                bottom: (t + 39.0 * s) as i32,
             },
-            (12.0 * s).round() as i32,
+            (15.0 * s).round() as i32,
             false,
             if tr.failed { (185, 28, 28) } else { (71, 85, 105) },
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
@@ -780,12 +1037,12 @@ mod imp {
         cv.draw_text(
             "×",
             Rect {
-                left: (l + card_w - 34.0 * s) as i32,
-                top: (t + 10.0 * s) as i32,
+                left: (l + card_w - 36.0 * s) as i32,
+                top: (t + 12.0 * s) as i32,
                 right: (l + card_w - 12.0 * s) as i32,
-                bottom: (t + 36.0 * s) as i32,
+                bottom: (t + 40.0 * s) as i32,
             },
-            (16.0 * s).round() as i32,
+            (20.0 * s).round() as i32,
             false,
             (148, 163, 184),
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
@@ -796,11 +1053,11 @@ mod imp {
             &tr.filename,
             Rect {
                 left: (l + 16.0 * s) as i32,
-                top: (t + 41.0 * s) as i32,
-                right: (l + card_w - 64.0 * s) as i32,
-                bottom: (t + 63.0 * s) as i32,
+                top: (t + 47.0 * s) as i32,
+                right: (l + card_w - 70.0 * s) as i32,
+                bottom: (t + 73.0 * s) as i32,
             },
-            (13.0 * s).round() as i32,
+            (16.5 * s).round() as i32,
             true,
             (15, 23, 42),
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
@@ -811,12 +1068,12 @@ mod imp {
         cv.draw_text(
             &pct,
             Rect {
-                left: (l + card_w - 62.0 * s) as i32,
-                top: (t + 41.0 * s) as i32,
+                left: (l + card_w - 68.0 * s) as i32,
+                top: (t + 47.0 * s) as i32,
                 right: (l + card_w - 16.0 * s) as i32,
-                bottom: (t + 63.0 * s) as i32,
+                bottom: (t + 73.0 * s) as i32,
             },
-            (12.0 * s).round() as i32,
+            (15.5 * s).round() as i32,
             true,
             accent,
             DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
@@ -824,7 +1081,7 @@ mod imp {
 
         // Smooth rounded progress bar
         let bar_l = l + 16.0 * s;
-        let bar_t = t + 72.0 * s;
+        let bar_t = t + 86.0 * s;
         let bar_w = card_w - 32.0 * s;
         let bar_h = 8.0 * s;
         cv.fill_round_rect(bar_l, bar_t, bar_w, bar_h, bar_h * 0.5, (226, 232, 240));
@@ -851,8 +1108,8 @@ mod imp {
     fn render_clipboard(hwnd: isize, payload: &ClipboardToastPayload, bottom_offset: i32) {
         let (wa, s) = work_area_and_scale();
         let pad = (12.0 * s).round() as i32;
-        let card_w = (368.0 * s).round();
-        let radius = 20.0 * s;
+        let card_w = (392.0 * s).round();
+        let radius = 12.0 * s;
 
         let is_image = payload.kind == "image";
         let is_outgoing = payload.direction.starts_with("电脑");
@@ -878,18 +1135,18 @@ mod imp {
         };
 
         let screen = unsafe { GetDC(0) };
-        let body_font_px = (12.5 * s).round() as i32;
+        let body_font_px = (16.0 * s).round() as i32;
         let box_inner_w = (card_w - 52.0 * s).round() as i32;
-        let max_text_h = (body_font_px as f32 * 4.2).round() as i32;
+        let max_text_h = (body_font_px as f32 * 4.4).round() as i32;
         let text_h = if is_image {
-            (52.0 * s).round() as i32
+            (58.0 * s).round() as i32
         } else {
             measure_wrapped_height(screen, preview_text, box_inner_w, body_font_px)
-                .clamp((22.0 * s).round() as i32, max_text_h)
+                .clamp((26.0 * s).round() as i32, max_text_h)
         };
 
-        let box_h = (text_h as f32 + 18.0 * s).round();
-        let card_h = (44.0 * s + box_h + 24.0 * s).round();
+        let box_h = (text_h as f32 + 22.0 * s).round();
+        let card_h = (49.0 * s + box_h + 29.0 * s).round();
         let w = card_w as i32 + pad * 2;
         let h = card_h as i32 + pad * 2;
 
@@ -908,16 +1165,16 @@ mod imp {
         cv.draw_card(l, t, card_w, card_h, radius, (1.0 * s).max(1.0));
 
         // Header icon circle
-        cv.fill_round_rect(l + 15.0 * s, t + 12.0 * s, 24.0 * s, 24.0 * s, 12.0 * s, badge_bg);
+        cv.fill_round_rect(l + 15.0 * s, t + 12.0 * s, 26.0 * s, 26.0 * s, 13.0 * s, badge_bg);
         cv.draw_text(
             if is_outgoing { "↑" } else { "↓" },
             Rect {
                 left: (l + 15.0 * s) as i32,
                 top: (t + 12.0 * s) as i32,
-                right: (l + 39.0 * s) as i32,
-                bottom: (t + 36.0 * s) as i32,
+                right: (l + 41.0 * s) as i32,
+                bottom: (t + 38.0 * s) as i32,
             },
-            (12.5 * s).round() as i32,
+            (15.5 * s).round() as i32,
             true,
             accent,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
@@ -927,12 +1184,12 @@ mod imp {
         cv.draw_text(
             &format!("剪贴板 · {}", payload.direction),
             Rect {
-                left: (l + 46.0 * s) as i32,
+                left: (l + 48.0 * s) as i32,
                 top: (t + 12.0 * s) as i32,
-                right: (l + card_w - 80.0 * s) as i32,
-                bottom: (t + 36.0 * s) as i32,
+                right: (l + card_w - 92.0 * s) as i32,
+                bottom: (t + 38.0 * s) as i32,
             },
-            (12.5 * s).round() as i32,
+            (16.0 * s).round() as i32,
             true,
             (15, 23, 42),
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
@@ -940,22 +1197,22 @@ mod imp {
 
         // Type pill (文本/图片/文件)
         cv.fill_round_rect(
-            l + card_w - 78.0 * s,
-            t + 14.0 * s,
-            40.0 * s,
-            20.0 * s,
-            10.0 * s,
+            l + card_w - 88.0 * s,
+            t + 13.0 * s,
+            48.0 * s,
+            24.0 * s,
+            12.0 * s,
             badge_bg,
         );
         cv.draw_text(
             kind_label,
             Rect {
-                left: (l + card_w - 78.0 * s) as i32,
-                top: (t + 14.0 * s) as i32,
-                right: (l + card_w - 38.0 * s) as i32,
-                bottom: (t + 34.0 * s) as i32,
+                left: (l + card_w - 88.0 * s) as i32,
+                top: (t + 13.0 * s) as i32,
+                right: (l + card_w - 40.0 * s) as i32,
+                bottom: (t + 37.0 * s) as i32,
             },
-            (10.5 * s).round() as i32,
+            (13.0 * s).round() as i32,
             true,
             accent,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
@@ -965,12 +1222,12 @@ mod imp {
         cv.draw_text(
             "×",
             Rect {
-                left: (l + card_w - 34.0 * s) as i32,
-                top: (t + 10.0 * s) as i32,
+                left: (l + card_w - 36.0 * s) as i32,
+                top: (t + 11.0 * s) as i32,
                 right: (l + card_w - 12.0 * s) as i32,
-                bottom: (t + 36.0 * s) as i32,
+                bottom: (t + 39.0 * s) as i32,
             },
-            (15.5 * s).round() as i32,
+            (19.5 * s).round() as i32,
             false,
             (148, 163, 184),
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
@@ -978,27 +1235,27 @@ mod imp {
 
         // Inner Light-Mode content preview box
         let box_l = l + 15.0 * s;
-        let box_t = t + 43.0 * s;
+        let box_t = t + 47.0 * s;
         let box_w = card_w - 30.0 * s;
         cv.fill_round_rect_bordered(
             box_l,
             box_t,
             box_w,
             box_h,
-            12.0 * s,
+            8.0 * s,
             (248, 250, 252),
             Some((226, 232, 240)),
             (1.0 * s).max(1.0),
         );
 
         if is_image {
-            let thumb_sz = (52.0 * s).round() as i32;
+            let thumb_sz = (58.0 * s).round() as i32;
             let has_thumb = payload
                 .thumb_path
                 .as_deref()
-                .is_some_and(|p| cv.draw_rounded_image(p, box_l + 10.0 * s, box_t + 9.0 * s, thumb_sz, 9.0 * s, (1.0 * s).max(1.0)));
+                .is_some_and(|p| cv.draw_rounded_image(p, box_l + 11.0 * s, box_t + 11.0 * s, thumb_sz, 8.0 * s, (1.0 * s).max(1.0)));
             let text_left = if has_thumb {
-                (box_l + 10.0 * s + thumb_sz as f32 + 12.0 * s) as i32
+                (box_l + 11.0 * s + thumb_sz as f32 + 12.0 * s) as i32
             } else {
                 (box_l + 12.0 * s) as i32
             };
@@ -1006,11 +1263,11 @@ mod imp {
                 preview_text,
                 Rect {
                     left: text_left,
-                    top: (box_t + 13.0 * s) as i32,
+                    top: (box_t + 14.0 * s) as i32,
                     right: (box_l + box_w - 12.0 * s) as i32,
-                    bottom: (box_t + 36.0 * s) as i32,
+                    bottom: (box_t + 40.0 * s) as i32,
                 },
-                (12.5 * s).round() as i32,
+                (16.0 * s).round() as i32,
                 true,
                 (15, 23, 42),
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
@@ -1024,11 +1281,11 @@ mod imp {
                 sub,
                 Rect {
                     left: text_left,
-                    top: (box_t + 36.0 * s) as i32,
+                    top: (box_t + 42.0 * s) as i32,
                     right: (box_l + box_w - 12.0 * s) as i32,
-                    bottom: (box_t + 58.0 * s) as i32,
+                    bottom: (box_t + 66.0 * s) as i32,
                 },
-                (11.0 * s).round() as i32,
+                (13.5 * s).round() as i32,
                 false,
                 (100, 116, 139),
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
@@ -1065,7 +1322,7 @@ mod imp {
                 right: (l + card_w - 16.0 * s) as i32,
                 bottom: (t + card_h - 4.0 * s) as i32,
             },
-            (10.5 * s).round() as i32,
+            (13.0 * s).round() as i32,
             false,
             (148, 163, 184),
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
