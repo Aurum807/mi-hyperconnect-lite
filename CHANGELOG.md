@@ -36,6 +36,8 @@
 
 ### 验证说明
 - `cargo test --workspace`：**48/48 通过**（`mi-core`: 28，`mi-hyperconnect`: 7，`mi-proto`: 13）。
+- 实测性能：最快传输速度 **`50–60 MB/s`**；后台 `--daemon` 10 秒采样 **`22.20 MB` WS / `3.75 MB` Private WS / `4.79 MB` Commit / `0.31%` Avg CPU**。
+- Windows + Linux 双平台 CI（`v2.2.2` / `main`）均构建通过。
 
 ---
 

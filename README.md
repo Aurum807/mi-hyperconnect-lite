@@ -5,8 +5,8 @@
 <h1 align="center">小米互联轻量版 · Mi HyperConnect Lite (Rust)</h1>
 
 <p align="center">
-  <b>Same drop, standalone &amp; ultra-light — native Xiaomi HyperConnect file transfer &amp; cross-device clipboard sync on Windows &amp; Linux with zero official binaries.</b><br>
-  <b>同样的互传，彻底独立更轻盈 —— 纯 Rust 原生驱动小米互联多设备同时在线、双向互传与剪贴板同步，零原厂依赖、实测常驻仅 ~20 MB（专用内存 ~2.7 MB）。</b>
+  <b>Same drop, standalone &amp; ultra-light — native Xiaomi HyperConnect file transfer (50–60 MB/s) &amp; cross-device clipboard sync on Windows &amp; Linux with zero official binaries.</b><br>
+  <b>同样的互传，彻底独立更轻盈 —— 纯 Rust 原生驱动小米互联多设备同时在线、双向互传（实测最快 50–60 MB/s）与剪贴板同步，零原厂依赖、实测常驻仅 ~22 MB（专用内存 ~3.8 MB）。</b>
 </p>
 
 <p align="center">
@@ -21,6 +21,7 @@
 
 <p align="center">
   <img alt="Platform Windows and Linux" src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-0078D4">
+  <img alt="Peak Speed 50-60 MB/s" src="https://img.shields.io/badge/Peak%20Speed-50--60%20MB%2Fs-F59E0B">
   <img alt="Daemon RAM 20MB" src="https://img.shields.io/badge/RAM-~20%20MB%20(Private%20~2.7%20MB)-16A34A">
   <img alt="Zero Official Dependencies" src="https://img.shields.io/badge/Dependencies-Zero%20(Pure%20Rust)-2563EB">
   <img alt="Release v2.2.2" src="https://img.shields.io/badge/Release-v2.2.2-6366F1">
@@ -82,7 +83,7 @@
 - **开代理 / TUN 也能走物理网卡直连**：通过 Windows `GetIpAddrTable` / `GetIfEntry` 过滤 TUN/PPP/虚拟网卡（即使被重命名），并在全部 LAN UDP/KCP 与 MiExpress TCP 出站套接字上设置 `IP_UNICAST_IF`，让局域网互传流量绕过 Clash / Mihomo / sing-box 等代理或 TUN 路由直连物理网卡，无需关闭系统代理。
 - **双模式浅色「发送文件」窗口 + 球状设备排列 + 资源管理器全套入口**：支持第一层「发送到 → 小米互联发送」、第二层经典菜单「显示更多选项 → 用小米互联发送」（紧凑模式仅显示文件名与设备球，点击即发并在完成时展示 2 秒蓝勾/红叉覆盖层后自动切回可添加文件模式）、系统托盘首项「发送文件...」及设置页顶部快捷按钮。
 - **窗口位置记忆 & 托盘「双击 / 右键」滑块**：分别记忆设置窗口与发送窗口位置（多屏边界自动钳制且多进程互不覆盖）；设置页支持切换托盘「双击打开设置」或「右键直达设置（不弹右键菜单）」，底栏内置「退出程序」。
-- **彻底打通真双向互传（原生 Windows `wlanapi.dll` + 8 通道零拷贝提速）**：自动声明 `WifiCapabilities (0x00601840)` 并通过原生 `wlanapi.dll`（无子进程拉起、密码不落盘，异常自动回退隐藏 `netsh wlan`）临时接入手机 5 GHz SoftAP（`DIRECT-...`），搭配 `AES-128-GCM` `opt-level=3`、原地加解密、4 MB TCP 缓冲与 8 通道异步写入管线，传完自动恢复原 Wi-Fi，**全程不断有线网**；无无线网卡的台式机保持纯 LAN 模式。
+- **彻底打通真双向互传（实测最快 `50–60 MB/s` · 原生 Windows `wlanapi.dll`）**：自动声明 `WifiCapabilities (0x00601840)` 并通过原生 `wlanapi.dll`（无子进程拉起、密码不落盘，异常自动回退隐藏 `netsh wlan`）临时接入手机 5 GHz SoftAP（`DIRECT-...`），搭配 `AES-128-GCM` `opt-level=3`、原地加解密、4 MB TCP 缓冲与 8 通道异步写入管线，实测传输峰值速度可达 **`50–60 MB/s`**，传完自动恢复原 Wi-Fi，**全程不断有线网**；无无线网卡的台式机保持纯 LAN 模式。
 - **统一 `MiSans` 字体 + `ab_glyph` 自适应超清悬浮窗**：主界面与悬浮窗优先加载系统 `MiSans`，悬浮窗采用纯 Rust `ab_glyph` 光栅化（`12 px` 利落圆角、笔画均匀无模糊），依据设备名长度动态加宽卡片避免机型截断，并支持多行文本预览、`58×58` 圆角图片缩略图与多端剪贴板无回声中继。
 - **设置页内置「解析日志 / 日志诊断与反馈」**：手动扫描本地 `daemon.log`，一键识别 `36018`、TCP 超时、mDNS 异常、证书错误、防火墙缺失与右键菜单状态，并生成**自动脱敏**的 Markdown 报告方便反馈。
 - **零侵入与纯 Rust 跨平台**：全部 OpenSSL 调用已替换为 RustCrypto（`p256` / `ecdsa` / `x509-cert` / `aes-gcm`），零 C/OpenSSL/FFmpeg/.NET 运行库依赖，原生面向 **Windows & Linux**。
@@ -105,7 +106,10 @@ powershell -ExecutionPolicy Bypass -File scripts\bench-memory.ps1 -SampleSeconds
 | 旧版 C# 壳 `v1.4.2` + `MiPcContinuity.exe` | 225 KB + 193.3 MB 引擎 | 104.7 MB | 58.3 MB | — | — | .NET 4.x + 原版安装 |
 | `v2.0.0` Rust 后台 (`--daemon`) | 9.80 MB | 21.1–26.6 MB | 3.11–4.70 MB | 4.06–4.70 MB | 0.63% | 零原厂 / 零 OpenSSL |
 | `v2.1.0` Rust 后台 (`--daemon`) | 9.89 MB | 22.39 MB | 3.15 MB | 4.12 MB | 0.16% | 仅系统 DLL |
-| **`v2.2.0` Rust 后台 (`--daemon`)** | **10.0 MB** | **20.18 MB** | **2.67 MB** | **3.54 MB** | **0.00%** | **仅系统 DLL** |
+| `v2.2.0` Rust 后台 (`--daemon`) | 10.0 MB | 20.18 MB | 2.67 MB | 3.54 MB | 0.00% | 仅系统 DLL |
+| **`v2.2.2` Rust 后台 (`--daemon`)** | **10.23 MB** | **22.20 MB** | **3.75 MB** | **4.79 MB** | **0.31%** | **仅系统 DLL** |
+
+> 实测传输峰值速度：**`50–60 MB/s`**（Wi-Fi Direct / 8 通道加密 MiExpress TCP；不同手机、路由器与无线网卡环境会有差异）。
 
 ### 分层架构
 
