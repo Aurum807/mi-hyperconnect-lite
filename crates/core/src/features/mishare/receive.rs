@@ -222,6 +222,7 @@ async fn receive_express_task(
         .await?;
     let mut transferred = 0;
     let mut files = Vec::with_capacity(count);
+    let stream_start = Instant::now();
     while !remaining.is_empty() {
         let Reply::StreamSend { id, length, tag } = control
             .next(context, Instant::now() + REPLY_TIMEOUT)
@@ -243,11 +244,15 @@ async fn receive_express_task(
             .create_new(true)
             .open(&temporary)
             .await?;
+        if info.size > 0 {
+            let _ = file.set_len(info.size).await;
+        }
         let mut receiver = FileReceiver {
             file,
             id,
             size: info.size,
             written: 0,
+            cursor: 0,
             eof: false,
             ranges: BTreeMap::new(),
         };
@@ -303,6 +308,13 @@ async fn receive_express_task(
     // Give the sender time to receive FileSendCompleteResponse over KCP and
     // close the channel cleanly before we send LogicalClose.
     control.wait_peer_close(Duration::from_secs(2)).await;
+    let ms = stream_start.elapsed().as_millis().max(1);
+    let mbps = (transferred as f64 / (1024.0 * 1024.0)) / (ms as f64 / 1000.0);
+    tracing::info!(
+        "[mishare receive] finished files={} bytes={} elapsed_ms={ms} speed_mbs={mbps:.2}",
+        files.len(),
+        transferred
+    );
     Ok(TransferSummary {
         files,
         bytes: transferred,
@@ -314,6 +326,7 @@ struct FileReceiver {
     id: i32,
     size: u64,
     written: u64,
+    cursor: u64,
     eof: bool,
     ranges: BTreeMap<u64, u64>,
 }
@@ -343,8 +356,12 @@ impl FileReceiver {
             "MiExpress file chunk exceeds declared size"
         );
         self.record_range(chunk.offset, end)?;
-        self.file.seek(SeekFrom::Start(chunk.offset)).await?;
+        if chunk.offset != self.cursor {
+            self.file.seek(SeekFrom::Start(chunk.offset)).await?;
+            self.cursor = chunk.offset;
+        }
         self.file.write_all(&chunk.data).await?;
+        self.cursor = end;
         self.written += count;
         Ok(count)
     }
@@ -397,7 +414,7 @@ impl ReceiveLanes {
             "[mishare receive] MiExpress TCP handshake sent: local={local}:{port} peers={allowed_peers:?} link={} lanes={LANES}",
             channel.link_kind()
         );
-        let (tx, chunks) = mpsc::channel(usize::from(LANES));
+        let (tx, chunks) = mpsc::channel(64);
         let mut readers = JoinSet::new();
         let setup = async {
             while readers.len() < LANES.into() {
@@ -429,6 +446,7 @@ impl ReceiveLanes {
                     }
                 }
                 let _ = stream.set_nodelay(true);
+                crate::transport::net_bypass::tune_tcp_stream_buffers(&stream, 4 * 1024 * 1024);
                 let tx = tx.clone();
                 readers.spawn(async move {
                     if let Err(error) = read_lane(stream, &key, &tx).await {
@@ -470,7 +488,9 @@ async fn read_lane(
     key: &[u8; 16],
     tx: &mpsc::Sender<Result<FileChunk>>,
 ) -> Result<()> {
-    let mut header = [0; 10];
+    let cipher = express::new_cipher(key)?;
+    let mut header = [0u8; 10];
+    let mut nonce_tag = [0u8; 28];
     while stream.read(&mut header[..1]).await? != 0 {
         stream.read_exact(&mut header[1..]).await?;
         let length = u32::from_be_bytes(header[6..].try_into()?) as usize;
@@ -478,9 +498,12 @@ async fn read_lane(
             (30..=MAX_TCP_BODY).contains(&length),
             "invalid MiExpress TCP packet length"
         );
-        let mut body = vec![0; length];
+        stream.read_exact(&mut nonce_tag).await?;
+        let nonce: [u8; 12] = nonce_tag[..12].try_into()?;
+        let tag: [u8; 16] = nonce_tag[12..28].try_into()?;
+        let mut body = vec![0u8; length - 28];
         stream.read_exact(&mut body).await?;
-        let chunk = express::decode_tcp(key, &body)?;
+        let chunk = express::decode_tcp_in_place(&cipher, &nonce, &tag, body)?;
         if tx.send(Ok(chunk)).await.is_err() {
             break;
         }

@@ -177,7 +177,8 @@ async fn send_files(
                     last_progress = Instant::now();
                 }
             }
-            data.send(mode, id, offset, &[], context).await?;
+            data.flush_lanes(context).await?;
+            data.send_eof(id, offset, context).await?;
             control.wait_stream_end(id, context).await?;
             let file = TransferredFile { info, path };
             context.emit(TransferEvent::FileComplete(file.clone()));
@@ -309,11 +310,7 @@ impl Control {
             }) => result.context("timed out connecting MiExpress TCP channel")?.context("failed to connect MiExpress TCP channel")?,
         };
         tracing::info!("[mishare send] MiExpress TCP connected: lanes={lanes}");
-        Ok(DataSockets {
-            key,
-            sockets,
-            next: 0,
-        })
+        DataSockets::new(key, sockets)
     }
 
     pub(super) async fn wait_message(
@@ -435,13 +432,63 @@ impl Control {
     }
 }
 
+enum LaneMsg {
+    Chunk { id: i32, offset: i64, data: Vec<u8> },
+    Flush(tokio::sync::oneshot::Sender<Result<()>>),
+}
+
 struct DataSockets {
-    key: [u8; 16],
-    sockets: Vec<TcpStream>,
+    lanes: Vec<tokio::sync::mpsc::Sender<LaneMsg>>,
     next: usize,
 }
 
 impl DataSockets {
+    fn new(key: [u8; 16], sockets: Vec<TcpStream>) -> Result<Self> {
+        let cipher = std::sync::Arc::new(express::new_cipher(&key)?);
+        let mut lanes = Vec::with_capacity(sockets.len());
+        for mut socket in sockets {
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<LaneMsg>(4);
+            let cipher_c = cipher.clone();
+            tokio::spawn(async move {
+                let mut last_err: Option<anyhow::Error> = None;
+                while let Some(msg) = rx.recv().await {
+                    match msg {
+                        LaneMsg::Chunk { id, offset, data } => {
+                            if last_err.is_some() {
+                                continue;
+                            }
+                            let pkt = match express::tcp_packet_with_cipher(&cipher_c, id, offset, &data) {
+                                Ok(p) => p,
+                                Err(e) => {
+                                    last_err = Some(e);
+                                    continue;
+                                }
+                            };
+                            match tokio::time::timeout(SETUP_TIMEOUT, socket.write_all(&pkt)).await {
+                                Ok(Ok(())) => {}
+                                Ok(Err(e)) => {
+                                    last_err = Some(anyhow::Error::from(e).context("MiExpress TCP write failed"));
+                                }
+                                Err(e) => {
+                                    last_err = Some(anyhow::Error::from(e).context("MiExpress TCP write timed out"));
+                                }
+                            }
+                        }
+                        LaneMsg::Flush(done) => {
+                            let res = match last_err.take() {
+                                Some(e) => Err(e),
+                                None => Ok(()),
+                            };
+                            let _ = done.send(res);
+                        }
+                    }
+                }
+            });
+            lanes.push(tx);
+        }
+        Ok(Self { lanes, next: 0 })
+    }
+
     async fn send(
         &mut self,
         mode: StreamMode,
@@ -450,20 +497,56 @@ impl DataSockets {
         bytes: &[u8],
         context: &TaskContext,
     ) -> Result<()> {
-        let packet = express::tcp_packet(&self.key, id, offset, bytes)?;
         let index = match mode {
             StreamMode::Ordered => 0,
             StreamMode::Parallel => {
                 let index = self.next;
-                self.next = (index + 1) % self.sockets.len();
+                self.next = (index + 1) % self.lanes.len();
                 index
             }
         };
-        let socket = &mut self.sockets[index];
+        let tx = &self.lanes[index];
         tokio::select! {
             _ = context.cancelled() => bail!("file transfer task cancelled"),
-            result = tokio::time::timeout(SETUP_TIMEOUT, socket.write_all(&packet)) =>
-                result.context("MiExpress TCP write timed out")?.context("MiExpress TCP write failed"),
+            res = tx.send(LaneMsg::Chunk { id, offset, data: bytes.to_vec() }) => {
+                res.map_err(|_| anyhow::anyhow!("MiExpress TCP lane writer closed"))
+            }
+        }
+    }
+
+    async fn flush_lanes(&self, context: &TaskContext) -> Result<()> {
+        for tx in &self.lanes {
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            tokio::select! {
+                _ = context.cancelled() => bail!("file transfer task cancelled"),
+                res = tx.send(LaneMsg::Flush(done_tx)) => {
+                    res.map_err(|_| anyhow::anyhow!("MiExpress TCP lane writer closed"))?;
+                }
+            }
+            tokio::select! {
+                _ = context.cancelled() => bail!("file transfer task cancelled"),
+                res = done_rx => {
+                    res.map_err(|_| anyhow::anyhow!("MiExpress TCP lane flush interrupted"))??;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn send_eof(&mut self, id: i32, offset: i64, context: &TaskContext) -> Result<()> {
+        self.send(StreamMode::Ordered, id, offset, &[], context).await?;
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        tokio::select! {
+            _ = context.cancelled() => bail!("file transfer task cancelled"),
+            res = self.lanes[0].send(LaneMsg::Flush(done_tx)) => {
+                res.map_err(|_| anyhow::anyhow!("MiExpress TCP lane writer closed"))?;
+            }
+        }
+        tokio::select! {
+            _ = context.cancelled() => bail!("file transfer task cancelled"),
+            res = done_rx => {
+                res.map_err(|_| anyhow::anyhow!("MiExpress TCP EOF flush interrupted"))?
+            }
         }
     }
 }

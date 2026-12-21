@@ -23,7 +23,7 @@
   <img alt="Platform Windows and Linux" src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-0078D4">
   <img alt="Daemon RAM 20MB" src="https://img.shields.io/badge/RAM-~20%20MB%20(Private%20~2.7%20MB)-16A34A">
   <img alt="Zero Official Dependencies" src="https://img.shields.io/badge/Dependencies-Zero%20(Pure%20Rust)-2563EB">
-  <img alt="Release v2.2.1" src="https://img.shields.io/badge/Release-v2.2.1-6366F1">
+  <img alt="Release v2.2.2" src="https://img.shields.io/badge/Release-v2.2.2-6366F1">
   <img alt="License MIT" src="https://img.shields.io/badge/License-MIT-0EA5E9">
 </p>
 
@@ -72,7 +72,7 @@
   </tr>
 </table>
 
-<sub>*预览图为内置 <code>--preview-step 1|2|3|4|5</code> 导出的真实渲染界面，采用示例演示数据，不含任何个人隐私信息。*</sub>
+<sub>*预览图为内置 <code>--preview-step 1|2|3|4|5|6</code> 导出的真实渲染界面（<code>6</code> 为右键紧凑发送模式），采用示例演示数据，不含任何个人隐私信息。*</sub>
 
 ---
 
@@ -80,9 +80,10 @@
 
 - **多设备同时在线 & 彻底脱离原版（实测 ~20 MB 内存 / 专用 ~2.7 MB）**：后台采用多设备并行会话池，手机、平板等多台小米设备可同时建立 Lyra 会话并同时看到电脑；关闭设置/发送窗口后 GPU 与字体内存立即归零，空载平均 CPU 低至 **0.00%–0.16%**。
 - **开代理 / TUN 也能走物理网卡直连**：通过 Windows `GetIpAddrTable` / `GetIfEntry` 过滤 TUN/PPP/虚拟网卡（即使被重命名），并在全部 LAN UDP/KCP 与 MiExpress TCP 出站套接字上设置 `IP_UNICAST_IF`，让局域网互传流量绕过 Clash / Mihomo / sing-box 等代理或 TUN 路由直连物理网卡，无需关闭系统代理。
-- **独立浅色「发送文件」窗口 + 资源管理器全套入口**：支持第一层「发送到 → 小米互联发送」、第二层经典菜单「显示更多选项 → 用小米互联发送」（多选自动合并到同一窗口不丢文件）、系统托盘首项「发送文件...」以及拖拽文件/文件夹直发。
-- **彻底打通真双向互传（`40 MB/s` 原生 Windows P2P GC）**：自动声明 `WifiCapabilities (0x00601840)` 并按需通过隐藏 `netsh wlan` 临时接入手机 5 GHz SoftAP（`DIRECT-...`），实测 **`12.24 MB` / `292 ms`** 完成接收，传完自动删除临时配置并恢复原 Wi-Fi，**全程不断有线网**；无无线网卡的台式机保持纯 LAN 模式。
-- **统一 `MiSans` 字体 + `ab_glyph` 超清悬浮窗**：主界面与悬浮窗优先加载系统 `MiSans`，悬浮窗采用纯 Rust `ab_glyph` 光栅化（`12 px` 利落圆角、笔画均匀无模糊），并支持多行文本预览、`58×58` 圆角图片缩略图与多端剪贴板无回声中继。
+- **双模式浅色「发送文件」窗口 + 球状设备排列 + 资源管理器全套入口**：支持第一层「发送到 → 小米互联发送」、第二层经典菜单「显示更多选项 → 用小米互联发送」（紧凑模式仅显示文件名与设备球，点击即发并在完成时展示 2 秒蓝勾/红叉覆盖层后自动切回可添加文件模式）、系统托盘首项「发送文件...」及设置页顶部快捷按钮。
+- **窗口位置记忆 & 托盘「双击 / 右键」滑块**：分别记忆设置窗口与发送窗口位置（多屏边界自动钳制且多进程互不覆盖）；设置页支持切换托盘「双击打开设置」或「右键直达设置（不弹右键菜单）」，底栏内置「退出程序」。
+- **彻底打通真双向互传（原生 Windows `wlanapi.dll` + 8 通道零拷贝提速）**：自动声明 `WifiCapabilities (0x00601840)` 并通过原生 `wlanapi.dll`（无子进程拉起、密码不落盘，异常自动回退隐藏 `netsh wlan`）临时接入手机 5 GHz SoftAP（`DIRECT-...`），搭配 `AES-128-GCM` `opt-level=3`、原地加解密、4 MB TCP 缓冲与 8 通道异步写入管线，传完自动恢复原 Wi-Fi，**全程不断有线网**；无无线网卡的台式机保持纯 LAN 模式。
+- **统一 `MiSans` 字体 + `ab_glyph` 自适应超清悬浮窗**：主界面与悬浮窗优先加载系统 `MiSans`，悬浮窗采用纯 Rust `ab_glyph` 光栅化（`12 px` 利落圆角、笔画均匀无模糊），依据设备名长度动态加宽卡片避免机型截断，并支持多行文本预览、`58×58` 圆角图片缩略图与多端剪贴板无回声中继。
 - **设置页内置「解析日志 / 日志诊断与反馈」**：手动扫描本地 `daemon.log`，一键识别 `36018`、TCP 超时、mDNS 异常、证书错误、防火墙缺失与右键菜单状态，并生成**自动脱敏**的 Markdown 报告方便反馈。
 - **零侵入与纯 Rust 跨平台**：全部 OpenSSL 调用已替换为 RustCrypto（`p256` / `ecdsa` / `x509-cert` / `aes-gcm`），零 C/OpenSSL/FFmpeg/.NET 运行库依赖，原生面向 **Windows & Linux**。
 
@@ -121,10 +122,10 @@ powershell -ExecutionPolicy Bypass -File scripts\bench-memory.ps1 -SampleSeconds
 ### 方式一：下载 Release 一键包（无需配置环境）
 
 1. **建议先停用/卸载原版小米互联**（如无安装可跳过），避免原版 `micont_service` / `MiPcContinuityService` 冲突。
-2. 前往 [**GitHub Releases**](https://github.com/Aurum807/mi-hyperconnect-lite/releases/latest) 下载 **`MiHyperConnectLite-v2.2.1-win64.zip`** 与 **`SHA256SUMS.txt`**（完整变更见 [CHANGELOG.md](CHANGELOG.md)）。
+2. 前往 [**GitHub Releases**](https://github.com/Aurum807/mi-hyperconnect-lite/releases/latest) 下载 **`MiHyperConnectLite-v2.2.2-win64.zip`** 与 **`SHA256SUMS.txt`**（完整变更见 [CHANGELOG.md](CHANGELOG.md)）。
 3. **核对校验值（推荐）**：
    ```powershell
-   Get-FileHash -Algorithm SHA256 .\MiHyperConnectLite-v2.2.1-win64.zip
+   Get-FileHash -Algorithm SHA256 .\MiHyperConnectLite-v2.2.2-win64.zip
    ```
 4. **解除锁定并完整解压**：右键 `.zip` → **属性 → 勾选底部「解除锁定」→ 确定**，解压到固定目录（切勿在压缩包内直接运行）。
 5. 双击 **`启动小米互联轻量版.bat`**（或 `mi-hyperconnect.exe`），按三步向导扫码登录、选择接收目录并点击「启动服务并关闭窗口」。
@@ -141,7 +142,7 @@ cargo test --workspace
 cargo build --release
 ```
 
-Linux 用户需先安装 `protobuf-compiler pkg-config libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libwayland-dev libdbus-1-dev`。
+Linux 用户需先安装 `protobuf-compiler pkg-config libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libwayland-dev libdbus-1-dev libxdo-dev`。
 
 ---
 
@@ -153,7 +154,7 @@ Linux 用户需先安装 `protobuf-compiler pkg-config libgtk-3-dev libxcb-rende
 - `mi-hyperconnect --send-ui [文件或文件夹...]`：打开浅色「发送文件」窗口（支持拖拽、多选合并与多设备选择）
 - `mi-hyperconnect --status`：打印配置、账号与局域网发现设备
 - `mi-hyperconnect --send <文件...>`：直发文件到局域网首个小米设备（无界面 CLI）
-- `mi-hyperconnect --preview-step 1|2|3|4|5`：示例数据预览全部 5 个界面（含诊断弹窗与发送窗口）
+- `mi-hyperconnect --preview-step 1|2|3|4|5|6`：示例数据预览全部 6 个界面（含诊断弹窗、完整/右键紧凑发送窗口）
 
 ---
 
@@ -170,7 +171,7 @@ Linux 用户需先安装 `protobuf-compiler pkg-config libgtk-3-dev libxcb-rende
 ## 常见问题排查
 
 - **传输失败时如何快速定位？** 双击托盘打开 **「功能与设置」** → 点击底部 **「解析日志」** → 查看自动诊断结果，点击 **「复制反馈报告」** 粘贴至 GitHub Issue 或发送至 `lizijin542@gmail.com`。
-- **平板/手机 → 电脑发文件失败并提示 `36018`**：`v2.2.1` 已通过 `WifiCapabilities` + 原生 Windows P2P 接入彻底修复（HyperOS CN 要求电脑具备 P2P GC 能力，手机开启临时 5 GHz SoftAP 后自动接入接收并在传完恢复原 Wi-Fi）。请确保电脑 **Wi-Fi 无线开关保持开启**（无需断开有线网），且已停用/卸载原版 `micont_service` / `MiPcContinuityService`。
+- **平板/手机 → 电脑发文件失败并提示 `36018`**：`v2.2.1+` 已通过 `WifiCapabilities` + 原生 Windows `wlanapi.dll` P2P 接入彻底修复（HyperOS CN 要求电脑具备 P2P GC 能力，手机开启临时 5 GHz SoftAP 后自动接入接收并在传完恢复原 Wi-Fi）。请确保电脑 **Wi-Fi 无线开关保持开启**（无需断开有线网），且已停用/卸载原版 `micont_service` / `MiPcContinuityService`。
 - **连接超时 / 无法发现设备**：确认电脑与手机/平板同一局域网、无 AP 隔离、电脑网络为「专用网络」；`v2.2.x` 已在 Windows 上通过 `IP_UNICAST_IF` 自动绕过代理/TUN 走物理网卡直连，如路由器或软件防火墙仍拦截组播，可在 Clash/Mihomo 等代理中同时开启 **绕过局域网（`192.168.0.0/16`）**。
 - **Windows SmartScreen 提示「已保护你的电脑」**：个人开源项目暂未购买商业代码签名证书，核对 `SHA256SUMS.txt` 后右键解除锁定或点击「更多信息 → 仍要运行」即可。
 - **诊断日志位置**：`%LOCALAPPDATA%\aurum807\mi-hyperconnect-lite\data\logs\daemon.log`（超过 5 MB 自动轮转至 `daemon.log.1`）。

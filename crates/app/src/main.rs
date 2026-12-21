@@ -17,7 +17,7 @@ use clap::Parser;
 use daemon::{DaemonCommand, DaemonEvent};
 use mi_core::{AccountStore, AppConfig, discovery, paths};
 use std::{path::PathBuf, sync::Arc, time::Duration};
-use ui::{MiApp, Screen};
+use ui::{MiApp, Screen, SendUiMode};
 
 #[derive(Parser, Debug)]
 #[command(name = "mi-hyperconnect", version, about = "Mi HyperConnect Lite (Rust Edition)")]
@@ -42,7 +42,7 @@ struct Cli {
     #[arg(long, num_args = 1..)]
     send: Vec<PathBuf>,
 
-    /// Open directly on step 1..5 with synthetic demo preview data.
+    /// Open directly on step 1..6 with synthetic demo preview data (6 = right-click Send UI).
     #[arg(long)]
     preview_step: Option<u8>,
 }
@@ -134,7 +134,12 @@ fn main() -> Result<()> {
             let _ = ipc::ping_existing_send(&files);
             return Ok(());
         };
-        return open_gui(config, Screen::SendFiles, None, files, _send_guard);
+        let send_mode = if files.is_empty() {
+            SendUiMode::InApp
+        } else {
+            SendUiMode::ContextMenu
+        };
+        return open_gui(config, Screen::SendFiles, None, files, send_mode, _send_guard);
     }
 
     // Normal launch / --settings: single settings window instance.
@@ -149,25 +154,37 @@ fn main() -> Result<()> {
         } else {
             Screen::Login
         };
-        open_gui(config, initial_screen, None, Vec::new(), _settings_guard)
+        open_gui(
+            config,
+            initial_screen,
+            None,
+            Vec::new(),
+            SendUiMode::InApp,
+            _settings_guard,
+        )
     } else {
         let initial_screen = match cli.preview_step {
             Some(1) => Screen::Login,
             Some(2) | Some(4) => Screen::Settings,
             Some(3) => Screen::Launch,
-            Some(5) => Screen::SendFiles,
+            Some(5) | Some(6) => Screen::SendFiles,
             _ => Screen::Settings,
         };
         let dummy = single_instance::acquire_settings();
-        let demo_files = if cli.preview_step == Some(5) {
-            vec![
+        let demo_files = match cli.preview_step {
+            Some(5) => vec![
                 PathBuf::from("报告文档.pdf"),
                 PathBuf::from("照片合影.jpg"),
-            ]
-        } else {
-            Vec::new()
+            ],
+            Some(6) => vec![PathBuf::from("报告文档.pdf")],
+            _ => Vec::new(),
         };
-        open_gui(config, initial_screen, cli.preview_step, demo_files, dummy)
+        let mode = if cli.preview_step == Some(6) {
+            SendUiMode::ContextMenu
+        } else {
+            SendUiMode::InApp
+        };
+        open_gui(config, initial_screen, cli.preview_step, demo_files, mode, dummy)
     }
 }
 
@@ -176,6 +193,7 @@ fn open_gui(
     initial_screen: Screen,
     preview_step: Option<u8>,
     initial_send_files: Vec<PathBuf>,
+    send_mode: SendUiMode,
     _guard: impl Send + 'static,
 ) -> Result<()> {
     let title = if initial_screen == Screen::SendFiles {
@@ -183,19 +201,34 @@ fn open_gui(
     } else {
         "小米互联轻量版"
     };
+    let win_h = match initial_screen {
+        Screen::SendFiles => send_mode.window_height(),
+        other => other.window_height(),
+    };
+    let saved_pos = if initial_screen == Screen::SendFiles {
+        config.send_window_pos
+    } else {
+        config.settings_window_pos
+    };
+    let valid_pos = saved_pos
+        .and_then(|p| win32_window::clamp_pos_to_virtual_screen(p, ui::WIN_W, win_h));
     let (rgba, iw, ih) = icon::build_brand_rgba(64);
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([ui::WIN_W, win_h])
+        .with_resizable(false)
+        .with_decorations(false)
+        .with_drag_and_drop(true)
+        .with_icon(egui::IconData {
+            rgba,
+            width: iw,
+            height: ih,
+        })
+        .with_title(title);
+    if let Some([x, y]) = valid_pos {
+        viewport = viewport.with_position([x, y]);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([ui::WIN_W, initial_screen.window_height()])
-            .with_resizable(false)
-            .with_decorations(false)
-            .with_drag_and_drop(true)
-            .with_icon(egui::IconData {
-                rgba,
-                width: iw,
-                height: ih,
-            })
-            .with_title(title),
+        viewport,
         ..Default::default()
     };
 
@@ -209,6 +242,7 @@ fn open_gui(
                 initial_screen,
                 preview_step,
                 initial_send_files,
+                send_mode,
             )))
         }),
     )
@@ -225,15 +259,17 @@ fn run_daemon_host(config: AppConfig) {
     };
 
     let initial_show_tray = config.show_tray_icon;
+    let initial_tray_mode = config.tray_open_mode;
     let popup_tx = popup_win32::spawn_popup_thread();
-    let (tray_vis_tx, tray_vis_rx) = std::sync::mpsc::channel::<bool>();
+    let (tray_state_tx, tray_state_rx) =
+        std::sync::mpsc::channel::<(bool, mi_core::config::TrayOpenMode)>();
     let (ipc_bcast_tx, _) = tokio::sync::broadcast::channel::<DaemonEvent>(128);
     let snapshot = Arc::new(std::sync::Mutex::new(ipc::DaemonSnapshot::default()));
 
     let bcast_ev = ipc_bcast_tx.clone();
     let snap_ev = snapshot.clone();
     let popup_ev = popup_tx.clone();
-    let tray_vis_ev = tray_vis_tx.clone();
+    let tray_state_ev = tray_state_tx.clone();
 
     let handle = daemon::spawn_daemon_with_sink(
         config.clone(),
@@ -245,7 +281,9 @@ fn run_daemon_host(config: AppConfig) {
             let _ = bcast_ev.send(ev.clone());
             match ev {
                 DaemonEvent::TransferUpdated(snap) => {
-                    let _ = popup_ev.send(popup_win32::PopupUpdate::Transfer(snap.clone()));
+                    if snap.as_ref().is_none_or(|s| s.show_popup) {
+                        let _ = popup_ev.send(popup_win32::PopupUpdate::Transfer(snap.clone()));
+                    }
                 }
                 DaemonEvent::ClipboardToast {
                     direction,
@@ -288,7 +326,7 @@ fn run_daemon_host(config: AppConfig) {
                 let fwd = tokio::spawn(async move {
                     while let Some(cmd) = proxy_cmd_rx.recv().await {
                         if let DaemonCommand::UpdateConfig(ref c) = cmd {
-                            let _ = tray_vis_ev.send(c.show_tray_icon);
+                            let _ = tray_state_ev.send((c.show_tray_icon, c.tray_open_mode));
                         }
                         let _ = inner_tx.send(cmd).await;
                     }
@@ -315,7 +353,8 @@ fn run_daemon_host(config: AppConfig) {
     let shutdown_tx = proxy_cmd_tx.clone();
     tray::run_daemon_tray_loop(
         initial_show_tray,
-        tray_vis_rx,
+        initial_tray_mode,
+        tray_state_rx,
         || {
             ipc::spawn_send_window(&[]);
         },

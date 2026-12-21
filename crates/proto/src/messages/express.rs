@@ -6,8 +6,8 @@ use anyhow::{Context, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::{BufMut, BytesMut};
 use aes_gcm::{
-    Aes128Gcm, Nonce,
-    aead::{Aead, KeyInit},
+    Aes128Gcm, Nonce, Tag,
+    aead::{AeadInPlace, KeyInit},
 };
 
 use crate::Result;
@@ -206,19 +206,31 @@ pub struct FileChunk {
     pub data: Vec<u8>,
 }
 
-pub fn decode_tcp(key: &[u8; 16], body: &[u8]) -> Result<FileChunk> {
-    ensure!(
-        body.len() >= 30,
-        "incomplete MiExpress encrypted TCP packet"
-    );
-    let cipher = Aes128Gcm::new_from_slice(key)
-        .map_err(|_| anyhow::anyhow!("invalid MiExpress AES-128-GCM key length"))?;
-    let mut ct_and_tag = Vec::with_capacity(body.len() - 12);
-    ct_and_tag.extend_from_slice(&body[28..]);
-    ct_and_tag.extend_from_slice(&body[12..28]);
-    let mut plaintext = cipher
-        .decrypt(Nonce::from_slice(&body[..12]), ct_and_tag.as_slice())
+pub fn new_cipher(key: &[u8; 16]) -> Result<Aes128Gcm> {
+    Aes128Gcm::new_from_slice(key)
+        .map_err(|_| anyhow::anyhow!("invalid MiExpress AES-128-GCM key length"))
+}
+
+/// Zero-copy in-place decrypt given `[nonce: 12]`, `[tag: 16]`, and owned ciphertext buffer.
+/// Eliminates per-chunk AES key expansion and intermediate ciphertext/plaintext copies.
+pub fn decode_tcp_in_place(
+    cipher: &Aes128Gcm,
+    nonce: &[u8; 12],
+    tag: &[u8; 16],
+    mut plaintext: Vec<u8>,
+) -> Result<FileChunk> {
+    cipher
+        .decrypt_in_place_detached(
+            Nonce::from_slice(nonce),
+            b"",
+            &mut plaintext,
+            Tag::from_slice(tag),
+        )
         .map_err(|_| anyhow::anyhow!("MiExpress TCP packet authentication failed"))?;
+    ensure!(
+        plaintext.len() >= 2,
+        "incomplete MiExpress decrypted TCP packet"
+    );
     let tail = plaintext.len() - 2;
     let metadata_size = u16::from_be_bytes(plaintext[tail..].try_into()?) as usize;
     let data_size = tail
@@ -236,31 +248,49 @@ pub fn decode_tcp(key: &[u8; 16], body: &[u8]) -> Result<FileChunk> {
     })
 }
 
+pub fn decode_tcp(key: &[u8; 16], body: &[u8]) -> Result<FileChunk> {
+    ensure!(
+        body.len() >= 30,
+        "incomplete MiExpress encrypted TCP packet"
+    );
+    let cipher = new_cipher(key)?;
+    let nonce: [u8; 12] = body[..12].try_into()?;
+    let tag: [u8; 16] = body[12..28].try_into()?;
+    decode_tcp_in_place(&cipher, &nonce, &tag, body[28..].to_vec())
+}
+
+/// Single-allocation in-place encrypt producing `[0;6][len:4][nonce:12][tag:16][ciphertext]`.
 /// An empty payload marks EOF at the given stream offset.
-pub fn tcp_packet(key: &[u8; 16], id: i32, offset: i64, data: &[u8]) -> Result<Vec<u8>> {
+pub fn tcp_packet_with_cipher(
+    cipher: &Aes128Gcm,
+    id: i32,
+    offset: i64,
+    data: &[u8],
+) -> Result<Vec<u8>> {
     let metadata = streamlet(id, offset, i32::try_from(data.len())?);
     let metadata_len = u16::try_from(metadata.len())?;
-    let mut plaintext = BytesMut::with_capacity(data.len() + metadata.len() + 2);
-    plaintext.put_slice(data);
-    plaintext.put_slice(&metadata);
-    plaintext.put_u16(metadata_len);
+    let pt_len = data.len() + metadata.len() + 2;
+    let length = u32::try_from(12 + 16 + pt_len)?;
     let nonce = rand::random::<[u8; 12]>();
-    let cipher = Aes128Gcm::new_from_slice(key)
-        .map_err(|_| anyhow::anyhow!("invalid MiExpress AES-128-GCM key length"))?;
-    let ct_and_tag = cipher
-        .encrypt(Nonce::from_slice(&nonce), plaintext.as_ref())
+    let mut packet = Vec::with_capacity(10 + length as usize);
+    packet.extend_from_slice(&[0u8; 6]);
+    packet.extend_from_slice(&length.to_be_bytes());
+    packet.extend_from_slice(&nonce);
+    packet.extend_from_slice(&[0u8; 16]);
+    packet.extend_from_slice(data);
+    packet.extend_from_slice(&metadata);
+    packet.extend_from_slice(&metadata_len.to_be_bytes());
+    let tag = cipher
+        .encrypt_in_place_detached(Nonce::from_slice(&nonce), b"", &mut packet[38..])
         .map_err(|_| anyhow::anyhow!("MiExpress TCP packet encryption failed"))?;
-    let split = ct_and_tag.len() - 16;
-    let ciphertext = &ct_and_tag[..split];
-    let tag = &ct_and_tag[split..];
-    let length = u32::try_from(nonce.len() + tag.len() + ciphertext.len())?;
-    let mut packet = BytesMut::with_capacity(10 + length as usize);
-    packet.put_bytes(0, 6);
-    packet.put_u32(length);
-    packet.put_slice(&nonce);
-    packet.put_slice(tag);
-    packet.put_slice(ciphertext);
-    Ok(packet.to_vec())
+    packet[22..38].copy_from_slice(tag.as_slice());
+    Ok(packet)
+}
+
+/// An empty payload marks EOF at the given stream offset.
+pub fn tcp_packet(key: &[u8; 16], id: i32, offset: i64, data: &[u8]) -> Result<Vec<u8>> {
+    let cipher = new_cipher(key)?;
+    tcp_packet_with_cipher(&cipher, id, offset, data)
 }
 
 fn frame(kind: u16, fields: &[u8]) -> Vec<u8> {
@@ -306,4 +336,44 @@ fn fields(mut data: &[u8]) -> Result<BTreeMap<u16, (u16, &[u8])>> {
         data = next;
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tcp_packet_with_cipher_roundtrips_with_decode_in_place() {
+        let key = [7u8; 16];
+        let cipher = new_cipher(&key).unwrap();
+        let payload = b"hello mi-express zero-copy payload!";
+        let pkt = tcp_packet_with_cipher(&cipher, 3, 4096, payload).unwrap();
+        let length = u32::from_be_bytes(pkt[6..10].try_into().unwrap()) as usize;
+        assert_eq!(10 + length, pkt.len());
+        let nonce: [u8; 12] = pkt[10..22].try_into().unwrap();
+        let tag: [u8; 16] = pkt[22..38].try_into().unwrap();
+        let chunk = decode_tcp_in_place(&cipher, &nonce, &tag, pkt[38..].to_vec()).unwrap();
+        assert_eq!(chunk.id, 3);
+        assert_eq!(chunk.offset, 4096);
+        assert_eq!(chunk.data, payload);
+
+        // EOF chunk (empty data)
+        let eof = tcp_packet_with_cipher(&cipher, 3, 4096 + payload.len() as i64, &[]).unwrap();
+        let eof_chunk = decode_tcp(&key, &eof[10..]).unwrap();
+        assert_eq!(eof_chunk.id, 3);
+        assert_eq!(eof_chunk.offset, 4096 + payload.len() as u64);
+        assert!(eof_chunk.data.is_empty());
+    }
+
+    #[test]
+    fn decode_tcp_in_place_rejects_tampered_ciphertext() {
+        let key = [9u8; 16];
+        let cipher = new_cipher(&key).unwrap();
+        let mut pkt = tcp_packet_with_cipher(&cipher, 1, 0, b"secret").unwrap();
+        let last = pkt.len() - 1;
+        pkt[last] ^= 0xFF;
+        let nonce: [u8; 12] = pkt[10..22].try_into().unwrap();
+        let tag: [u8; 16] = pkt[22..38].try_into().unwrap();
+        assert!(decode_tcp_in_place(&cipher, &nonce, &tag, pkt[38..].to_vec()).is_err());
+    }
 }

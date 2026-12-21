@@ -1,11 +1,12 @@
 //! Cross-platform system tray icon matching Mi HyperConnect Lite's `logo.svg`.
-//! Supports both right-click menu AND left double-click to open Settings Hub.
+//! Supports user-selectable Double-Click or Right-Click directly opening Settings Hub.
 //! Uses event-driven wakeup (zero idle polling CPU).
 use crate::icon;
 use anyhow::Result;
+use mi_core::config::TrayOpenMode;
 use std::sync::{Arc, mpsc};
 use tray_icon::{
-    Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent,
+    Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
     menu::{Menu, MenuEvent, MenuItem},
 };
 
@@ -21,57 +22,77 @@ pub struct AppTray {
 }
 
 impl AppTray {
-    pub fn new(wake: Arc<dyn Fn() + Send + Sync>) -> Result<Self> {
-        let menu = Menu::new();
-        let send_item = MenuItem::new("发送文件...", true, None);
-        let open_item = MenuItem::new("功能与设置...", true, None);
-        let quit_item = MenuItem::new("退出小米互联轻量版", true, None);
-        let send_id = send_item.id().clone();
-        let open_id = open_item.id().clone();
-        let quit_id = quit_item.id().clone();
-        menu.append(&send_item)?;
-        menu.append(&open_item)?;
-        menu.append(&quit_item)?;
-
+    pub fn new(wake: Arc<dyn Fn() + Send + Sync>, open_mode: TrayOpenMode) -> Result<Self> {
         let (tx, rx) = mpsc::channel();
         let tx_menu = tx.clone();
         let wake_menu = wake.clone();
-        MenuEvent::set_event_handler(Some(move |event: tray_icon::menu::MenuEvent| {
-            if event.id == send_id {
-                let _ = tx_menu.send(TrayAction::ShowSend);
-                wake_menu();
-            } else if event.id == open_id {
-                let _ = tx_menu.send(TrayAction::ShowHub);
-                wake_menu();
-            } else if event.id == quit_id {
-                let _ = tx_menu.send(TrayAction::Quit);
-                wake_menu();
-            }
-        }));
+
+        let (rgba, w, h) = icon::build_brand_rgba(32);
+        let tray_icon =
+            Icon::from_rgba(rgba, w, h).map_err(|e| anyhow::anyhow!("create tray icon: {e}"))?;
+        let tooltip = match open_mode {
+            TrayOpenMode::DoubleClick => "小米互联轻量版（双击打开设置）",
+            TrayOpenMode::RightClick => "小米互联轻量版（右键打开设置）",
+        };
+        let mut builder = TrayIconBuilder::new()
+            .with_tooltip(tooltip)
+            .with_icon(tray_icon)
+            .with_menu_on_left_click(false);
+
+        if open_mode == TrayOpenMode::DoubleClick {
+            let menu = Menu::new();
+            let send_item = MenuItem::new("发送文件...", true, None);
+            let open_item = MenuItem::new("功能与设置...", true, None);
+            let quit_item = MenuItem::new("退出小米互联轻量版", true, None);
+            let send_id = send_item.id().clone();
+            let open_id = open_item.id().clone();
+            let quit_id = quit_item.id().clone();
+            menu.append(&send_item)?;
+            menu.append(&open_item)?;
+            menu.append(&quit_item)?;
+            MenuEvent::set_event_handler(Some(move |event: tray_icon::menu::MenuEvent| {
+                if event.id == send_id {
+                    let _ = tx_menu.send(TrayAction::ShowSend);
+                    wake_menu();
+                } else if event.id == open_id {
+                    let _ = tx_menu.send(TrayAction::ShowHub);
+                    wake_menu();
+                } else if event.id == quit_id {
+                    let _ = tx_menu.send(TrayAction::Quit);
+                    wake_menu();
+                }
+            }));
+            builder = builder.with_menu(Box::new(menu));
+        } else {
+            MenuEvent::set_event_handler::<fn(MenuEvent)>(None);
+        }
 
         let wake_icon = wake;
         TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
-            if matches!(
-                event,
-                TrayIconEvent::DoubleClick {
-                    button: MouseButton::Left,
-                    ..
-                }
-            ) {
+            let open_hub = match open_mode {
+                TrayOpenMode::DoubleClick => matches!(
+                    event,
+                    TrayIconEvent::DoubleClick {
+                        button: MouseButton::Left,
+                        ..
+                    }
+                ),
+                TrayOpenMode::RightClick => matches!(
+                    event,
+                    TrayIconEvent::Click {
+                        button: MouseButton::Right,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    }
+                ),
+            };
+            if open_hub {
                 let _ = tx.send(TrayAction::ShowHub);
                 wake_icon();
             }
         }));
 
-        let (rgba, w, h) = icon::build_brand_rgba(32);
-        let tray_icon =
-            Icon::from_rgba(rgba, w, h).map_err(|e| anyhow::anyhow!("create tray icon: {e}"))?;
-        let tray = TrayIconBuilder::new()
-            .with_menu(Box::new(menu))
-            .with_tooltip("小米互联轻量版（双击打开设置）")
-            .with_icon(tray_icon)
-            .build()?;
-
+        let tray = builder.build()?;
         Ok(Self { _tray: tray, rx })
     }
 
@@ -84,7 +105,8 @@ impl AppTray {
 #[cfg(target_os = "windows")]
 pub fn run_daemon_tray_loop(
     initial_show: bool,
-    show_rx: mpsc::Receiver<bool>,
+    initial_mode: TrayOpenMode,
+    state_rx: mpsc::Receiver<(bool, TrayOpenMode)>,
     on_show_send: impl Fn() + Send + 'static,
     on_show_hub: impl Fn() + Send + 'static,
     on_quit: impl Fn() + Send + 'static,
@@ -129,19 +151,24 @@ pub fn run_daemon_tray_loop(
     let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || unsafe {
         let _ = PostThreadMessageW(tid, WM_APP_TRAY, 0, 0);
     });
-    let mut tray = if initial_show {
-        AppTray::new(wake.clone()).ok()
+    let mut cur_show = initial_show;
+    let mut cur_mode = initial_mode;
+    let mut tray = if cur_show {
+        AppTray::new(wake.clone(), cur_mode).ok()
     } else {
         None
     };
 
     let mut msg = Msg::default();
     loop {
-        while let Ok(show) = show_rx.try_recv() {
-            if show && tray.is_none() {
-                tray = AppTray::new(wake.clone()).ok();
-            } else if !show {
+        while let Ok((show, mode)) = state_rx.try_recv() {
+            if show != cur_show || mode != cur_mode {
+                cur_show = show;
+                cur_mode = mode;
                 tray = None;
+                if cur_show {
+                    tray = AppTray::new(wake.clone(), cur_mode).ok();
+                }
             }
         }
         unsafe {
@@ -172,23 +199,29 @@ pub fn run_daemon_tray_loop(
 #[cfg(not(target_os = "windows"))]
 pub fn run_daemon_tray_loop(
     initial_show: bool,
-    show_rx: mpsc::Receiver<bool>,
+    initial_mode: TrayOpenMode,
+    state_rx: mpsc::Receiver<(bool, TrayOpenMode)>,
     on_show_send: impl Fn() + Send + 'static,
     on_show_hub: impl Fn() + Send + 'static,
     on_quit: impl Fn() + Send + 'static,
 ) {
     let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
-    let mut tray = if initial_show {
-        AppTray::new(wake.clone()).ok()
+    let mut cur_show = initial_show;
+    let mut cur_mode = initial_mode;
+    let mut tray = if cur_show {
+        AppTray::new(wake.clone(), cur_mode).ok()
     } else {
         None
     };
     loop {
-        while let Ok(show) = show_rx.try_recv() {
-            if show && tray.is_none() {
-                tray = AppTray::new(wake.clone()).ok();
-            } else if !show {
+        while let Ok((show, mode)) = state_rx.try_recv() {
+            if show != cur_show || mode != cur_mode {
+                cur_show = show;
+                cur_mode = mode;
                 tray = None;
+                if cur_show {
+                    tray = AppTray::new(wake.clone(), cur_mode).ok();
+                }
             }
         }
         if let Some(t) = &tray {

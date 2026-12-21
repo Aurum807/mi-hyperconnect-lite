@@ -40,6 +40,36 @@ mod imp {
         fn AttachConsole(pid: u32) -> i32;
         fn SetProcessDpiAwarenessContext(value: isize) -> i32;
         fn SetProcessDPIAware() -> i32;
+        fn GetSystemMetrics(n_index: i32) -> i32;
+    }
+
+    pub fn clamp_pos_to_virtual_screen(pos: [f32; 2], win_w: f32, win_h: f32) -> Option<[f32; 2]> {
+        const SM_XVIRTUALSCREEN: i32 = 76;
+        const SM_YVIRTUALSCREEN: i32 = 77;
+        const SM_CXVIRTUALSCREEN: i32 = 78;
+        const SM_CYVIRTUALSCREEN: i32 = 79;
+        let (vx, vy, vw, vh) = unsafe {
+            (
+                GetSystemMetrics(SM_XVIRTUALSCREEN) as f32,
+                GetSystemMetrics(SM_YVIRTUALSCREEN) as f32,
+                GetSystemMetrics(SM_CXVIRTUALSCREEN) as f32,
+                GetSystemMetrics(SM_CYVIRTUALSCREEN) as f32,
+            )
+        };
+        if vw < 200.0 || vh < 200.0 {
+            return Some(pos);
+        }
+        let [x, y] = pos;
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let margin = 40.0;
+        let max_x = (vx + vw - win_w.min(vw * 0.5).max(margin)).max(vx);
+        let max_y = (vy + vh - win_h.min(vh * 0.5).max(margin)).max(vy);
+        if x < vx - win_w + margin || x > vx + vw - margin || y < vy - 10.0 || y > vy + vh - margin {
+            return None;
+        }
+        Some([x.clamp(vx, max_x), y.clamp(vy, max_y)])
     }
 
     /// Enable Per-Monitor V2 DPI awareness so Win32 tray popups and layered bitmaps
@@ -124,9 +154,14 @@ mod imp {
 
 #[cfg(target_os = "windows")]
 pub use imp::{
-    apply_rounded_corners, attach_parent_console, begin_drag, enable_dpi_awareness,
-    focus_existing_window_by_title,
+    apply_rounded_corners, attach_parent_console, begin_drag, clamp_pos_to_virtual_screen,
+    enable_dpi_awareness, focus_existing_window_by_title,
 };
+
+#[cfg(not(target_os = "windows"))]
+pub fn clamp_pos_to_virtual_screen(pos: [f32; 2], _win_w: f32, _win_h: f32) -> Option<[f32; 2]> {
+    (pos[0].is_finite() && pos[1].is_finite()).then_some(pos)
+}
 
 #[cfg(not(target_os = "windows"))]
 pub fn enable_dpi_awareness() {}

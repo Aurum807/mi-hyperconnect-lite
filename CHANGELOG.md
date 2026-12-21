@@ -1,5 +1,44 @@
 # Changelog
 
+## v2.2.2 (2026-12-21)
+
+**原生 `wlanapi.dll` 加速 · 8 通道异步零拷贝提速 · 悬浮窗机型自适应 · 双模式球状发送界面 · 窗口位置记忆 · 托盘双击/右键滑块**
+
+### 传输延迟与吞吐优化
+- **原生 Windows `wlanapi.dll` 接入 P2P SoftAP（`transport/p2p_win.rs`）**：
+  - 主路径直接调用 `WlanOpenHandle` / `WlanEnumInterfaces` / `WlanQueryInterface` / `WlanSetProfile` / `WlanConnect` / `WlanDisconnect` / `WlanDeleteProfile`，**消除 `cmd.exe` + `netsh.exe` 进程拉起开销，WPA2 密码全程仅驻留内存不落盘**；
+  - 优先选用已连接无线网卡并校验 x64 ABI 结构体尺寸（`Guid=16`、`WlanInterfaceInfo=532`、`WlanInterfaceInfoList=540`、`WlanConnectionParameters=40`）；若 `WlanSetProfile` 返回异常码则记录 `code/reason` 并自动回退至隐藏 `netsh wlan`；
+  - DHCP 轮询间隔缩短至 `20 ms`，未命中热点 `200 ms` 快速重试。
+- **MiExpress AES-128-GCM 与读写管线全面提速**：
+  - Release 配置对 `aes-gcm` / `aes` / `ghash` / `polyval` 启用 `opt-level = 3`；
+  - 新增 `new_cipher`、`decode_tcp_in_place` 与 `tcp_packet_with_cipher`（复用轮密钥、原地加解密、单次分配，消除每分块 3 次 256 KB 拷贝与重复密钥扩展）；
+  - TCP 收发缓冲提升至 **4 MB**（新增 `tune_tcp_stream_buffers` 覆盖入站连接），接收端 `mpsc::channel(64)`、`file.set_len` 预分配、顺序分块跳过 `seek`，发送端升级为 8 通道异步 `mpsc` 写入管线（`flush_lanes` 与 `send_eof` 均响应取消）；
+  - 传输完成日志新增 `elapsed_ms` 与 `speed_mbs` 方便实测对比。
+
+### 界面与交互升级
+- **修复传输进度悬浮窗与剪贴板悬浮窗机型显示不全**：
+  - 传输弹窗将方向与设备名拆分为自适应短胶囊（「发送」/「接收」）+ 完整设备名称；
+  - 两类悬浮窗依据实际字形宽度（`ab_glyph` + 粗体余量）动态加宽（传输 `396–560 * s`，剪贴板 `404–580 * s`），并扩大双弹窗同时显示时的纵向间距（`110 * s → 128 * s`）与屏幕左/上边界钳制。
+- **设置中心新增「发送文件」快捷入口卡片**：在「功能与设置」页顶部新增「发文件」按钮直接唤起发送窗口。
+- **记忆设置与发送窗口位置**：持久化 `settings_window_pos` 与 `send_window_pos`，启动时按当前虚拟多屏范围钳制恢复；新增独立 `DaemonCommand::UpdateWindowPos` 与 `AppConfig::save_window_pos`，确保「设置」与「发送文件」两个进程并发运行或关闭时**互不覆盖配置与开关**。
+- **托盘打开设置方式滑动切换（`双击` | `右键`）**：
+  - 在设置中心「系统开关」新增分段滑块 `TrayOpenMode`：默认「双击」保留右键菜单；切为「右键」后**不挂载右键菜单，单击一次右键直达设置**；
+  - 在设置中心底栏新增「退出程序」入口，避免右键直达模式下无法退出后台服务。
+- **双模式发送界面 + 球状设备排列 + 2 秒完成覆盖层**：
+  - 设备列表改为居中圆球排列（每行 3 个，自绘设备矢量图标、在线圆点与悬停光环，点击即发）；移除大块网卡模式卡片，改为底部极简小字提示；
+  - Windows 右键 / 「发送到」唤起 `--send-ui <文件...>` 进入紧凑模式（仅显示当前文件名与设备球，无添加/清空控件）；从设置/托盘唤起进入完整模式（保留拖拽与添加文件/文件夹）；
+  - 每次发送完成全窗口展示 **2 秒**大圆状态覆盖层（成功蓝色 `✓` / 失败红色 `✕`，即使关闭右下角悬浮窗也可正常触发），发送结束即清空待发队列（不误清 2 秒期间新传入的文件）；右键模式 2 秒后自动切换为可继续添加文件的完整模式，设置模式保持不变。
+  - 新增 `--preview-step 6` 预览右键紧凑发送模式。
+
+### 跨平台与三轮排查修复
+- 修复 Linux `ubuntu-latest` CI 链接缺少 `-lxdo` 的问题（`ci-release.yml` 已补充 `libxdo-dev`，并同步更新 `README.md` 编译依赖）。
+- 三轮审查修复：`ScrollArea` 内设备球滚动坐标基准偏移、多进程 `AppConfig` 位置与开关互相覆盖、`show_transfer_popup=false` 阻塞发送完成覆盖层、`Settings` 面板 `item_spacing.y` 导致底栏可能裁切、`ContextMenu` 进度条高度余量、`flush_lanes` 取消响应、`WlanSetProfile` 失败回退、`popup_win32` 重复局部变量与双弹窗间距、以及 `p2p_win.rs` 未使用导入警告。
+
+### 验证说明
+- `cargo test --workspace`：**48/48 通过**（`mi-core`: 28，`mi-hyperconnect`: 7，`mi-proto`: 13）。
+
+---
+
 ## v2.2.1 (2026-12-21)
 
 **彻底修复手机/平板 → 电脑 `36018` 连接失败（原生 Windows Wi-Fi Direct GC）· 统一 `MiSans` 字体与清晰悬浮窗**

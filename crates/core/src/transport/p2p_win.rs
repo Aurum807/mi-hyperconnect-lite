@@ -3,12 +3,10 @@
 //! HyperOS (CN) phones insist on upgrading `pcmanager:miLyraShareTransfer` to `MEDIUM_P2P` (32):
 //! the phone starts a regular 5 GHz WPA2-PSK SoftAP (`DIRECT-...`) and sends credentials in
 //! `LinkUpgradeFrame::ServerAvailable`. On Windows PCs with a Wi-Fi adapter, this module joins
-//! that SoftAP temporarily via hidden `netsh wlan`, runs the secondary KCP link pinned to the
-//! `192.168.49.x` interface (never dropping wired Ethernet), deletes the temporary XML file
-//! immediately after `add profile`, and removes the profile + restores the previous WLAN SSID
-//! once the direct link ends.
+//! that SoftAP temporarily via native `wlanapi.dll` (with hidden `netsh wlan` fallback), runs the
+//! secondary KCP link pinned to the `192.168.49.x` interface (never dropping wired Ethernet), and
+//! removes the profile + restores the previous WLAN SSID once the direct link ends.
 
-use crate::session::Session;
 use std::{
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
@@ -70,6 +68,262 @@ mod imp {
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const JOIN_TIMEOUT: Duration = Duration::from_secs(14);
+    const WLAN_PROFILE_USER: u32 = 2;
+    const WLAN_INTF_OPCODE_CURRENT_CONNECTION: u32 = 7;
+    const WLAN_INTERFACE_STATE_CONNECTED: u32 = 1;
+    const WLAN_CONNECTION_MODE_PROFILE: u32 = 0;
+    const DOT11_BSS_TYPE_INFRASTRUCTURE: u32 = 1;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct WlanInterfaceInfo {
+        guid: Guid,
+        description: [u16; 256],
+        state: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct WlanInterfaceInfoList {
+        num_items: u32,
+        index: u32,
+        items: [WlanInterfaceInfo; 1],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct WlanConnectionParameters {
+        mode: u32,
+        profile: *const u16,
+        dot11_ssid: *const core::ffi::c_void,
+        desired_bssid_list: *const core::ffi::c_void,
+        bss_type: u32,
+        flags: u32,
+    }
+
+    #[link(name = "wlanapi")]
+    unsafe extern "system" {
+        fn WlanOpenHandle(
+            client_version: u32,
+            reserved: *mut core::ffi::c_void,
+            negotiated_version: *mut u32,
+            client_handle: *mut isize,
+        ) -> u32;
+        fn WlanCloseHandle(client_handle: isize, reserved: *mut core::ffi::c_void) -> u32;
+        fn WlanEnumInterfaces(
+            client_handle: isize,
+            reserved: *mut core::ffi::c_void,
+            interface_list: *mut *mut WlanInterfaceInfoList,
+        ) -> u32;
+        fn WlanFreeMemory(memory: *mut core::ffi::c_void);
+        fn WlanSetProfile(
+            client_handle: isize,
+            interface_guid: *const Guid,
+            flags: u32,
+            profile_xml: *const u16,
+            all_user_profile_security: *const u16,
+            overwrite: i32,
+            reserved: *mut core::ffi::c_void,
+            reason_code: *mut u32,
+        ) -> u32;
+        fn WlanConnect(
+            client_handle: isize,
+            interface_guid: *const Guid,
+            params: *const WlanConnectionParameters,
+            reserved: *mut core::ffi::c_void,
+        ) -> u32;
+        fn WlanDisconnect(
+            client_handle: isize,
+            interface_guid: *const Guid,
+            reserved: *mut core::ffi::c_void,
+        ) -> u32;
+        fn WlanDeleteProfile(
+            client_handle: isize,
+            interface_guid: *const Guid,
+            profile_name: *const u16,
+            reserved: *mut core::ffi::c_void,
+        ) -> u32;
+        fn WlanQueryInterface(
+            client_handle: isize,
+            interface_guid: *const Guid,
+            op_code: u32,
+            reserved: *mut core::ffi::c_void,
+            data_size: *mut u32,
+            data: *mut *mut u8,
+            value_type: *mut u32,
+        ) -> u32;
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        use std::os::windows::ffi::OsStrExt;
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    fn utf16_z_to_string(buf: &[u16]) -> String {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..len])
+    }
+
+    struct WlanSession {
+        handle: isize,
+        guid: Guid,
+    }
+
+    impl WlanSession {
+        fn open_primary() -> Option<Self> {
+            let mut negotiated = 0u32;
+            let mut handle = 0isize;
+            let rc = unsafe { WlanOpenHandle(2, core::ptr::null_mut(), &mut negotiated, &mut handle) };
+            if rc != 0 || handle == 0 {
+                return None;
+            }
+            let mut list_ptr: *mut WlanInterfaceInfoList = core::ptr::null_mut();
+            let rc = unsafe { WlanEnumInterfaces(handle, core::ptr::null_mut(), &mut list_ptr) };
+            if rc != 0 || list_ptr.is_null() {
+                unsafe {
+                    let _ = WlanCloseHandle(handle, core::ptr::null_mut());
+                }
+                return None;
+            }
+            let guid = unsafe {
+                let count = (*list_ptr).num_items as usize;
+                let base = (*list_ptr).items.as_ptr();
+                let mut chosen: Option<Guid> = None;
+                for idx in 0..count {
+                    let item = &*base.add(idx);
+                    if item.state == WLAN_INTERFACE_STATE_CONNECTED {
+                        chosen = Some(item.guid);
+                        break;
+                    }
+                    if chosen.is_none() {
+                        chosen = Some(item.guid);
+                    }
+                }
+                WlanFreeMemory(list_ptr.cast());
+                chosen
+            };
+            let Some(guid) = guid else {
+                unsafe {
+                    let _ = WlanCloseHandle(handle, core::ptr::null_mut());
+                }
+                return None;
+            };
+            Some(Self { handle, guid })
+        }
+
+        fn current_profile_name(&self) -> Option<String> {
+            let mut size = 0u32;
+            let mut data: *mut u8 = core::ptr::null_mut();
+            let mut vtype = 0u32;
+            let rc = unsafe {
+                WlanQueryInterface(
+                    self.handle,
+                    &self.guid,
+                    WLAN_INTF_OPCODE_CURRENT_CONNECTION,
+                    core::ptr::null_mut(),
+                    &mut size,
+                    &mut data,
+                    &mut vtype,
+                )
+            };
+            if rc != 0 || data.is_null() || (size as usize) < 8 + 512 {
+                if !data.is_null() {
+                    unsafe { WlanFreeMemory(data.cast()) };
+                }
+                return None;
+            }
+            let name = unsafe {
+                let is_state = u32::from_ne_bytes(*(data as *const [u8; 4]));
+                let out = if is_state == WLAN_INTERFACE_STATE_CONNECTED {
+                    let slice = core::slice::from_raw_parts(data.add(8) as *const u16, 256);
+                    let s = utf16_z_to_string(slice);
+                    (!s.is_empty()).then_some(s)
+                } else {
+                    None
+                };
+                WlanFreeMemory(data.cast());
+                out
+            };
+            name
+        }
+
+        fn set_profile(&self, xml: &str) -> std::result::Result<(), (u32, u32)> {
+            let wxml = wide(xml);
+            let mut reason = 0u32;
+            let rc = unsafe {
+                WlanSetProfile(
+                    self.handle,
+                    &self.guid,
+                    WLAN_PROFILE_USER,
+                    wxml.as_ptr(),
+                    core::ptr::null(),
+                    1,
+                    core::ptr::null_mut(),
+                    &mut reason,
+                )
+            };
+            if rc == 0 { Ok(()) } else { Err((rc, reason)) }
+        }
+
+        fn connect_profile(&self, name: &str) -> u32 {
+            let wname = wide(name);
+            let params = WlanConnectionParameters {
+                mode: WLAN_CONNECTION_MODE_PROFILE,
+                profile: wname.as_ptr(),
+                dot11_ssid: core::ptr::null(),
+                desired_bssid_list: core::ptr::null(),
+                bss_type: DOT11_BSS_TYPE_INFRASTRUCTURE,
+                flags: 0,
+            };
+            unsafe { WlanConnect(self.handle, &self.guid, &params, core::ptr::null_mut()) }
+        }
+
+        fn disconnect(&self) {
+            unsafe {
+                let _ = WlanDisconnect(self.handle, &self.guid, core::ptr::null_mut());
+            }
+        }
+
+        fn delete_profile(&self, name: &str) {
+            let wname = wide(name);
+            unsafe {
+                let _ = WlanDeleteProfile(
+                    self.handle,
+                    &self.guid,
+                    wname.as_ptr(),
+                    core::ptr::null_mut(),
+                );
+            }
+        }
+    }
+
+    impl Drop for WlanSession {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = WlanCloseHandle(self.handle, core::ptr::null_mut());
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn check_wlan_struct_sizes() {
+        assert_eq!(core::mem::size_of::<Guid>(), 16);
+        assert_eq!(core::mem::size_of::<WlanInterfaceInfo>(), 532);
+        assert_eq!(core::mem::size_of::<WlanInterfaceInfoList>(), 540);
+        assert_eq!(core::mem::size_of::<WlanConnectionParameters>(), 40);
+    }
 
     fn hidden_cmd(program: &str) -> Command {
         let mut cmd = Command::new(program);
@@ -203,6 +457,23 @@ mod imp {
                 return;
             }
             self.cleaned = true;
+            if let Some(wlan) = WlanSession::open_primary() {
+                wlan.disconnect();
+                wlan.delete_profile(&self.temp_ssid);
+                if let Some(ref prev) = self.prev_ssid {
+                    tracing::info!(
+                        "[p2p] restoring previous WLAN profile on interface={} (ssid={prev})",
+                        self.iface
+                    );
+                    let _ = wlan.connect_profile(prev);
+                } else {
+                    tracing::info!(
+                        "[p2p] removed temporary P2P WLAN profile on interface={}",
+                        self.iface
+                    );
+                }
+                return;
+            }
             let _ = run_netsh(&[
                 "wlan",
                 "disconnect",
@@ -276,8 +547,54 @@ mod imp {
         ensure!(!ssid.is_empty() && ssid.len() <= 32, "invalid P2P SSID length");
         ensure!(!password.is_empty(), "empty P2P passphrase");
 
-        // Query current SSID concurrently with temp XML write + `add profile` (which does not
-        // alter the active association) to shave ~60-100ms off pre-transfer setup.
+        let xml = build_wpa2_profile_xml(ssid, password);
+
+        // Fast native path via wlanapi.dll: zero subprocess spawns, WPA2 passphrase never touches disk!
+        if let Some(wlan) = WlanSession::open_primary() {
+            let prev_ssid = wlan.current_profile_name().filter(|s| s != ssid);
+            match wlan.set_profile(&xml) {
+                Ok(()) => {
+                    let mut guard = P2pProfileGuard {
+                        iface: iface.to_string(),
+                        temp_ssid: ssid.to_string(),
+                        prev_ssid,
+                        cleaned: false,
+                    };
+                    let mut connected_issued = false;
+                    let mut last_connect_try = Instant::now() - Duration::from_secs(5);
+                    while Instant::now() < deadline {
+                        if let Some(local_ip) = find_p2p_local_ip(kcp_ip, client_ip) {
+                            tracing::info!(
+                                "[p2p] joined phone GO subnet via wlanapi interface={iface} local_ip={local_ip} peer_kcp={kcp_ip}"
+                            );
+                            return Ok((local_ip, guard));
+                        }
+                        let retry_after = if connected_issued {
+                            Duration::from_millis(2500)
+                        } else {
+                            Duration::from_millis(200)
+                        };
+                        if !connected_issued || last_connect_try.elapsed() >= retry_after {
+                            let rc = wlan.connect_profile(ssid);
+                            last_connect_try = Instant::now();
+                            if rc == 0 {
+                                connected_issued = true;
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    guard.cleanup();
+                    bail!("timed out waiting for DHCP address in P2P subnet {kcp_ip}/24 on {iface}");
+                }
+                Err((rc, reason)) => {
+                    tracing::warn!(
+                        "[p2p] WlanSetProfile failed (code={rc} reason={reason}); falling back to netsh"
+                    );
+                }
+            }
+        }
+
+        // Fallback if wlanapi handle could not be opened.
         let ssid_owned = ssid.to_string();
         let prev_handle = std::thread::spawn(move || {
             detect_windows_wlan()
@@ -287,7 +604,6 @@ mod imp {
 
         let xml_path: PathBuf =
             std::env::temp_dir().join(format!("mi-p2p-{}.xml", uuid::Uuid::new_v4().simple()));
-        let xml = build_wpa2_profile_xml(ssid, password);
         write_private_file_sync(&xml_path, xml.as_bytes())
             .context("write temporary WLAN profile XML")?;
 
@@ -299,9 +615,7 @@ mod imp {
             &format!("interface={iface}"),
             "user=current",
         ]);
-        // Delete plaintext XML immediately regardless of add_profile outcome.
         let _ = std::fs::remove_file(&xml_path);
-
         let prev_ssid = prev_handle.join().ok().flatten();
 
         let add_out = add_res.context("invoke netsh wlan add profile")?;
@@ -319,8 +633,6 @@ mod imp {
             cleaned: false,
         };
 
-        // Phone GO may take 0.5-2s to become visible in WLAN scan cache; poll tightly so DHCP
-        // completion is noticed immediately without inflating pre-transfer wait.
         let mut connected_issued = false;
         let mut last_connect_try = Instant::now() - Duration::from_secs(5);
         while Instant::now() < deadline {
@@ -566,6 +878,11 @@ There is 1 interface on the system:
         assert_eq!(info.interface_name, "WLAN");
         assert_eq!(info.mac_address, "9c:c7:d3:86:de:4a");
         assert_eq!(info.connected_ssid, None);
+    }
+
+    #[test]
+    fn wlan_api_struct_layouts_match_windows_sdk() {
+        super::imp::check_wlan_struct_sizes();
     }
 
     #[test]

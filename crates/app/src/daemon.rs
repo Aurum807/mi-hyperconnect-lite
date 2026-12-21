@@ -37,8 +37,13 @@ pub enum DaemonCommand {
     ConnectDevice(DeviceEndpoint),
     SendFiles(DeviceEndpoint, Vec<PathBuf>),
     UpdateConfig(AppConfig),
+    UpdateWindowPos { is_send: bool, pos: [f32; 2] },
     StartService,
     Shutdown,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -50,6 +55,8 @@ pub struct TransferSnapshot {
     pub status: String,
     pub done: bool,
     pub failed: bool,
+    #[serde(default = "default_true")]
+    pub show_popup: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -690,6 +697,7 @@ where
                                             status: "请先登录小米账号".into(),
                                             done: true,
                                             failed: true,
+                                            show_popup: lock_unpoisoned(&cfg).show_transfer_popup,
                                         })));
                                         continue;
                                     };
@@ -705,17 +713,16 @@ where
                                         let files = expand_send_paths(raw_paths);
                                         if files.is_empty() {
                                             emit_s(DaemonEvent::Log("发送失败：未找到可发送的常规文件。".into()));
-                                            if lock_unpoisoned(&cfg_s).show_transfer_popup {
-                                                emit_s(DaemonEvent::TransferUpdated(Some(TransferSnapshot {
-                                                    direction: "发送".into(),
-                                                    filename: "无有效文件".into(),
-                                                    transferred: 0,
-                                                    total: 1,
-                                                    status: "所选路径为空或不包含常规文件".into(),
-                                                    done: true,
-                                                    failed: true,
-                                                })));
-                                            }
+                                            emit_s(DaemonEvent::TransferUpdated(Some(TransferSnapshot {
+                                                direction: "发送".into(),
+                                                filename: "无有效文件".into(),
+                                                transferred: 0,
+                                                total: 1,
+                                                status: "所选路径为空或不包含常规文件".into(),
+                                                done: true,
+                                                failed: true,
+                                                show_popup: lock_unpoisoned(&cfg_s).show_transfer_popup,
+                                            })));
                                             return;
                                         }
                                         let show_popup = lock_unpoisoned(&cfg_s).show_transfer_popup;
@@ -725,17 +732,16 @@ where
                                             .map(|n| n.to_string_lossy().into_owned())
                                             .unwrap_or_else(|| "文件".into());
                                         let dir_label = format!("发送 → {}", ep.name);
-                                        if show_popup {
-                                            emit_s(DaemonEvent::TransferUpdated(Some(TransferSnapshot {
-                                                direction: dir_label.clone(),
-                                                filename: first_name.clone(),
-                                                transferred: 0,
-                                                total: 1,
-                                                status: format!("正在准备发送（共 {} 个文件）…", files.len()),
-                                                done: false,
-                                                failed: false,
-                                            })));
-                                        }
+                                        emit_s(DaemonEvent::TransferUpdated(Some(TransferSnapshot {
+                                            direction: dir_label.clone(),
+                                            filename: first_name.clone(),
+                                            transferred: 0,
+                                            total: 1,
+                                            status: format!("正在准备发送（共 {} 个文件）…", files.len()),
+                                            done: false,
+                                            failed: false,
+                                            show_popup,
+                                        })));
                                         let (sess, owns_session) = match cached_live {
                                             Some(s) => (s, false),
                                             None => match Session::connect(&acc, &ep, ConnectOptions { device_name: device_name.clone(), ..Default::default() }).await {
@@ -744,17 +750,16 @@ where
                                                     let msg = format!("发送建连失败：{e:#}");
                                                     tracing::error!("{msg}");
                                                     emit_s(DaemonEvent::Log(msg.clone()));
-                                                    if show_popup {
-                                                        emit_s(DaemonEvent::TransferUpdated(Some(TransferSnapshot {
-                                                            direction: dir_label,
-                                                            filename: first_name,
-                                                            transferred: 0,
-                                                            total: 1,
-                                                            status: msg,
-                                                            done: true,
-                                                            failed: true,
-                                                        })));
-                                                    }
+                                                    emit_s(DaemonEvent::TransferUpdated(Some(TransferSnapshot {
+                                                        direction: dir_label,
+                                                        filename: first_name,
+                                                        transferred: 0,
+                                                        total: 1,
+                                                        status: msg,
+                                                        done: true,
+                                                        failed: true,
+                                                        show_popup: lock_unpoisoned(&cfg_s).show_transfer_popup,
+                                                    })));
                                                     return;
                                                 }
                                             }
@@ -773,8 +778,9 @@ where
                                                 while let Ok(ev) = events.recv().await {
                                                     if let TransferEvent::Failed(ref err) = ev {
                                                         failed_err = Some(err.clone());
-                                                    } else if lock_unpoisoned(&cf).show_transfer_popup {
-                                                        em(DaemonEvent::TransferUpdated(Some(map_transfer_event(&dl, &ev))));
+                                                    } else {
+                                                        let sp = lock_unpoisoned(&cf).show_transfer_popup;
+                                                        em(DaemonEvent::TransferUpdated(Some(map_transfer_event(&dl, &ev, sp))));
                                                     }
                                                 }
                                                 failed_err
@@ -793,25 +799,28 @@ where
                                         if let Some(err_msg) = err {
                                             tracing::error!("MiShare send failed: {err_msg}");
                                             emit_s(DaemonEvent::Log(format!("发送失败：{err_msg}")));
-                                            if lock_unpoisoned(&cfg_s).show_transfer_popup {
-                                                emit_s(DaemonEvent::TransferUpdated(Some(TransferSnapshot {
-                                                    direction: dir_label,
-                                                    filename: first_name,
-                                                    transferred: 0,
-                                                    total: 1,
-                                                    status: err_msg,
-                                                    done: true,
-                                                    failed: true,
-                                                })));
-                                            }
+                                            emit_s(DaemonEvent::TransferUpdated(Some(TransferSnapshot {
+                                                direction: dir_label,
+                                                filename: first_name,
+                                                transferred: 0,
+                                                total: 1,
+                                                status: err_msg,
+                                                done: true,
+                                                failed: true,
+                                                show_popup: lock_unpoisoned(&cfg_s).show_transfer_popup,
+                                            })));
                                         }
                                     });
                                 }
-                                DaemonCommand::UpdateConfig(new_cfg) => {
+                                DaemonCommand::UpdateConfig(mut new_cfg) => {
                                     let (autostart_changed, shell_changed) = {
                                         let mut g = lock_unpoisoned(&cfg);
                                         let a = g.auto_start != new_cfg.auto_start;
                                         let s = g.show_shell_menu != new_cfg.show_shell_menu;
+                                        // Preserve latest window positions owned by UpdateWindowPos so
+                                        // concurrent Settings and SendFiles processes never clobber each other.
+                                        new_cfg.settings_window_pos = g.settings_window_pos.or(new_cfg.settings_window_pos);
+                                        new_cfg.send_window_pos = g.send_window_pos.or(new_cfg.send_window_pos);
                                         *g = new_cfg.clone();
                                         (a, s)
                                     };
@@ -825,6 +834,20 @@ where
                                         }
                                     });
                                     emit(DaemonEvent::Log("设置已保存并实时生效。".into()));
+                                }
+                                DaemonCommand::UpdateWindowPos { is_send, pos } => {
+                                    let snapshot_cfg = {
+                                        let mut g = lock_unpoisoned(&cfg);
+                                        if is_send {
+                                            g.send_window_pos = Some(pos);
+                                        } else {
+                                            g.settings_window_pos = Some(pos);
+                                        }
+                                        g.clone()
+                                    };
+                                    tokio::task::spawn_blocking(move || {
+                                        let _ = snapshot_cfg.save();
+                                    });
                                 }
                                 DaemonCommand::StartService => {
                                     if !service_running {
@@ -949,7 +972,7 @@ where
                     emit_r(DaemonEvent::Log(format!("接收失败 ({peer_r})：{err}")));
                     if show_popup {
                         emit_r(DaemonEvent::TransferUpdated(Some(map_transfer_event(
-                            &dir_label, &ev,
+                            &dir_label, &ev, true,
                         ))));
                     }
                     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -957,7 +980,7 @@ where
                 }
                 if show_popup {
                     emit_r(DaemonEvent::TransferUpdated(Some(map_transfer_event(
-                        &dir_label, &ev,
+                        &dir_label, &ev, true,
                     ))));
                 }
                 if let TransferEvent::Complete(_) = ev {
@@ -1254,7 +1277,7 @@ where
     })
 }
 
-fn map_transfer_event(direction: &str, ev: &TransferEvent) -> TransferSnapshot {
+fn map_transfer_event(direction: &str, ev: &TransferEvent, show_popup: bool) -> TransferSnapshot {
     match ev {
         TransferEvent::Preparing => TransferSnapshot {
             direction: direction.into(),
@@ -1264,6 +1287,7 @@ fn map_transfer_event(direction: &str, ev: &TransferEvent) -> TransferSnapshot {
             status: "准备中".into(),
             done: false,
             failed: false,
+            show_popup,
         },
         TransferEvent::WaitingForIncoming => TransferSnapshot {
             direction: direction.into(),
@@ -1273,6 +1297,7 @@ fn map_transfer_event(direction: &str, ev: &TransferEvent) -> TransferSnapshot {
             status: "等待中".into(),
             done: false,
             failed: false,
+            show_popup,
         },
         TransferEvent::WaitingForPhone => TransferSnapshot {
             direction: direction.into(),
@@ -1282,6 +1307,7 @@ fn map_transfer_event(direction: &str, ev: &TransferEvent) -> TransferSnapshot {
             status: "等待确认".into(),
             done: false,
             failed: false,
+            show_popup,
         },
         TransferEvent::Offer(files) => TransferSnapshot {
             direction: direction.into(),
@@ -1294,6 +1320,7 @@ fn map_transfer_event(direction: &str, ev: &TransferEvent) -> TransferSnapshot {
             status: format!("共 {} 个文件", files.len()),
             done: false,
             failed: false,
+            show_popup,
         },
         TransferEvent::Progress {
             filename,
@@ -1309,6 +1336,7 @@ fn map_transfer_event(direction: &str, ev: &TransferEvent) -> TransferSnapshot {
             status: format!("正在传输 ({file_index}/{file_count})"),
             done: false,
             failed: false,
+            show_popup,
         },
         TransferEvent::FileComplete(f) => TransferSnapshot {
             direction: direction.into(),
@@ -1318,6 +1346,7 @@ fn map_transfer_event(direction: &str, ev: &TransferEvent) -> TransferSnapshot {
             status: "文件已完成".into(),
             done: false,
             failed: false,
+            show_popup,
         },
         TransferEvent::Complete(s) => TransferSnapshot {
             direction: direction.into(),
@@ -1327,6 +1356,7 @@ fn map_transfer_event(direction: &str, ev: &TransferEvent) -> TransferSnapshot {
             status: "传输完成".into(),
             done: true,
             failed: false,
+            show_popup,
         },
         TransferEvent::Cancelled => TransferSnapshot {
             direction: direction.into(),
@@ -1336,6 +1366,7 @@ fn map_transfer_event(direction: &str, ev: &TransferEvent) -> TransferSnapshot {
             status: "已取消".into(),
             done: true,
             failed: true,
+            show_popup,
         },
         TransferEvent::Failed(e) => TransferSnapshot {
             direction: direction.into(),
@@ -1345,6 +1376,7 @@ fn map_transfer_event(direction: &str, ev: &TransferEvent) -> TransferSnapshot {
             status: e.clone(),
             done: true,
             failed: true,
+            show_popup,
         },
     }
 }

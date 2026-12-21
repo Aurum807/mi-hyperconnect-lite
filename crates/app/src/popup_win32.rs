@@ -566,9 +566,9 @@ mod imp {
                 for (idx, line) in lines.iter().enumerate() {
                     let line_w = measure_text_w(font, line, px);
                     let start_x = if (flags & DT_CENTER) != 0 {
-                        rect.left as f32 + (max_w - line_w) * 0.5
+                        (rect.left as f32 + (max_w - line_w) * 0.5).max(rect.left as f32)
                     } else if (flags & DT_RIGHT) != 0 {
-                        rect.right as f32 - line_w
+                        (rect.right as f32 - line_w).max(rect.left as f32)
                     } else {
                         rect.left as f32
                     };
@@ -963,11 +963,48 @@ mod imp {
         }
     }
 
+    pub(super) fn split_transfer_direction(direction: &str) -> (&str, String) {
+        if let Some(peer) = direction.strip_prefix("发送 → ") {
+            ("发送", format!("→ {}", peer.trim()))
+        } else if let Some(peer) = direction.strip_prefix("来自 ") {
+            ("接收", format!("← {}", peer.trim()))
+        } else if let Some(peer) = direction.strip_prefix("接收 ← ") {
+            ("接收", format!("← {}", peer.trim()))
+        } else if direction.starts_with("发送") {
+            let rest = direction.trim_start_matches("发送").trim();
+            ("发送", rest.to_string())
+        } else if direction.starts_with("接收") {
+            let rest = direction.trim_start_matches("接收").trim();
+            ("接收", rest.to_string())
+        } else {
+            ("互传", direction.trim().to_string())
+        }
+    }
+
+    fn text_width_est(text: &str, px_size: f32) -> f32 {
+        if let Some(font) = popup_font() {
+            measure_text_w(font, text, px_size)
+        } else {
+            text.chars()
+                .map(|c| if c.is_ascii() { px_size * 0.56 } else { px_size * 1.02 })
+                .sum()
+        }
+    }
+
     fn render_transfer(hwnd: isize, tr: &TransferSnapshot, bottom_offset: i32) {
         let (wa, s) = work_area_and_scale();
         let pad = (12.0 * s).round() as i32;
-        let card_w = (376.0 * s).round();
-        let card_h = (114.0 * s).round();
+        let max_card_w = ((wa.right - wa.left) as f32 - 48.0 * s).clamp(380.0 * s, 560.0 * s);
+        let (badge_label, peer_label) = split_transfer_direction(&tr.direction);
+        let badge_px = 13.5 * s;
+        let peer_px = 15.5 * s;
+        let badge_w = (text_width_est(badge_label, badge_px) + 20.0 * s).max(50.0 * s);
+        let peer_w = text_width_est(&peer_label, peer_px);
+        // Reserve full room for pill + full bold device model name + close button so nothing clips.
+        let card_w = (16.0 * s + badge_w + 10.0 * s + peer_w + 56.0 * s)
+            .clamp(396.0 * s, max_card_w)
+            .round();
+        let card_h = (116.0 * s).round();
         let w = card_w as i32 + pad * 2;
         let h = card_h as i32 + pad * 2;
         let radius = 12.0 * s;
@@ -1002,34 +1039,35 @@ mod imp {
             (239, 246, 255)
         };
 
-        // Pill badge
-        cv.fill_round_rect(l + 16.0 * s, t + 14.0 * s, 52.0 * s, 25.0 * s, 12.5 * s, badge_bg);
+        // Short direction pill ("发送" / "接收") — always sized to fit text cleanly.
+        cv.fill_round_rect(l + 16.0 * s, t + 14.0 * s, badge_w, 25.0 * s, 12.5 * s, badge_bg);
         cv.draw_text(
-            &tr.direction,
+            badge_label,
             Rect {
                 left: (l + 16.0 * s) as i32,
                 top: (t + 14.0 * s) as i32,
-                right: (l + 68.0 * s) as i32,
+                right: (l + 16.0 * s + badge_w) as i32,
                 bottom: (t + 39.0 * s) as i32,
             },
-            (14.0 * s).round() as i32,
+            badge_px.round() as i32,
             true,
             accent,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
 
-        // Status right of badge
+        // Full peer device name right of pill across the entire header row.
+        let peer_left = (l + 16.0 * s + badge_w + 10.0 * s) as i32;
         cv.draw_text(
-            &tr.status,
+            &peer_label,
             Rect {
-                left: (l + 76.0 * s) as i32,
+                left: peer_left,
                 top: (t + 14.0 * s) as i32,
                 right: (l + card_w - 40.0 * s) as i32,
                 bottom: (t + 39.0 * s) as i32,
             },
-            (15.0 * s).round() as i32,
-            false,
-            if tr.failed { (185, 28, 28) } else { (71, 85, 105) },
+            peer_px.round() as i32,
+            true,
+            (15, 23, 42),
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
 
@@ -1048,35 +1086,46 @@ mod imp {
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
 
-        // Filename
+        let ratio = (tr.transferred as f32 / tr.total.max(1) as f32).clamp(0.0, 1.0);
+        let right_label = if tr.failed {
+            tr.status.clone()
+        } else if tr.done {
+            format!("{} · 100%", tr.status)
+        } else {
+            format!("{} · {}%", tr.status, (ratio * 100.0).round() as i32)
+        };
+        let right_px = 14.0 * s;
+        let right_w = text_width_est(&right_label, right_px)
+            .min(card_w * 0.56)
+            .max(54.0 * s);
+
+        // Filename (left) + status/pct (right)
         cv.draw_text(
             &tr.filename,
             Rect {
                 left: (l + 16.0 * s) as i32,
-                top: (t + 47.0 * s) as i32,
-                right: (l + card_w - 70.0 * s) as i32,
-                bottom: (t + 73.0 * s) as i32,
-            },
-            (16.5 * s).round() as i32,
-            true,
-            (15, 23, 42),
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-        );
-
-        let ratio = (tr.transferred as f32 / tr.total.max(1) as f32).clamp(0.0, 1.0);
-        let pct = format!("{}%", (ratio * 100.0).round() as i32);
-        cv.draw_text(
-            &pct,
-            Rect {
-                left: (l + card_w - 68.0 * s) as i32,
-                top: (t + 47.0 * s) as i32,
-                right: (l + card_w - 16.0 * s) as i32,
-                bottom: (t + 73.0 * s) as i32,
+                top: (t + 48.0 * s) as i32,
+                right: (l + card_w - 22.0 * s - right_w) as i32,
+                bottom: (t + 74.0 * s) as i32,
             },
             (15.5 * s).round() as i32,
             true,
+            if tr.failed { (185, 28, 28) } else { (30, 41, 59) },
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+
+        cv.draw_text(
+            &right_label,
+            Rect {
+                left: (l + card_w - 16.0 * s - right_w) as i32,
+                top: (t + 48.0 * s) as i32,
+                right: (l + card_w - 16.0 * s) as i32,
+                bottom: (t + 74.0 * s) as i32,
+            },
+            right_px.round() as i32,
+            true,
             accent,
-            DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
 
         // Smooth rounded progress bar
@@ -1097,8 +1146,8 @@ mod imp {
         }
 
         let margin = (14.0 * s).round() as i32;
-        let x = wa.right - w - margin + pad;
-        let y = wa.bottom - h - margin + pad - bottom_offset;
+        let x = (wa.right - w - margin + pad).max(wa.left + 8);
+        let y = (wa.bottom - h - margin + pad - bottom_offset).max(wa.top + 8);
         cv.present(hwnd, x, y);
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -1108,11 +1157,25 @@ mod imp {
     fn render_clipboard(hwnd: isize, payload: &ClipboardToastPayload, bottom_offset: i32) {
         let (wa, s) = work_area_and_scale();
         let pad = (12.0 * s).round() as i32;
-        let card_w = (392.0 * s).round();
+        let max_card_w = ((wa.right - wa.left) as f32 - 48.0 * s).clamp(396.0 * s, 580.0 * s);
         let radius = 12.0 * s;
 
         let is_image = payload.kind == "image";
         let is_outgoing = payload.direction.starts_with("电脑");
+        let kind_label = match payload.kind.as_str() {
+            "image" => "图片",
+            "file" => "文件",
+            _ => "文本",
+        };
+        let title_text = format!("剪贴板 · {}", payload.direction);
+        let title_px = 15.5 * s;
+        let pill_px = 13.0 * s;
+        let pill_w = (text_width_est(kind_label, pill_px) + 18.0 * s).max(48.0 * s);
+        let title_w = text_width_est(&title_text, title_px);
+        // Dynamically widen card so full bold phone/tablet model names never truncate or overflow!
+        let card_w = (48.0 * s + title_w + 14.0 * s + pill_w + 52.0 * s)
+            .clamp(404.0 * s, max_card_w)
+            .round();
         let accent = if is_outgoing {
             (24, 119, 242)
         } else {
@@ -1122,11 +1185,6 @@ mod imp {
             (239, 246, 255)
         } else {
             (230, 247, 237)
-        };
-        let kind_label = match payload.kind.as_str() {
-            "image" => "图片",
-            "file" => "文件",
-            _ => "文本",
         };
         let preview_text = if payload.preview.trim().is_empty() {
             "(空白内容)"
@@ -1182,24 +1240,25 @@ mod imp {
 
         // Title
         cv.draw_text(
-            &format!("剪贴板 · {}", payload.direction),
+            &title_text,
             Rect {
                 left: (l + 48.0 * s) as i32,
                 top: (t + 12.0 * s) as i32,
-                right: (l + card_w - 92.0 * s) as i32,
+                right: (l + card_w - pill_w - 48.0 * s) as i32,
                 bottom: (t + 38.0 * s) as i32,
             },
-            (16.0 * s).round() as i32,
+            title_px.round() as i32,
             true,
             (15, 23, 42),
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
 
         // Type pill (文本/图片/文件)
+        let pill_l = l + card_w - 40.0 * s - pill_w;
         cv.fill_round_rect(
-            l + card_w - 88.0 * s,
+            pill_l,
             t + 13.0 * s,
-            48.0 * s,
+            pill_w,
             24.0 * s,
             12.0 * s,
             badge_bg,
@@ -1207,12 +1266,12 @@ mod imp {
         cv.draw_text(
             kind_label,
             Rect {
-                left: (l + card_w - 88.0 * s) as i32,
+                left: pill_l as i32,
                 top: (t + 13.0 * s) as i32,
-                right: (l + card_w - 40.0 * s) as i32,
+                right: (pill_l + pill_w) as i32,
                 bottom: (t + 37.0 * s) as i32,
             },
-            (13.0 * s).round() as i32,
+            pill_px.round() as i32,
             true,
             accent,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
@@ -1329,8 +1388,8 @@ mod imp {
         );
 
         let margin = (14.0 * s).round() as i32;
-        let x = wa.right - w - margin + pad;
-        let y = wa.bottom - h - margin + pad - bottom_offset;
+        let x = (wa.right - w - margin + pad).max(wa.left + 8);
+        let y = (wa.bottom - h - margin + pad - bottom_offset).max(wa.top + 8);
         cv.present(hwnd, x, y);
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -1427,7 +1486,7 @@ mod imp {
                         Ok(PopupUpdate::Clipboard(payload)) => {
                             let (_, s) = work_area_and_scale();
                             let offset = if active_transfer.is_some() {
-                                (110.0 * s).round() as i32
+                                (128.0 * s).round() as i32
                             } else {
                                 0
                             };
@@ -1478,4 +1537,22 @@ pub fn spawn_popup_thread() -> std::sync::mpsc::Sender<PopupUpdate> {
             }
         });
     tx
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    #[test]
+    fn split_transfer_direction_separates_badge_and_peer() {
+        let (b, p) = super::imp::split_transfer_direction("发送 → 今川金的Xiaomi 17 Pro");
+        assert_eq!(b, "发送");
+        assert_eq!(p, "→ 今川金的Xiaomi 17 Pro");
+
+        let (b, p) = super::imp::split_transfer_direction("来自 Xiaomi Pad 7");
+        assert_eq!(b, "接收");
+        assert_eq!(p, "← Xiaomi Pad 7");
+
+        let (b, p) = super::imp::split_transfer_direction("发送");
+        assert_eq!(b, "发送");
+        assert_eq!(p, "");
+    }
 }

@@ -95,6 +95,19 @@ mod imp {
         }
     }
 
+    const SOL_SOCKET: i32 = 0xFFFF;
+    const SO_SNDBUF: i32 = 0x1001;
+    const SO_RCVBUF: i32 = 0x1002;
+
+    pub fn tune_tcp_stream_buffers(stream: &tokio::net::TcpStream, size_bytes: i32) {
+        let raw = stream.as_raw_socket() as usize;
+        let v = size_bytes.to_ne_bytes();
+        unsafe {
+            let _ = setsockopt(raw, SOL_SOCKET, SO_RCVBUF, v.as_ptr(), v.len() as i32);
+            let _ = setsockopt(raw, SOL_SOCKET, SO_SNDBUF, v.as_ptr(), v.len() as i32);
+        }
+    }
+
     /// Return `true` when `if_index` belongs to a virtual tunnel / PPP / loopback adapter.
     pub fn is_tunnel_or_virtual_adapter_ip(local_ip: Ipv4Addr) -> bool {
         // Lightweight RFC 2544 / CGNAT proxy fake-IP quick check; adapter-type query handles renamed TUNs.
@@ -214,13 +227,15 @@ mod imp {
 
     pub fn apply_unicast_if<S>(_socket: &S, _local_ip: Ipv4Addr) {}
 
+    pub fn tune_tcp_stream_buffers(_stream: &tokio::net::TcpStream, _size_bytes: i32) {}
+
     pub fn is_tunnel_or_virtual_adapter_ip(local_ip: Ipv4Addr) -> bool {
         let [a, b, ..] = local_ip.octets();
         a == 198 && (b == 18 || b == 19)
     }
 }
 
-pub use imp::{interface_index_for_ipv4, is_tunnel_or_virtual_adapter_ip};
+pub use imp::{interface_index_for_ipv4, is_tunnel_or_virtual_adapter_ip, tune_tcp_stream_buffers};
 
 /// Bind an IPv4 UDP socket to `local_ip:0` and pin outbound routing to that physical NIC
 /// (bypassing Clash/Mihomo/sing-box TUN routes on Windows).
@@ -235,8 +250,8 @@ pub async fn bind_udp_to_local(local_ip: Ipv4Addr) -> io::Result<UdpSocket> {
 /// (bypassing Clash/Mihomo/sing-box TUN routes on Windows), bound to `local_ip:0`.
 pub fn bind_tcp_to_local(local_ip: Ipv4Addr) -> io::Result<TcpSocket> {
     let socket = TcpSocket::new_v4()?;
-    let _ = socket.set_send_buffer_size(2 * 1024 * 1024);
-    let _ = socket.set_recv_buffer_size(2 * 1024 * 1024);
+    let _ = socket.set_send_buffer_size(4 * 1024 * 1024);
+    let _ = socket.set_recv_buffer_size(4 * 1024 * 1024);
     if !local_ip.is_unspecified() && !local_ip.is_loopback() {
         imp::apply_unicast_if(&socket, local_ip);
     }
