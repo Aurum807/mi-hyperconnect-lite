@@ -38,7 +38,7 @@
 > - 仓库与 Release **不包含**任何小米官方闭源二进制、DLL、驱动或官方 Logo 商标资产；使用本项目自绘双向箭头图标（`docs/images/logo.svg`）。
 > - **与旧版 `v1.4.x` 的明确边界**：旧版 `v1.4.x` 是基于官方 `MiPcContinuity.exe`（约 1 GB 安装体）的轻量外壳；自 `v2.0.0` 起已用 **纯 Rust 原生协议栈** 重写，**完全脱离原版独立运行**。若电脑仍安装原版小米互联，建议先停用/卸载原版，避免双服务端口与会话冲突。
 > - **官方来源与签名说明**：本项目仅通过 [GitHub Releases](https://github.com/Aurum807/mi-hyperconnect-lite/releases) 发布，无任何第三方下载站。因暂未购买商业代码签名证书，下载后可能触发 Windows SmartScreen 提示；请先核对 Release 附带的 **`SHA256SUMS.txt`**，右键 `.zip` 属性勾选「解除锁定」后再解压，也可从源码本机编译。
-> - **隐私与最小权限**：账号凭证与证书仅保存在本机私有目录（`%LOCALAPPDATA%\aurum807\mi-hyperconnect-lite\`），不上传任何第三方服务器；仅绑定本地局域网 IPv4 接口用于 mDNS 发现与加密传输。反馈报告会自动脱敏用户名、令牌与剪贴板内容。
+> - **隐私与最小权限**：账号凭证与证书仅保存在本机私有目录（`%LOCALAPPDATA%\aurum807\mi-hyperconnect-lite\`），Windows 上通过受保护 DACL（`D:P`）限制仅当前用户与 SYSTEM 可访问；Linux 上为 `0600`。接收落盘的文件在 NTFS 分区自动写入 `Zone.Identifier`（Mark-of-the-Web，`ZoneId=3`）以保留 SmartScreen 提示。仅绑定本地局域网 IPv4 接口用于 mDNS 发现与加密传输；反馈报告会自动脱敏用户名、令牌与剪贴板内容。
 
 > [!IMPORTANT]
 > 本项目底层协议与 framing 定义基于 MIT 开源项目 [ZeroFormStudio/HyperClix](https://github.com/ZeroFormStudio/HyperClix) 与 `skywind3000/kcp`（详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）。
@@ -83,7 +83,7 @@
 - **开代理 / TUN 也能走物理网卡直连**：通过 Windows `GetIpAddrTable` / `GetIfEntry` 过滤 TUN/PPP/虚拟网卡（即使被重命名），并在全部 LAN UDP/KCP 与 MiExpress TCP 出站套接字上设置 `IP_UNICAST_IF`，让局域网互传流量绕过 Clash / Mihomo / sing-box 等代理或 TUN 路由直连物理网卡，无需关闭系统代理。
 - **双模式浅色「发送文件」窗口 + 球状设备排列 + 资源管理器全套入口**：支持第一层「发送到 → 小米互联发送」、第二层经典菜单「显示更多选项 → 用小米互联发送」（紧凑模式仅显示文件名与设备球，点击即发并在完成时展示 2 秒蓝勾/红叉覆盖层后自动切回可添加文件模式）、系统托盘首项「发送文件...」及设置页顶部快捷按钮。
 - **窗口位置记忆 & 托盘「双击 / 右键」滑块**：分别记忆设置窗口与发送窗口位置（多屏边界自动钳制且多进程互不覆盖）；设置页支持切换托盘「左键双击打开设置」或「右键单击直达设置」（Windows 下两种模式均不弹右键菜单，发送文件与退出入口均集成在设置中心内）。
-- **彻底打通真双向互传（实测最快 `50–60 MB/s` · 原生 Windows `wlanapi.dll`）**：自动声明 `WifiCapabilities (0x00601840)` 并通过原生 `wlanapi.dll`（无子进程拉起、密码不落盘，异常自动回退隐藏 `netsh wlan`）临时接入手机 5 GHz SoftAP（`DIRECT-...`），搭配 `AES-128-GCM` `opt-level=3`、原地加解密、4 MB TCP 缓冲与 8 通道异步写入管线，实测传输峰值速度可达 **`50–60 MB/s`**，传完自动恢复原 Wi-Fi，**全程不断有线网**；无无线网卡的台式机保持纯 LAN 模式。
+- **彻底打通真双向互传（实测最快 `50–60 MB/s` · 原生 Windows `wlanapi.dll`）**：自动声明 `WifiCapabilities (0x00601840)` 并通过原生 `wlanapi.dll`（无子进程拉起、WPA2 口令仅驻留内存；若极端情况下回退隐藏 `netsh wlan`，则短暂写入受当前用户 ACL 保护的 `%TEMP%\mi-p2p-*.xml` 并立即删除，启动时自动兜底清理残留文件与 `MiHC-P2P-*` 配置）临时接入手机 5 GHz SoftAP（`DIRECT-...`），搭配 `AES-128-GCM` `opt-level=3`、原地加解密、4 MB TCP 缓冲与 8 通道异步写入管线，实测传输峰值速度可达 **`50–60 MB/s`**，传完自动恢复原 Wi-Fi，**全程不断有线网**；无无线网卡的台式机保持纯 LAN 模式。
 - **统一 `MiSans` 字体 + `ab_glyph` 自适应超清悬浮窗**：主界面与悬浮窗优先加载系统 `MiSans`，悬浮窗采用纯 Rust `ab_glyph` 光栅化（`12 px` 利落圆角、笔画均匀无模糊），依据设备名长度动态加宽卡片避免机型截断，并支持多行文本预览、`58×58` 圆角图片缩略图与多端剪贴板无回声中继。
 - **设置页内置「解析日志 / 日志诊断与反馈」**：手动扫描本地 `daemon.log`，一键识别 `36018`、TCP 超时、mDNS 异常、证书错误、防火墙缺失与右键菜单状态，并生成**自动脱敏**的 Markdown 报告方便反馈。
 - **零侵入与纯 Rust 跨平台**：全部 OpenSSL 调用已替换为 RustCrypto（`p256` / `ecdsa` / `x509-cert` / `aes-gcm`），零 C/OpenSSL/FFmpeg/.NET 运行库依赖，原生面向 **Windows & Linux**。
@@ -109,7 +109,21 @@ powershell -ExecutionPolicy Bypass -File scripts\bench-memory.ps1 -SampleSeconds
 | `v2.2.0` Rust 后台 (`--daemon`) | 10.0 MB | 20.18 MB | 2.67 MB | 3.54 MB | 0.00% | 仅系统 DLL |
 | **`v2.2.2` Rust 后台 (`--daemon`)** | **10.23 MB** | **22.20 MB** | **3.75 MB** | **4.79 MB** | **0.31%** | **仅系统 DLL** |
 
-> 实测传输峰值速度：**`50–60 MB/s`**（Wi-Fi Direct / 8 通道加密 MiExpress TCP；不同手机、路由器与无线网卡环境会有差异）。
+> 性能口径说明：上表 Rust 后台内存数据为 **关闭设置窗口后纯 `--daemon` 空闲监听状态**（未连接活跃传输）采样 10 秒所得；已连接与传输中峰值内存未单独做自动化采样。实测传输峰值速度 **`50–60 MB/s`**（Wi-Fi Direct 5 GHz SoftAP / 局域网 8 通道加密 MiExpress TCP；不同手机、路由器与无线网卡环境会有差异）。
+
+### 平台功能矩阵
+
+| 功能 | Windows 10/11 x64 | Linux x86_64 |
+| :--- | :---: | :---: |
+| 局域网 mDNS 发现 / 多设备同时在线 | ✅ | ✅ |
+| 局域网双向互传 / 跨设备剪贴板 | ✅ | ✅ |
+| `IP_UNICAST_IF` 物理网卡直连绕过代理 | ✅ | —（按系统路由） |
+| 5 GHz Wi-Fi Direct SoftAP 接收（`wlanapi.dll`） | ✅ | —（仅 LAN 模式） |
+| `Zone.Identifier`（Mark-of-the-Web）安全标记 | ✅（NTFS） | — |
+| 私有文件权限保护 | 受保护 DACL（`D:P`） | `0600` |
+| 原生高 DPI 圆角悬浮窗（`MiSans` + `ab_glyph`） | ✅ | —（日志输出） |
+| 资源管理器经典右键菜单 / 发送到入口 | ✅ | — |
+| 系统托盘交互 | 双击/右键直达设置（无菜单） | 带菜单（支持显示图标） |
 
 ### 分层架构
 
@@ -137,7 +151,7 @@ powershell -ExecutionPolicy Bypass -File scripts\bench-memory.ps1 -SampleSeconds
 
 ### 方式二：从源码自行编译（Windows / Linux）
 
-需要 Rust 工具链、`protoc`（Protobuf 编译器）与 C 编译器（编译内置 `ikcp.c`）：
+需要 **Rust ≥ 1.85**（`edition = "2024"`）、`protoc`（Protobuf 编译器）与 C 编译器（编译内置 `ikcp.c`）：
 
 ```powershell
 git clone https://github.com/Aurum807/mi-hyperconnect-lite.git
@@ -164,7 +178,7 @@ Linux 用户需先安装 `protobuf-compiler pkg-config libgtk-3-dev libxcb-rende
 
 ## 一键卸载与还原
 
-1. 右键系统托盘图标 → **退出小米互联轻量版**，或双击包内 **`一键卸载还原.bat`**（自动结束进程并清理 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\MiHyperConnectLite` 自启项、经典右键菜单与「发送到」快捷方式）。
+1. 打开设置中心（双击或右键托盘图标，依设置而定）→ 点击底部 **「退出程序」**，或双击包内 **`一键卸载还原.bat`**（自动结束进程并清理 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\MiHyperConnectLite` 自启项、经典右键菜单与「发送到」快捷方式）。
 2. 如曾运行 `配置防火墙放行(可选).bat`，可在管理员 PowerShell 运行 `scripts\config-firewall.ps1 -Remove` 移除规则。
 3. 如需彻底删除本地凭证、配置与日志，手动删除以下目录即可：
    - `%LOCALAPPDATA%\aurum807\mi-hyperconnect-lite`
