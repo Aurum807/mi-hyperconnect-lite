@@ -20,6 +20,8 @@ use crate::{
     session::Session,
 };
 
+pub use receive::cleanup_stale_partial_files;
+
 const TRANSFER_SERVICE: &str = crate::protocol::service::MISHARE_TRANSFER;
 const PC_TRANSFER_SERVICE: &str = crate::protocol::service::PC_MISHARE_TRANSFER;
 
@@ -289,17 +291,107 @@ fn task_directory(destination: &Path) -> Result<PathBuf> {
     )))
 }
 
-fn safe_name(name: &str) -> String {
-    let base = name.rsplit(['/', '\\']).next().unwrap_or("");
-    let cleaned: String = base.chars().filter(|c| !c.is_control()).collect();
-    let trimmed = cleaned
-        .trim_start_matches(|c: char| c.is_whitespace() || c == '.')
-        .trim_end();
-    if trimmed.is_empty() {
+const MAX_SAFE_NAME_UNITS: usize = 200;
+
+fn is_windows_illegal_char(c: char) -> bool {
+    matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+}
+
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches([' ', '.']);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn truncate_to_limits(s: &str, max_bytes: usize, max_utf16: usize) -> &str {
+    let mut bytes = 0usize;
+    let mut utf16 = 0usize;
+    let mut end = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let b = ch.len_utf8();
+        let u = ch.len_utf16();
+        if bytes + b > max_bytes || utf16 + u > max_utf16 {
+            break;
+        }
+        bytes += b;
+        utf16 += u;
+        end = idx + b;
+    }
+    &s[..end]
+}
+
+fn clamp_filename_length(name: &str) -> String {
+    if name.len() <= MAX_SAFE_NAME_UNITS
+        && name.encode_utf16().count() <= MAX_SAFE_NAME_UNITS
+    {
+        return name.to_owned();
+    }
+    if let Some((stem, ext)) = name.rsplit_once('.')
+        && !stem.is_empty()
+        && !ext.is_empty()
+        && ext.len() <= 24
+        && ext.encode_utf16().count() <= 24
+    {
+        let budget_bytes = MAX_SAFE_NAME_UNITS.saturating_sub(ext.len() + 1);
+        let budget_utf16 = MAX_SAFE_NAME_UNITS.saturating_sub(ext.encode_utf16().count() + 1);
+        let cut_stem = truncate_to_limits(stem, budget_bytes, budget_utf16)
+            .trim_end_matches(|c: char| c.is_whitespace() || c == '.');
+        if !cut_stem.is_empty() {
+            return format!("{cut_stem}.{ext}");
+        }
+    }
+    let cut = truncate_to_limits(name, MAX_SAFE_NAME_UNITS, MAX_SAFE_NAME_UNITS)
+        .trim_end_matches(|c: char| c.is_whitespace() || c == '.');
+    if cut.is_empty() {
         "file".into()
     } else {
-        trimmed.to_owned()
+        cut.to_owned()
     }
+}
+
+fn safe_name(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned: String = base
+        .chars()
+        .filter(|c| !c.is_control())
+        .map(|c| if is_windows_illegal_char(c) { '_' } else { c })
+        .collect();
+    let trimmed = cleaned
+        .trim_start_matches(|c: char| c.is_whitespace() || c == '.')
+        .trim_end_matches(|c: char| c.is_whitespace() || c == '.');
+    if trimmed.is_empty() {
+        return "file".into();
+    }
+    let prefixed = if is_windows_reserved_name(trimmed) {
+        format!("_{trimmed}")
+    } else {
+        trimmed.to_owned()
+    };
+    clamp_filename_length(&prefixed)
 }
 
 struct Outgoing {
@@ -354,5 +446,43 @@ mod tests {
         assert_eq!(safe_name("a\0b\nc\r\td.txt"), "abcd.txt");
         assert_eq!(safe_name("photo 01.png"), "photo 01.png");
         assert_eq!(safe_name("  photo 01.png  "), "photo 01.png");
+    }
+
+    #[test]
+    fn sanitizes_windows_ads_illegal_chars_reserved_names_and_length() {
+        // NTFS ADS and drive-relative colon injection.
+        assert_eq!(safe_name("a.txt:payload"), "a.txt_payload");
+        assert_eq!(safe_name("a.txt::$DATA"), "a.txt__$DATA");
+        assert_eq!(safe_name("C:evil.txt"), "C_evil.txt");
+
+        // Windows illegal characters.
+        assert_eq!(safe_name(r#"a<b>c"d|e?f*g.txt"#), "a_b_c_d_e_f_g.txt");
+
+        // Trailing dots and whitespace.
+        assert_eq!(safe_name("report..."), "report");
+        assert_eq!(safe_name("report . . "), "report");
+        assert_eq!(safe_name("photo.jpg."), "photo.jpg");
+
+        // Windows reserved device names (case-insensitive, with/without extension).
+        assert_eq!(safe_name("CON"), "_CON");
+        assert_eq!(safe_name("nul.txt"), "_nul.txt");
+        assert_eq!(safe_name("CoM1.log"), "_CoM1.log");
+        assert_eq!(safe_name("lpt9"), "_lpt9");
+        assert_eq!(safe_name("AUX.tar.gz"), "_AUX.tar.gz");
+        assert_eq!(safe_name("NUL .txt"), "_NUL .txt");
+        assert_eq!(safe_name("console.txt"), "console.txt");
+
+        // Overlong ASCII preserving extension.
+        let long_ascii = format!("{}.pdf", "a".repeat(280));
+        let cleaned_ascii = safe_name(&long_ascii);
+        assert!(cleaned_ascii.len() <= 200);
+        assert!(cleaned_ascii.ends_with(".pdf"));
+
+        // Overlong CJK + emoji UTF-8 / UTF-16 truncation on char boundaries.
+        let long_unicode = format!("{}.png", "测试😀".repeat(80));
+        let cleaned_unicode = safe_name(&long_unicode);
+        assert!(cleaned_unicode.len() <= 200);
+        assert!(cleaned_unicode.encode_utf16().count() <= 200);
+        assert!(cleaned_unicode.ends_with(".png"));
     }
 }

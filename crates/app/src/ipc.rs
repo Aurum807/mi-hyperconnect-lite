@@ -3,6 +3,7 @@
 use crate::daemon::{DaemonCommand, DaemonEvent, DaemonHandle};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
 use std::{
     io::{BufRead, BufReader, Write},
     net::{Ipv4Addr, SocketAddr, TcpStream},
@@ -33,6 +34,10 @@ struct AuthHello {
     is_send_client: bool,
     #[serde(default)]
     append_files: Vec<PathBuf>,
+}
+
+fn tokens_equal(a: &str, b: &str) -> bool {
+    a.as_bytes().ct_eq(b.as_bytes()).unwrap_u8() == 1
 }
 
 pub fn ipc_file() -> PathBuf {
@@ -149,7 +154,7 @@ pub async fn run_server(
                 },
                 _ => return,
             };
-            if hello.auth != token {
+            if !tokens_equal(&hello.auth, &token) {
                 tracing::warn!("IPC rejected unauthorized client");
                 return;
             }
@@ -376,7 +381,7 @@ pub fn spawn_settings_window() {
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    let _ = cmd.spawn();
+    mi_core::warn_on_err!(cmd.spawn(), "failed to launch settings window");
 }
 
 pub fn spawn_send_window(files: &[PathBuf]) {
@@ -402,7 +407,7 @@ pub fn spawn_send_window(files: &[PathBuf]) {
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    let _ = cmd.spawn();
+    mi_core::warn_on_err!(cmd.spawn(), "failed to launch send window");
 }
 
 struct SendClientGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
@@ -427,4 +432,17 @@ pub fn ensure_daemon_and_connect(
         }
     }
     anyhow::bail!("无法连接到后台轻量服务")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tokens_equal;
+
+    #[test]
+    fn ipc_token_comparison_matches_exact_values_only() {
+        assert!(tokens_equal("abc123def456", "abc123def456"));
+        assert!(!tokens_equal("abc123def456", "abc123def457"));
+        assert!(!tokens_equal("abc123", "abc1234"));
+        assert!(!tokens_equal("", "a"));
+    }
 }

@@ -35,6 +35,125 @@ use prost::Message as _;
 
 const LANES: u8 = 8;
 const MAX_TCP_BODY: usize = 16 * 1024 * 1024;
+const DISK_SPACE_RESERVE_BYTES: u64 = 64 * 1024 * 1024;
+
+fn is_uuid_partial_name(name: &str) -> bool {
+    name.strip_prefix('.')
+        .and_then(|s| s.strip_suffix(".partial"))
+        .is_some_and(|inner| Uuid::parse_str(inner).is_ok())
+}
+
+fn sweep_partial_dir(dir: &Path, max_age: Duration) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let now = std::time::SystemTime::now();
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !is_uuid_partial_name(&name_str) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let age = meta
+            .modified()
+            .ok()
+            .and_then(|t| now.duration_since(t).ok())
+            .unwrap_or_default();
+        if age < max_age {
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                removed += 1;
+                tracing::info!("[mishare receive] removed stale partial file: {}", path.display());
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "[mishare receive] failed to remove stale partial file {}: {err}",
+                    path.display()
+                );
+            }
+        }
+    }
+    removed
+}
+
+/// Removes orphaned `.<uuid>.partial` staging files older than `max_age` from `receive_dir`
+/// and any immediate `HyperClix-*` task subdirectories left behind after a crash or disconnect.
+pub fn cleanup_stale_partial_files(receive_dir: &Path, max_age: Duration) -> usize {
+    let mut removed = sweep_partial_dir(receive_dir, max_age);
+    if let Ok(entries) = std::fs::read_dir(receive_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with("HyperClix-")
+                && let Ok(meta) = entry.metadata()
+                && meta.is_dir()
+            {
+                removed += sweep_partial_dir(&entry.path(), max_age);
+            }
+        }
+    }
+    removed
+}
+
+fn check_disk_space_against(total: u64, available: u64, reserve: u64) -> Result<()> {
+    if total == 0 {
+        return Ok(());
+    }
+    let required = total.saturating_add(reserve);
+    if available < required {
+        let need_mb = total as f64 / (1024.0 * 1024.0);
+        let free_mb = available as f64 / (1024.0 * 1024.0);
+        let res_mb = reserve as f64 / (1024.0 * 1024.0);
+        bail!(
+            "磁盘可用空间不足：待接收 {need_mb:.1} MB（需额外预留 {res_mb:.0} MB），当前仅剩 {free_mb:.1} MB"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn available_disk_space(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            directory_name: *const u16,
+            free_bytes_available: *mut u64,
+            total_number_of_bytes: *mut u64,
+            total_number_of_free_bytes: *mut u64,
+        ) -> i32;
+    }
+    let wide: Vec<u16> = dir
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut free_bytes: u64 = 0;
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `free_bytes` points to valid writable storage.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free_bytes,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(free_bytes)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn available_disk_space(_dir: &Path) -> Option<u64> {
+    None
+}
 
 impl MiShare {
     pub(super) async fn receive(
@@ -151,6 +270,58 @@ fn numbered_filename(filename: &str, index: u32) -> String {
     }
 }
 
+async fn apply_mark_of_the_web(path: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        let mut ads = path.as_os_str().to_os_string();
+        ads.push(":Zone.Identifier");
+        let ads_path = PathBuf::from(ads);
+        if let Err(err) = fs::write(&ads_path, b"[ZoneTransfer]\r\nZoneId=3\r\n").await {
+            // Non-NTFS volumes (FAT32/exFAT/SMB shares) may reject ADS; never fail receipt.
+            tracing::debug!(
+                "[mishare receive] could not write Zone.Identifier for {}: {err}",
+                path.display()
+            );
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = path;
+}
+
+/// Atomically claims `candidate` using `create_new(true)` when `hard_link` is unsupported
+/// (e.g. FAT/exFAT/network shares), avoiding the TOCTOU overwrite window of `rename`.
+async fn finalize_with_create_new(temporary: &Path, candidate: &Path) -> io::Result<bool> {
+    let mut dest = match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(candidate)
+        .await
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    let copy_res: io::Result<()> = async {
+        let mut src = File::open(temporary).await?;
+        tokio::io::copy(&mut src, &mut dest).await?;
+        dest.flush().await?;
+        Ok(())
+    }
+    .await;
+    drop(dest);
+    if let Err(err) = copy_res {
+        let _ = fs::remove_file(candidate).await;
+        return Err(err);
+    }
+    if let Err(err) = fs::remove_file(temporary).await {
+        tracing::debug!(
+            "[mishare receive] could not remove temp file {}: {err}",
+            temporary.display()
+        );
+    }
+    Ok(true)
+}
+
 async fn finalize_received_file(
     directory: &Path,
     temporary: &Path,
@@ -160,7 +331,13 @@ async fn finalize_received_file(
         let candidate = directory.join(numbered_filename(filename, index));
         match fs::hard_link(temporary, &candidate).await {
             Ok(()) => {
-                let _ = fs::remove_file(temporary).await;
+                if let Err(err) = fs::remove_file(temporary).await {
+                    tracing::debug!(
+                        "[mishare receive] could not remove temp file {}: {err}",
+                        temporary.display()
+                    );
+                }
+                apply_mark_of_the_web(&candidate).await;
                 return Ok(candidate);
             }
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -170,11 +347,11 @@ async fn finalize_received_file(
                     io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied
                 ) =>
             {
-                if fs::try_exists(&candidate).await.unwrap_or(true) {
-                    continue;
+                if finalize_with_create_new(temporary, &candidate).await? {
+                    apply_mark_of_the_web(&candidate).await;
+                    return Ok(candidate);
                 }
-                fs::rename(temporary, &candidate).await?;
-                return Ok(candidate);
+                continue;
             }
             Err(err) => return Err(err.into()),
         }
@@ -209,6 +386,9 @@ async fn receive_express_task(
         "phone file manifest contains duplicate file IDs"
     );
     fs::create_dir_all(destination).await?;
+    if let Some(available) = available_disk_space(destination) {
+        check_disk_space_against(total, available, DISK_SPACE_RESERVE_BYTES)?;
+    }
     let directory = if flat {
         destination.to_path_buf()
     } else {
@@ -244,8 +424,10 @@ async fn receive_express_task(
             .create_new(true)
             .open(&temporary)
             .await?;
-        if info.size > 0 {
-            let _ = file.set_len(info.size).await;
+        if info.size > 0
+            && let Err(err) = file.set_len(info.size).await
+        {
+            tracing::debug!("[mishare receive] preallocate set_len({}) skipped: {err}", info.size);
         }
         let mut receiver = FileReceiver {
             file,
@@ -561,5 +743,101 @@ mod tests {
         assert_eq!(d1.file_name().unwrap(), ".env (1)");
 
         let _ = fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn create_new_fallback_never_overwrites_existing_file() {
+        let dir = std::env::temp_dir().join(format!("mhc-createnew-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).await.unwrap();
+
+        let existing = dir.join("doc.txt");
+        std::fs::write(&existing, b"original").unwrap();
+        let tmp = dir.join(".tmp.partial");
+        std::fs::write(&tmp, b"incoming").unwrap();
+
+        // Already exists -> returns false without touching either file.
+        assert!(!finalize_with_create_new(&tmp, &existing).await.unwrap());
+        assert_eq!(std::fs::read(&existing).unwrap(), b"original");
+        assert!(tmp.exists());
+
+        // Fresh target -> copies content and removes temp file.
+        let fresh = dir.join("doc (1).txt");
+        assert!(finalize_with_create_new(&tmp, &fresh).await.unwrap());
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"incoming");
+        assert!(!tmp.exists());
+
+        let _ = fs::remove_dir_all(&dir).await;
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn finalize_received_file_writes_zone_identifier_on_ntfs() {
+        let dir = std::env::temp_dir().join(format!("mhc-motw-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).await.unwrap();
+        let tmp = dir.join(".m.partial");
+        std::fs::write(&tmp, b"MZ-dummy").unwrap();
+        let dest = finalize_received_file(&dir, &tmp, "sample.bin")
+            .await
+            .unwrap();
+        let mut ads = dest.as_os_str().to_os_string();
+        ads.push(":Zone.Identifier");
+        if let Ok(text) = std::fs::read_to_string(PathBuf::from(ads)) {
+            assert!(text.contains("ZoneId=3"), "unexpected MOTW: {text}");
+        }
+        let _ = fs::remove_dir_all(&dir).await;
+    }
+
+    #[test]
+    fn uuid_partial_name_matches_only_exact_staging_files() {
+        let valid = format!(".{}.partial", Uuid::new_v4());
+        assert!(is_uuid_partial_name(&valid));
+        assert!(!is_uuid_partial_name("notes.partial"));
+        assert!(!is_uuid_partial_name(".notes.partial"));
+        assert!(!is_uuid_partial_name(&format!("{}.partial", Uuid::new_v4())));
+        assert!(!is_uuid_partial_name(&format!(".{}.tmp", Uuid::new_v4())));
+    }
+
+    #[test]
+    fn cleanup_stale_partial_files_respects_pattern_and_age() {
+        let dir = std::env::temp_dir().join(format!("mhc-partial-{}", Uuid::new_v4()));
+        let sub = dir.join("HyperClix-12345");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let p_root = dir.join(format!(".{}.partial", Uuid::new_v4()));
+        let p_sub = sub.join(format!(".{}.partial", Uuid::new_v4()));
+        let user_file = dir.join("draft.partial");
+        std::fs::write(&p_root, b"1").unwrap();
+        std::fs::write(&p_sub, b"2").unwrap();
+        std::fs::write(&user_file, b"keep").unwrap();
+
+        // With a 1-hour threshold, newly created staging files are preserved.
+        assert_eq!(cleanup_stale_partial_files(&dir, Duration::from_secs(3600)), 0);
+        assert!(p_root.exists());
+        assert!(p_sub.exists());
+        assert!(user_file.exists());
+
+        // With zero threshold, only UUID partial files are removed (user file stays).
+        assert_eq!(cleanup_stale_partial_files(&dir, Duration::ZERO), 2);
+        assert!(!p_root.exists());
+        assert!(!p_sub.exists());
+        assert!(user_file.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_disk_space_against_boundaries() {
+        let r = 64 * 1024 * 1024;
+        assert!(check_disk_space_against(0, 0, r).is_ok());
+        assert!(check_disk_space_against(100, 100 + r, r).is_ok());
+        assert!(check_disk_space_against(100, 99 + r, r).is_err());
+        assert!(check_disk_space_against(u64::MAX, 1024, r).is_err());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn available_disk_space_reports_positive_bytes() {
+        let free = available_disk_space(&std::env::temp_dir()).expect("disk free bytes");
+        assert!(free > 0);
     }
 }
