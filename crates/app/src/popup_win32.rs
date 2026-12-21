@@ -248,6 +248,7 @@ mod imp {
         if msg == WM_TIMER {
             return 0;
         }
+        // SAFETY: Forwards unhandled window messages with the original OS arguments.
         unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
     }
 
@@ -258,6 +259,7 @@ mod imp {
             right: 1920,
             bottom: 1040,
         };
+        // SAFETY: `r`, `dx`, and `dy` are valid writable stack locals matching Win32 out-parameter types.
         unsafe {
             let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut r as *mut Rect).cast(), 0);
             let mon = MonitorFromPoint(
@@ -282,6 +284,7 @@ mod imp {
     fn create_dib(screen_dc: isize, w: i32, h: i32) -> Option<(isize, isize, isize, *mut u8)> {
         let w = w.max(1);
         let h = h.max(1);
+        // SAFETY: `screen_dc` is valid; `bmi` and `bits` are properly initialized stack storage.
         unsafe {
             let hdc = CreateCompatibleDC(screen_dc);
             if hdc == 0 {
@@ -344,6 +347,7 @@ mod imp {
             }
             let a = a.clamp(0.0, 1.0);
             let idx = ((y * self.w + x) * 4) as usize;
+            // SAFETY: Bounds check above guarantees `0 <= x < w` and `0 <= y < h` within the w*h*4 DIB.
             unsafe {
                 let ptr = self.bits.add(idx);
                 let dst_b = *ptr as f32 / 255.0;
@@ -609,6 +613,7 @@ mod imp {
             let sw = (x1 - x0) as usize;
             let sh = (y1 - y0) as usize;
             let mut saved_alpha = vec![0u8; sw * sh];
+            // SAFETY: `x0..x1` and `y0..y1` are clamped to `0..self.w` and `0..self.h`.
             unsafe {
                 for yy in 0..sh {
                     let sy = y0 + yy as i32;
@@ -622,6 +627,7 @@ mod imp {
             let face = wide("Microsoft YaHei UI");
             let wtext = wide(text);
             let colorref = (color.0 as u32) | ((color.1 as u32) << 8) | ((color.2 as u32) << 16);
+            // SAFETY: `self.hdc` and `self.bits` remain live; `face` and `wtext` are NUL-terminated UTF-16.
             unsafe {
                 let font = CreateFontW(
                     -px_size.max(8),
@@ -668,6 +674,7 @@ mod imp {
         }
 
         fn present(&self, hwnd: isize, x: i32, y: i32) {
+            // SAFETY: `self.hdc` is live; `GetDC(0)` is balanced with `ReleaseDC(0, screen)` below.
             unsafe {
                 let screen = GetDC(0);
                 let dst = Point { x, y };
@@ -700,6 +707,7 @@ mod imp {
 
     impl Drop for Canvas {
         fn drop(&mut self) {
+            // SAFETY: Restores original bitmap before deleting owned DIB and memory DC once on drop.
             unsafe {
                 SelectObject(self.hdc, self.old_bmp);
                 DeleteObject(self.hbmp);
@@ -847,6 +855,7 @@ mod imp {
         w
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_line_ab_glyph(
         cv: &mut Canvas,
         font: &FontArc,
@@ -900,6 +909,7 @@ mod imp {
         }
         let face = wide("Microsoft YaHei UI");
         let wtext = wide(text);
+        // SAFETY: `screen_dc` is live; `face` and `wtext` are NUL-terminated UTF-16 buffers.
         unsafe {
             let hdc = CreateCompatibleDC(screen_dc);
             if hdc == 0 {
@@ -943,6 +953,7 @@ mod imp {
     }
 
     fn create_popup_hwnd(class_name: &[u16]) -> isize {
+        // SAFETY: `class_name` and `title` are NUL-terminated UTF-16 registered for popup windows.
         unsafe {
             let inst = GetModuleHandleW(core::ptr::null());
             let title = wide("");
@@ -1009,13 +1020,16 @@ mod imp {
         let h = card_h as i32 + pad * 2;
         let radius = 12.0 * s;
 
+        // SAFETY: `GetDC(0)` acquires the desktop DC, balanced with `ReleaseDC(0, screen)` below.
         let screen = unsafe { GetDC(0) };
         let Some(mut cv) = Canvas::new(screen, w, h) else {
+            // SAFETY: Releases the desktop DC acquired above.
             unsafe {
                 let _ = ReleaseDC(0, screen);
             }
             return;
         };
+        // SAFETY: Releases the desktop DC acquired above.
         unsafe {
             let _ = ReleaseDC(0, screen);
         }
@@ -1149,6 +1163,7 @@ mod imp {
         let x = (wa.right - w - margin + pad).max(wa.left + 8);
         let y = (wa.bottom - h - margin + pad - bottom_offset).max(wa.top + 8);
         cv.present(hwnd, x, y);
+        // SAFETY: `hwnd` is a valid popup HWND created on this thread.
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
@@ -1192,6 +1207,7 @@ mod imp {
             payload.preview.trim()
         };
 
+        // SAFETY: `GetDC(0)` acquires the desktop DC, balanced with `ReleaseDC(0, screen)` below.
         let screen = unsafe { GetDC(0) };
         let body_font_px = (16.0 * s).round() as i32;
         let box_inner_w = (card_w - 52.0 * s).round() as i32;
@@ -1209,11 +1225,13 @@ mod imp {
         let h = card_h as i32 + pad * 2;
 
         let Some(mut cv) = Canvas::new(screen, w, h) else {
+            // SAFETY: Releases the desktop DC acquired above in `render_clipboard`.
             unsafe {
                 let _ = ReleaseDC(0, screen);
             }
             return;
         };
+        // SAFETY: Releases the desktop DC acquired above in `render_clipboard`.
         unsafe {
             let _ = ReleaseDC(0, screen);
         }
@@ -1366,9 +1384,7 @@ mod imp {
         }
 
         // Subtle footer meta row
-        let foot = if payload.meta.is_empty() {
-            "点击此提示可立即关闭".to_string()
-        } else if is_image {
+        let foot = if payload.meta.is_empty() || is_image {
             "点击此提示可立即关闭".to_string()
         } else {
             format!("{} · 点击可立即关闭", payload.meta)
@@ -1391,6 +1407,7 @@ mod imp {
         let x = (wa.right - w - margin + pad).max(wa.left + 8);
         let y = (wa.bottom - h - margin + pad - bottom_offset).max(wa.top + 8);
         cv.present(hwnd, x, y);
+        // SAFETY: `hwnd` is a valid popup HWND created on this thread.
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
@@ -1402,6 +1419,7 @@ mod imp {
             .name("mi-native-popup".into())
             .spawn(move || {
                 let class_name = wide("MiHyperConnectPopupWnd");
+                // SAFETY: `class_name` is NUL-terminated UTF-16 and lives for the thread lifetime.
                 unsafe {
                     let inst = GetModuleHandleW(core::ptr::null());
                     let wc = WndClassW {
@@ -1422,6 +1440,7 @@ mod imp {
                 let cb_hwnd = create_popup_hwnd(&class_name);
                 TR_HWND_ATOMIC.store(tr_hwnd, Ordering::Release);
                 CB_HWND_ATOMIC.store(cb_hwnd, Ordering::Release);
+                // SAFETY: `tr_hwnd` is owned by this thread; null timer callback posts `WM_TIMER`.
                 unsafe {
                     let _ = SetTimer(tr_hwnd, 1, 100, core::ptr::null());
                 }
@@ -1433,6 +1452,7 @@ mod imp {
 
                 let mut msg = Msg::default();
                 loop {
+                    // SAFETY: `msg` is valid writable stack storage pumped on the owning window thread.
                     unsafe {
                         while PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) != 0 {
                             TranslateMessage(&msg);
@@ -1442,6 +1462,7 @@ mod imp {
                     if TR_DISMISS.swap(false, Ordering::AcqRel) {
                         active_transfer = None;
                         tr_hide_at = None;
+                        // SAFETY: `tr_hwnd` is owned by this thread.
                         unsafe {
                             let _ = ShowWindow(tr_hwnd, SW_HIDE);
                         }
@@ -1449,6 +1470,7 @@ mod imp {
                     if CB_DISMISS.swap(false, Ordering::AcqRel) {
                         cb_visible = false;
                         cb_hide_at = None;
+                        // SAFETY: `cb_hwnd` is owned by this thread.
                         unsafe {
                             let _ = ShowWindow(cb_hwnd, SW_HIDE);
                         }
@@ -1478,6 +1500,7 @@ mod imp {
                             } else {
                                 active_transfer = None;
                                 tr_hide_at = None;
+                                // SAFETY: `tr_hwnd` is owned by this thread.
                                 unsafe {
                                     let _ = ShowWindow(tr_hwnd, SW_HIDE);
                                 }
@@ -1501,6 +1524,7 @@ mod imp {
                     if tr_hide_at.is_some_and(|t| now >= t) {
                         active_transfer = None;
                         tr_hide_at = None;
+                        // SAFETY: `tr_hwnd` is owned by this thread.
                         unsafe {
                             let _ = ShowWindow(tr_hwnd, SW_HIDE);
                         }
@@ -1508,11 +1532,13 @@ mod imp {
                     if cb_visible && cb_hide_at.is_some_and(|t| now >= t) {
                         cb_visible = false;
                         cb_hide_at = None;
+                        // SAFETY: `cb_hwnd` is owned by this thread.
                         unsafe {
                             let _ = ShowWindow(cb_hwnd, SW_HIDE);
                         }
                     }
                 }
+                // SAFETY: Cleans up timer and both popup windows owned by this thread before exit.
                 unsafe {
                     let _ = KillTimer(tr_hwnd, 1);
                     let _ = DestroyWindow(tr_hwnd);

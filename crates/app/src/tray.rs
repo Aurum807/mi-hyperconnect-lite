@@ -2,6 +2,7 @@
 //! On Windows, attaches NO right-click popup menu in either mode so:
 //!   - DoubleClick mode: left double-click opens Settings; right-click does nothing.
 //!   - RightClick mode : single right-click (button up) directly opens Settings.
+//!
 //! Uses a single global `TrayIconEvent` dispatcher backed by atomics/mutexes so
 //! `tray-icon`'s `OnceCell` handler never goes stale when toggling modes or visibility.
 use crate::icon;
@@ -16,6 +17,7 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, 
 #[cfg(not(target_os = "windows"))]
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
 
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 pub enum TrayAction {
     ShowSend,
     ShowHub,
@@ -197,6 +199,7 @@ mod win_loop {
     pub fn wake_daemon_tray_loop() {
         let tid = TRAY_LOOP_TID.load(Ordering::Acquire);
         if tid != 0 {
+            // SAFETY: Posting a `WM_APP_*` message to a live thread ID has no pointer aliasing.
             unsafe {
                 let _ = PostThreadMessageW(tid, WM_APP_TRAY, 0, 0);
             }
@@ -245,8 +248,10 @@ mod win_loop {
             ) -> u32;
         }
 
+        // SAFETY: `GetCurrentThreadId` has no preconditions.
         let tid = unsafe { GetCurrentThreadId() };
         TRAY_LOOP_TID.store(tid, Ordering::Release);
+        // SAFETY: Posting a `WM_APP_*` wake message to `tid` carries no pointers.
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || unsafe {
             let _ = PostThreadMessageW(tid, WM_APP_TRAY, 0, 0);
         });
@@ -285,6 +290,7 @@ mod win_loop {
                     }
                 }
             }
+            // SAFETY: `msg` is valid writable stack storage drained on the owning message-loop thread.
             unsafe {
                 while PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) != 0 {
                     TranslateMessage(&msg);
@@ -311,6 +317,7 @@ mod win_loop {
                 }
             }
             // Sleep in kernel waiting for OS window/tray messages (0.0% idle CPU).
+            // SAFETY: `count == 0` with null handle array waits only on thread input queue / timeout.
             unsafe {
                 let _ = MsgWaitForMultipleObjectsEx(0, core::ptr::null(), 500, QS_ALLINPUT, 0);
             }

@@ -79,10 +79,9 @@ pub async fn fetch_user_profile(user_id: &str, icons_dir: &Path) -> Result<Xiaom
             && let Ok(img_resp) = img_resp.error_for_status()
             && let Ok(bytes) = img_resp.bytes().await
             && let Ok(resized) = resize_avatar_png(&bytes, 192)
+            && save_private(&dest, &resized).await.is_ok()
         {
-            if save_private(&dest, &resized).await.is_ok() {
-                avatar_path = Some(dest);
-            }
+            avatar_path = Some(dest);
         }
     }
 

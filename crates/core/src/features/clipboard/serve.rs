@@ -99,7 +99,9 @@ async fn serve_text(
     let sequence = request.sequence() as u8;
     let item = request.item() as usize;
     let code = request.code() as u8;
-    let local = context.local.lock().unwrap().get(&sequence).cloned();
+    let local = crate::common::lock_or_recover(&context.local, "clipboard.local")
+        .get(&sequence)
+        .cloned();
     context.session.report_phase(format!(
         "clipboard: phone requested text sequence={sequence} item={item}"
     ));
@@ -125,7 +127,9 @@ async fn serve_file_info(
     request: ClipboardFileInfoRequest,
 ) -> Result<()> {
     let sequence = request.sequence() as u8;
-    let local = context.local.lock().unwrap().get(&sequence).cloned();
+    let local = crate::common::lock_or_recover(&context.local, "clipboard.local")
+        .get(&sequence)
+        .cloned();
     context.session.report_phase(format!(
         "clipboard: phone requested file info sequence={sequence}"
     ));
@@ -171,7 +175,9 @@ async fn serve_file_content(
 ) -> Result<()> {
     let sequence = request.sequence() as u8;
     let item = request.item() as usize;
-    let local = context.local.lock().unwrap().get(&sequence).cloned();
+    let local = crate::common::lock_or_recover(&context.local, "clipboard.local")
+        .get(&sequence)
+        .cloned();
     context.session.report_phase(format!(
         "clipboard: phone requested file content sequence={sequence} item={item}"
     ));
@@ -203,7 +209,7 @@ async fn serve_history(
     channel: &Channel,
     request: ClipboardHistoryRequest,
 ) -> Result<()> {
-    let all = context.local.lock().unwrap().clone();
+    let all = crate::common::lock_or_recover(&context.local, "clipboard.local").clone();
     let mut items = Vec::new();
     for (sequence, local) in &all {
         if local.timestamp < request.timestamp() {

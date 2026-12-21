@@ -26,6 +26,7 @@ mod imp {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
+        // SAFETY: `wide` is NUL-terminated UTF-16; returned handle is closed on error or in `Drop`.
         unsafe {
             let h = CreateMutexW(core::ptr::null(), 0, wide.as_ptr());
             if h == 0 {
@@ -42,6 +43,7 @@ mod imp {
     impl Drop for InstanceGuard {
         fn drop(&mut self) {
             if self.handle != 0 {
+                // SAFETY: `self.handle` was acquired by `CreateMutexW` and is closed once on drop.
                 unsafe {
                     let _ = CloseHandle(self.handle);
                 }

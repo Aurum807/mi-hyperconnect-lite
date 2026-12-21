@@ -143,7 +143,9 @@ struct SessionInner {
     peer_lan_port: Mutex<Option<u16>>,
     peer_services: Mutex<BTreeMap<String, Vec<u8>>>,
     region: Mutex<String>,
+    #[allow(dead_code)]
     cast: Arc<CastPool>,
+    #[allow(dead_code)]
     extensions: Mutex<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
 }
 
@@ -154,6 +156,7 @@ pub struct Channel {
 }
 #[derive(Default)]
 struct CastPool {
+    #[allow(dead_code)]
     current: tokio::sync::Mutex<Option<Arc<CastShared>>>,
 }
 struct CastShared {
@@ -192,6 +195,7 @@ pub(crate) struct UpgradePhysicalParams {
 }
 
 enum Command {
+    #[allow(dead_code)]
     BeginLinkUpgrade {
         query: Vec<u8>,
         timeout: Duration,
@@ -201,6 +205,7 @@ enum Command {
         full: u32,
         reply: oneshot::Sender<Result<()>>,
     },
+    #[allow(dead_code)]
     CancelActiveLinkUpgrade {
         reply: oneshot::Sender<Result<()>>,
     },

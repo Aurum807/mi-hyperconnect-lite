@@ -48,6 +48,7 @@ mod imp {
         const SM_YVIRTUALSCREEN: i32 = 77;
         const SM_CXVIRTUALSCREEN: i32 = 78;
         const SM_CYVIRTUALSCREEN: i32 = 79;
+        // SAFETY: `GetSystemMetrics` takes plain integer metric indices and has no preconditions.
         let (vx, vy, vw, vh) = unsafe {
             (
                 GetSystemMetrics(SM_XVIRTUALSCREEN) as f32,
@@ -76,6 +77,7 @@ mod imp {
     /// render at native physical pixels instead of being DWM-stretched and blurry.
     pub fn enable_dpi_awareness() {
         const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+        // SAFETY: Win32 DPI awareness APIs take constant sentinel values and are safe at startup.
         unsafe {
             if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 {
                 let _ = SetProcessDPIAware();
@@ -84,6 +86,7 @@ mod imp {
     }
 
     pub fn attach_parent_console() {
+        // SAFETY: `ATTACH_PARENT_PROCESS` (`u32::MAX`) is a documented Win32 constant.
         unsafe {
             let _ = AttachConsole(u32::MAX); // ATTACH_PARENT_PROCESS
         }
@@ -94,6 +97,7 @@ mod imp {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
+        // SAFETY: `wide` is NUL-terminated UTF-16; returned HWND is checked non-zero before use.
         unsafe {
             let hwnd = FindWindowW(core::ptr::null(), wide.as_ptr());
             if hwnd == 0 {
@@ -122,6 +126,7 @@ mod imp {
             let pref: u32 = DWMWCP_ROUND;
             // COLORREF is 0x00BBGGRR for #CBD5E1 (203, 213, 225)
             let border: u32 = 0x00E1D5CB;
+            // SAFETY: `hwnd` comes from live `eframe::Frame`; attribute pointers match `size_of::<u32>()`.
             unsafe {
                 let _ = DwmSetWindowAttribute(
                     hwnd,
@@ -142,6 +147,7 @@ mod imp {
     pub fn begin_drag(frame: &Frame) {
         if let Some(hwnd) = extract_hwnd(frame) {
             let mut pt = Point { x: 0, y: 0 };
+            // SAFETY: `pt` is valid writable memory and `hwnd` belongs to the active `eframe::Frame`.
             unsafe {
                 let _ = GetCursorPos(&mut pt);
                 let _ = ReleaseCapture();

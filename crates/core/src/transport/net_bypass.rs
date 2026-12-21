@@ -46,14 +46,16 @@ mod imp {
         }
         let target_nbo = u32::from_ne_bytes(local_ip.octets());
         let mut size: u32 = 0;
+        // SAFETY: Passing null buffer with mutable `size` queries the required byte count.
         let rc = unsafe { GetIpAddrTable(core::ptr::null_mut(), &mut size, 0) };
         if rc != ERROR_INSUFFICIENT_BUFFER && rc != 0 {
             return None;
         }
-        if size < 4 || size > 4 * 1024 * 1024 {
+        if !(4..=4 * 1024 * 1024).contains(&size) {
             return None;
         }
         let mut buf = vec![0u8; size as usize];
+        // SAFETY: `buf` has length `size` bytes matching the writable pointer passed to Win32.
         let rc = unsafe { GetIpAddrTable(buf.as_mut_ptr(), &mut size, 0) };
         if rc != 0 {
             return None;
@@ -61,8 +63,10 @@ mod imp {
         let count = u32::from_ne_bytes(buf[..4].try_into().ok()?) as usize;
         let row_size = core::mem::size_of::<MibIpAddrRow>();
         let max_rows = (buf.len().saturating_sub(4)) / row_size;
+        // SAFETY: `buf.len() >= 4`, so `add(4)` stays inside the allocation; rows are read unaligned.
         let rows_ptr = unsafe { buf.as_ptr().add(4) as *const MibIpAddrRow };
         for i in 0..count.min(max_rows) {
+            // SAFETY: `i < max_rows` guarantees `rows_ptr.add(i)` fits within `buf`.
             let row = unsafe { core::ptr::read_unaligned(rows_ptr.add(i)) };
             if row.dw_addr == target_nbo && row.dw_index != 0 {
                 return Some(row.dw_index);
@@ -79,6 +83,7 @@ mod imp {
         };
         let nbo = if_index.to_be_bytes();
         let raw = socket.as_raw_socket() as usize;
+        // SAFETY: `raw` is a live Winsock handle owned by `socket`, and `nbo` is a valid 4-byte buffer.
         let rc = unsafe {
             setsockopt(
                 raw,
@@ -102,6 +107,7 @@ mod imp {
     pub fn tune_tcp_stream_buffers(stream: &tokio::net::TcpStream, size_bytes: i32) {
         let raw = stream.as_raw_socket() as usize;
         let v = size_bytes.to_ne_bytes();
+        // SAFETY: `raw` is a live Winsock handle owned by `stream`, and `v` is a valid 4-byte buffer.
         unsafe {
             let _ = setsockopt(raw, SOL_SOCKET, SO_RCVBUF, v.as_ptr(), v.len() as i32);
             let _ = setsockopt(raw, SOL_SOCKET, SO_SNDBUF, v.as_ptr(), v.len() as i32);
@@ -171,8 +177,10 @@ mod imp {
         const IF_OPER_STATUS_OPERATIONAL: u32 = 5;
         const IF_OPER_STATUS_CONNECTED: u32 = 4;
 
+        // SAFETY: `MibIfRow` is a `#[repr(C)]` POD struct of integers and byte/u16 arrays; all zeros is valid.
         let mut row: MibIfRow = unsafe { core::mem::zeroed() };
         row.dw_index = if_index;
+        // SAFETY: `row` is a valid writable `MibIfRow` initialized with `dw_index`.
         let rc = unsafe { GetIfEntry(&mut row) };
         if rc != 0 {
             return false;

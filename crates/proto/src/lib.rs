@@ -58,6 +58,7 @@ pub(crate) fn aes_encrypt(key: &[u8], data: &[u8]) -> Result<Vec<u8>> {
         .map_err(|_| anyhow::anyhow!("invalid AES-256-GCM key length"))?;
     let mut iv = [0u8; 12];
     rand::thread_rng().fill_bytes(&mut iv);
+    #[allow(deprecated)]
     let ct_and_tag = cipher
         .encrypt(Nonce::from_slice(&iv), data)
         .map_err(|_| anyhow::anyhow!("AES-256-GCM encryption failed"))?;

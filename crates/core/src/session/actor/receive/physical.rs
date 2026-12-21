@@ -94,7 +94,9 @@ impl PhysicalActor {
             body,
         };
         self.queue_on(physical_id, &envelope.encode())?;
-        self.upgrade.as_mut().unwrap().introduced = true;
+        if let Some(upgrade) = self.upgrade.as_mut() {
+            upgrade.introduced = true;
+        }
         self.phase(&format!(
             "secondary Physical synced, sending authenticated Introduction full={full} local={local} frame_type={frame_kind} tunnel_port={tunnel_port:?}"
         ));

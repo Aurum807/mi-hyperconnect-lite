@@ -201,10 +201,7 @@ impl Clipboard {
         })
     }
     pub fn subscribe(&self) -> broadcast::Receiver<ClipboardContent> {
-        self.inner
-            .initial
-            .lock()
-            .unwrap()
+        crate::common::lock_or_recover(&self.inner.initial, "clipboard.initial")
             .take()
             .unwrap_or_else(|| self.inner.context.contents.subscribe())
     }
@@ -230,11 +227,22 @@ impl Clipboard {
             self.state() == ClipboardState::Running,
             "UniversalClipboard receiver has ended"
         );
-        // Sequence IDs wrap modulo 127: (previous + 1) % 127.
-        let sequence = self
-            .inner
-            .sequence
-            .update(Ordering::AcqRel, Ordering::Acquire, |n| (n + 1) % 127);
+        // Sequence IDs wrap modulo 127: (previous + 1) % 127 (CAS loop avoids 1.95+ API & deprecation).
+        let sequence = {
+            let mut cur = self.inner.sequence.load(Ordering::Acquire);
+            loop {
+                let next = (cur + 1) % 127;
+                match self.inner.sequence.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break next,
+                    Err(actual) => cur = actual,
+                }
+            }
+        };
         let local = LocalData {
             content: content.clone(),
             timestamp: epoch_ms(),
@@ -255,11 +263,7 @@ impl Clipboard {
             );
         }
         let frame = TopicAdvertisement::encode(&advertisement)?;
-        self.inner
-            .context
-            .local
-            .lock()
-            .unwrap()
+        crate::common::lock_or_recover(&self.inner.context.local, "clipboard.local")
             .insert(sequence, local);
         self.inner.context.generation.fetch_add(1, Ordering::AcqRel);
         self.inner.context.updates.send_replace(());
@@ -280,7 +284,7 @@ impl Clipboard {
         }
         let deactivated = deactivate(&self.inner.context).await;
         self.inner.stop.send_replace(true);
-        let task = self.inner.task.lock().unwrap().take();
+        let task = crate::common::lock_or_recover(&self.inner.task, "clipboard.task").take();
         if let Some(task) = task {
             task.await?;
         }
@@ -339,7 +343,8 @@ async fn run(
             channel = &mut acceptance => {
                 match channel {
                     Ok(channel) => {
-                        context.channels.lock().unwrap().push(channel.clone());
+                        crate::common::lock_or_recover(&context.channels, "clipboard.channels")
+                            .push(channel.clone());
                         let next = context.clone();
                         let stop = stopped.clone();
                         jobs.spawn(async move { serve(&next, channel, stop).await });
@@ -361,7 +366,10 @@ async fn run(
         ));
     }
     context.stop.send_replace(true);
-    let channels = std::mem::take(&mut *context.channels.lock().unwrap());
+    let channels = std::mem::take(&mut *crate::common::lock_or_recover(
+        &context.channels,
+        "clipboard.channels",
+    ));
     for channel in channels {
         let _ = channel.close().await;
     }
@@ -398,15 +406,13 @@ async fn with_channel(
         let _ = channel.close().await;
         return Ok(None);
     }
-    context.channels.lock().unwrap().push(channel.clone());
+    crate::common::lock_or_recover(&context.channels, "clipboard.channels")
+        .push(channel.clone());
     Ok(Some(channel))
 }
 async fn release(context: &ContextData, channel: &Channel) {
     let _ = channel.close().await;
-    context
-        .channels
-        .lock()
-        .unwrap()
+    crate::common::lock_or_recover(&context.channels, "clipboard.channels")
         .retain(|value| value.id() != channel.id());
 }
 

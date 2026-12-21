@@ -88,10 +88,25 @@ pub struct DaemonHandle {
     pub is_remote_ipc: bool,
 }
 
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
-impl Drop for AbortOnDrop {
+struct SupervisedTask {
+    worker: tokio::task::AbortHandle,
+    monitor: tokio::task::JoinHandle<()>,
+}
+
+impl SupervisedTask {
+    fn is_finished(&self) -> bool {
+        self.worker.is_finished() || self.monitor.is_finished()
+    }
+
+    fn abort(&self) {
+        self.worker.abort();
+        self.monitor.abort();
+    }
+}
+
+impl Drop for SupervisedTask {
     fn drop(&mut self) {
-        self.0.abort();
+        self.abort();
     }
 }
 
@@ -99,8 +114,8 @@ struct ConnectedPeer {
     endpoint: DeviceEndpoint,
     session: Session,
     events: tokio::sync::broadcast::Receiver<SessionEvent>,
-    receive_task: tokio::task::JoinHandle<()>,
-    clipboard_task: tokio::task::JoinHandle<()>,
+    receive_task: SupervisedTask,
+    clipboard_task: SupervisedTask,
 }
 
 impl ConnectedPeer {
@@ -137,8 +152,27 @@ fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Spawns an async task whose panic or abnormal abort is logged instead of silently dropped.
+/// Dropping or aborting the returned `SupervisedTask` stops both the worker and monitor cleanly.
+fn spawn_supervised<F>(name: &'static str, fut: F) -> SupervisedTask
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let inner = tokio::spawn(fut);
+    let worker = inner.abort_handle();
+    let monitor = tokio::spawn(async move {
+        if let Err(err) = inner.await
+            && !err.is_cancelled()
+        {
+            tracing::error!("supervised task `{name}` exited abnormally: {err}");
+        }
+    });
+    SupervisedTask { worker, monitor }
+}
+
 pub fn spawn_daemon_with_sink<F>(
     initial_config: AppConfig,
+    run_startup_cleanup: bool,
     on_event: F,
     repaint: Option<(egui::Context, Arc<AtomicBool>)>,
 ) -> DaemonHandle
@@ -177,6 +211,26 @@ where
                 let cache_dir = paths::data_dir().join("clipboard-cache");
                 prune_clipboard_cache(&cache_dir);
 
+                // Destructive startup cleanup MUST only run from the primary daemon instance
+                // (after `single_instance::acquire_daemon()` succeeded).
+                if run_startup_cleanup {
+                    let emit_cleanup = emit.clone();
+                    let receive_dir_cleanup = initial_config.receive_dir.clone();
+                    tokio::task::spawn_blocking(move || {
+                        mi_core::transport::p2p_win::cleanup_stale_p2p_state();
+                        mi_core::mishare::cleanup_stale_partial_files(
+                            &receive_dir_cleanup,
+                            Duration::from_secs(3600),
+                        );
+                        if let Some(legacy_dir) = paths::legacy_v1_data_dir() {
+                            emit_cleanup(DaemonEvent::Log(format!(
+                                "检测到旧版 v1.x 数据目录（{}）：v2.x 使用独立目录，不会自动迁移；如不再使用可手动删除。开机自启项同名 MiHyperConnectLite 会自动指向当前版本。",
+                                legacy_dir.display()
+                            )));
+                        }
+                    });
+                }
+
                 let cfg = Arc::new(Mutex::new(initial_config));
                 let store = AccountStore::default_store();
                 let mut active_account: Option<(AccountRecord, Account)> = None;
@@ -188,11 +242,10 @@ where
                 let mut service_running = false;
 
                 let cb_state = SharedClipboardState::new(cache_dir);
-                let _cb_watcher = AbortOnDrop(spawn_central_clipboard_watcher(
-                    cb_state.clone(),
-                    cfg.clone(),
-                    emit.clone(),
-                ));
+                let mut cb_watcher = spawn_supervised(
+                    "central-clipboard-watcher",
+                    central_clipboard_watcher_loop(cb_state.clone(), cfg.clone(), emit.clone()),
+                );
 
                 let (connect_done_tx, mut connect_done_rx) =
                     tmpsc::channel::<(PeerKey, DeviceEndpoint, Result<Session, String>)>(16);
@@ -220,10 +273,13 @@ where
                             if let Ok(profile) =
                                 fetch_user_profile(&uid, &paths::icons_cache_dir()).await
                             {
-                                let _ = store_bg.update_profile(
-                                    &rid,
-                                    profile.nickname.clone(),
-                                    profile.avatar_path.clone(),
+                                mi_core::warn_on_err!(
+                                    store_bg.update_profile(
+                                        &rid,
+                                        profile.nickname.clone(),
+                                        profile.avatar_path.clone(),
+                                    ),
+                                    "更新本机账号资料失败"
                                 );
                                 if let Ok(Some(updated)) = store_bg.get(&rid) {
                                     emit_bg(DaemonEvent::AccountUpdated(Some(updated)));
@@ -259,8 +315,10 @@ where
                             emit_fn(DaemonEvent::SessionState(
                                 "后台服务运行中，正在监听附近设备…".into(),
                             ));
-                        } else if pool.len() == 1 {
-                            let ep = &pool.values().next().unwrap().endpoint;
+                        } else if let Some(first) = pool.values().next()
+                            && pool.len() == 1
+                        {
+                            let ep = &first.endpoint;
                             emit_fn(DaemonEvent::SessionState(format!(
                                 "已连接：{} ({})",
                                 ep.name, ep.ip
@@ -358,6 +416,13 @@ where
                             if let SessionEvent::Disconnected(reason) = ev {
                                 disconnected = Some(reason);
                             }
+                        }
+                        if disconnected.is_none() && peer.receive_task.is_finished() {
+                            tracing::warn!(
+                                "receive worker exited unexpectedly for {} ({}:{})",
+                                peer.endpoint.name, key.0, key.1
+                            );
+                            disconnected = Some("receive worker exited".into());
                         }
                         if disconnected.is_none() && peer.session.is_closed() {
                             disconnected = Some("session closed".into());
@@ -553,6 +618,18 @@ where
                             }
                         }
                         _ = net_check_tick.tick() => {
+                            if cb_watcher.is_finished() {
+                                tracing::error!("central clipboard watcher exited unexpectedly; restarting");
+                                emit(DaemonEvent::Log("剪贴板监听任务异常退出，已自动重启。".into()));
+                                cb_watcher = spawn_supervised(
+                                    "central-clipboard-watcher",
+                                    central_clipboard_watcher_loop(
+                                        cb_state.clone(),
+                                        cfg.clone(),
+                                        emit.clone(),
+                                    ),
+                                );
+                            }
                             let changed = mdns_watcher.sync_interfaces(false);
                             if !changed && service_running && devices_by_instance.is_empty() {
                                 static EMPTY_COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -606,7 +683,10 @@ where
                                                 match store_q.complete_login(&staging, &creds, DeviceProfile::Pc).await {
                                                     Ok((mut rec, acc)) => {
                                                         if let Ok(profile) = fetch_user_profile(&rec.user_id, &paths::icons_cache_dir()).await {
-                                                            let _ = store_q.update_profile(&rec.id, profile.nickname.clone(), profile.avatar_path.clone());
+                                                            mi_core::warn_on_err!(
+                                                                store_q.update_profile(&rec.id, profile.nickname.clone(), profile.avatar_path.clone()),
+                                                                "保存扫码账号资料失败"
+                                                            );
                                                             if !profile.nickname.is_empty() {
                                                                 rec.label = profile.nickname;
                                                             }
@@ -640,7 +720,7 @@ where
                                     lock_unpoisoned(&cb_state.peers).clear();
                                     connecting.clear();
                                     if let Some((rec, _)) = active_account.take() {
-                                        let _ = store.remove(&rec.id);
+                                        mi_core::warn_on_err!(store.remove(&rec.id), "删除本机账号凭证失败");
                                     }
                                     emit(DaemonEvent::AccountUpdated(None));
                                     emit(DaemonEvent::ConnectedPeersUpdated(Vec::new()));
@@ -825,12 +905,18 @@ where
                                         (a, s)
                                     };
                                     tokio::task::spawn_blocking(move || {
-                                        let _ = new_cfg.save();
+                                        mi_core::warn_on_err!(new_cfg.save(), "保存配置失败");
                                         if autostart_changed {
-                                            let _ = crate::autostart::set_enabled(new_cfg.auto_start);
+                                            mi_core::warn_on_err!(
+                                                crate::autostart::set_enabled(new_cfg.auto_start),
+                                                "更新开机自启设置失败"
+                                            );
                                         }
                                         if shell_changed {
-                                            let _ = crate::shell_menu::set_enabled(new_cfg.show_shell_menu);
+                                            mi_core::warn_on_err!(
+                                                crate::shell_menu::set_enabled(new_cfg.show_shell_menu),
+                                                "更新右键菜单设置失败"
+                                            );
                                         }
                                     });
                                     emit(DaemonEvent::Log("设置已保存并实时生效。".into()));
@@ -846,7 +932,7 @@ where
                                         g.clone()
                                     };
                                     tokio::task::spawn_blocking(move || {
-                                        let _ = snapshot_cfg.save();
+                                        mi_core::warn_on_err!(snapshot_cfg.save(), "保存窗口位置失败");
                                     });
                                 }
                                 DaemonCommand::StartService => {
@@ -933,7 +1019,7 @@ fn spawn_peer_workers<F>(
     cfg: Arc<Mutex<AppConfig>>,
     cb_state: SharedClipboardState,
     emit: F,
-) -> (tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>)
+) -> (SupervisedTask, SupervisedTask)
 where
     F: Fn(DaemonEvent) + Send + Sync + Clone + 'static,
 {
@@ -943,14 +1029,18 @@ where
     let cfg_r = cfg.clone();
     let emit_r = emit.clone();
     let peer_r = peer_label.clone();
-    let receive_task = tokio::spawn(async move {
+    let receive_task = spawn_supervised("mishare-receive", async move {
         let dir_label = format!("来自 {peer_r}");
         loop {
             if sess_r.is_closed() {
                 break;
             }
             let dest = lock_unpoisoned(&cfg_r).receive_dir.clone();
-            let _ = std::fs::create_dir_all(&dest);
+            mi_core::warn_on_err!(
+                std::fs::create_dir_all(&dest),
+                "创建接收目录 {} 失败",
+                dest.display()
+            );
             let task = mishare.receive_files_with_mode(dest.clone(), true);
             let mut events = task.subscribe();
             let mut session_ended = false;
@@ -985,7 +1075,11 @@ where
                 }
                 if let TransferEvent::Complete(_) = ev {
                     if lock_unpoisoned(&cfg_r).auto_open_folder_on_receive {
-                        let _ = open::that(&dest);
+                        mi_core::warn_on_err!(
+                            open::that(&dest),
+                            "打开接收目录 {} 失败",
+                            dest.display()
+                        );
                     }
                     break;
                 }
@@ -1002,7 +1096,7 @@ where
 
     // 2. Per-device UniversalClipboard inbound listener (registers into shared pool for outbound broadcast).
     let sess_cb = session.clone();
-    let cb_task = tokio::spawn(async move {
+    let cb_task = spawn_supervised("clipboard-peer", async move {
         let Ok(cb) = Clipboard::open_with_cache(&sess_cb, &cb_state.cache_dir).await else {
             emit(DaemonEvent::Log(format!(
                 "剪贴板通道未就绪 ({peer_label})，请确认对端已开启跨设备剪贴板。"
@@ -1030,8 +1124,9 @@ where
                 }
                 let (preview, meta) = clip_text_preview(&text);
                 if let Ok(mut sys_cb) = arboard::Clipboard::new() {
-                    let _ = sys_cb.set_text(text.clone());
+                    mi_core::warn_on_err!(sys_cb.set_text(text.clone()), "写入系统文本剪贴板失败");
                 }
+                // SAFETY: `GetClipboardSequenceNumber` takes no arguments and returns a monotonic u32.
                 #[cfg(windows)]
                 cb_state
                     .last_seq
@@ -1075,8 +1170,9 @@ where
                     bytes: std::borrow::Cow::Owned(raw),
                 };
                 if let Ok(mut sys_cb) = arboard::Clipboard::new() {
-                    let _ = sys_cb.set_image(data);
+                    mi_core::warn_on_err!(sys_cb.set_image(data), "写入系统图片剪贴板失败");
                 }
+                // SAFETY: `GetClipboardSequenceNumber` takes no arguments and returns a monotonic u32.
                 #[cfg(windows)]
                 cb_state
                     .last_seq
@@ -1140,23 +1236,21 @@ where
 }
 
 /// Single centralized OS clipboard watcher broadcasting changes to every connected peer.
-fn spawn_central_clipboard_watcher<F>(
+async fn central_clipboard_watcher_loop<F>(
     cb_state: SharedClipboardState,
     cfg: Arc<Mutex<AppConfig>>,
     emit: F,
-) -> tokio::task::JoinHandle<()>
-where
+) where
     F: Fn(DaemonEvent) + Send + Sync + Clone + 'static,
 {
-    tokio::spawn(async move {
-        #[cfg(windows)]
-        let poll_ms = 600;
-        #[cfg(not(windows))]
-        let poll_ms = 1400;
+    #[cfg(windows)]
+    let poll_ms = 600;
+    #[cfg(not(windows))]
+    let poll_ms = 1400;
 
-        let mut poll = tokio::time::interval(Duration::from_millis(poll_ms));
-        let mut cached_cb: Option<arboard::Clipboard> = None;
-        loop {
+    let mut poll = tokio::time::interval(Duration::from_millis(poll_ms));
+    let mut cached_cb: Option<arboard::Clipboard> = None;
+    loop {
             poll.tick().await;
             if !lock_unpoisoned(&cfg).clipboard_sync_enabled {
                 continue;
@@ -1170,6 +1264,7 @@ where
             }
             #[cfg(windows)]
             {
+                // SAFETY: `GetClipboardSequenceNumber` takes no arguments and returns a monotonic u32.
                 let seq = unsafe { GetClipboardSequenceNumber() };
                 if seq != 0 && seq == cb_state.last_seq.load(Ordering::Acquire) {
                     continue;
@@ -1274,7 +1369,6 @@ where
                 }
             }
         }
-    })
 }
 
 fn map_transfer_event(direction: &str, ev: &TransferEvent, show_popup: bool) -> TransferSnapshot {
@@ -1453,7 +1547,7 @@ fn prune_clipboard_cache(dir: &Path) {
     let cutoff = std::time::SystemTime::now()
         .checked_sub(Duration::from_secs(24 * 3600))
         .unwrap_or(std::time::UNIX_EPOCH);
-    files.sort_by(|a, b| b.2.cmp(&a.2));
+    files.sort_by_key(|a| std::cmp::Reverse(a.2));
     let mut total_bytes: u64 = 0;
     for (idx, (path, size, mtime)) in files.into_iter().enumerate() {
         if idx >= 20 || total_bytes + size > 32 * 1024 * 1024 || mtime < cutoff {

@@ -16,7 +16,11 @@ pub fn set_enabled(enabled: bool) -> Result<()> {
                 use std::os::windows::process::CommandExt;
                 c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
             }
-            let _ = c.output()?;
+            let out = c.output()?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                anyhow::bail!("reg add autostart failed ({}): {}", out.status, stderr.trim());
+            }
         } else {
             let mut c = Command::new("reg");
             c.args(["delete", key, "/v", name, "/f"]);
@@ -24,7 +28,15 @@ pub fn set_enabled(enabled: bool) -> Result<()> {
                 use std::os::windows::process::CommandExt;
                 c.creation_flags(0x0800_0000);
             }
-            let _ = c.output()?;
+            let out = c.output()?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                tracing::debug!(
+                    "reg delete autostart exited {} (may already be absent): {}",
+                    out.status,
+                    stderr.trim()
+                );
+            }
         }
         Ok(())
     }

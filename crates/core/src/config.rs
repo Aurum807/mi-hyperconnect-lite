@@ -105,10 +105,12 @@ mod tests {
 
     #[test]
     fn tray_open_mode_roundtrips_snake_case() {
-        let mut cfg = AppConfig::default();
-        cfg.tray_open_mode = TrayOpenMode::RightClick;
-        cfg.settings_window_pos = Some([120.5, 80.0]);
-        cfg.send_window_pos = Some([300.0, 210.25]);
+        let cfg = AppConfig {
+            tray_open_mode: TrayOpenMode::RightClick,
+            settings_window_pos: Some([120.5, 80.0]),
+            send_window_pos: Some([300.0, 210.25]),
+            ..Default::default()
+        };
         let json = serde_json::to_string(&cfg).unwrap();
         assert!(json.contains("\"right_click\""));
         let decoded: AppConfig = serde_json::from_str(&json).unwrap();

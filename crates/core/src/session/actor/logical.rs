@@ -414,7 +414,8 @@ impl PhysicalActor {
                 id.len() >= 8 && id.is_ascii(),
                 "phone Networking DeviceInfo.f3 is not a valid public device ID"
             );
-            *self.session.inner.peer_short.lock().unwrap() = id[..8].to_owned();
+            *crate::common::lock_or_recover(&self.session.inner.peer_short, "session.peer_short") =
+                id[..8].to_owned();
         }
         let region = device.region().to_owned();
         let services_map: std::collections::BTreeMap<String, Vec<u8>> =
@@ -445,14 +446,18 @@ impl PhysicalActor {
         let lan_port = device.lan_port_u16();
         let wifi_ssid = device.wifi_ssid_str();
         if let Some(port) = lan_port {
-            *self.session.inner.peer_lan_port.lock().unwrap() = Some(port);
+            *crate::common::lock_or_recover(
+                &self.session.inner.peer_lan_port,
+                "session.peer_lan_port",
+            ) = Some(port);
         }
         if let (Some(ip), Some(port)) = (lan_ip, lan_port) {
-            *self.session.inner.peer_lan.lock().unwrap() = Some(crate::session::PeerLanInfo {
-                ip,
-                port,
-                ssid: wifi_ssid.clone(),
-            });
+            *crate::common::lock_or_recover(&self.session.inner.peer_lan, "session.peer_lan") =
+                Some(crate::session::PeerLanInfo {
+                    ip,
+                    port,
+                    ssid: wifi_ssid.clone(),
+                });
             tracing::info!(
                 target: "session",
                 "[session] session={} peer LAN info from Networking: ip={ip} port={port} ssid={wifi_ssid:?}",
@@ -467,12 +472,14 @@ impl PhysicalActor {
         }
         let learn_region = self.session.inner.options.build_region.is_none()
             && !region.is_empty()
-            && *self.session.inner.region.lock().unwrap() != region;
+            && *crate::common::lock_or_recover(&self.session.inner.region, "session.region")
+                != region;
         if learn_region {
             let mut own = self.own_device.clone();
             own.region = Some(region.clone());
             self.replace_own_device(own);
-            *self.session.inner.region.lock().unwrap() = region.clone();
+            *crate::common::lock_or_recover(&self.session.inner.region, "session.region") =
+                region.clone();
             self.phase(&format!(
                 "Networking: adopting protocol region {region} from authenticated phone"
             ));

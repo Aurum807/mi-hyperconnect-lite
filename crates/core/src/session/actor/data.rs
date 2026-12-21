@@ -98,7 +98,9 @@ impl PhysicalActor {
             );
             return Ok(());
         };
-        let mut c = self.connections.remove(&full).unwrap();
+        let Some(mut c) = self.connections.remove(&full) else {
+            return Ok(());
+        };
         let result = self.dispatch_data(&mut c, full, physical_id, &clear).await;
         self.connections.insert(full, c);
         result

@@ -198,8 +198,10 @@ impl MiApp {
                 }
                 Err(e) => {
                     tracing::warn!("IPC unavailable, falling back to in-process daemon: {e:#}");
+                    // Non-primary fallback: skip destructive P2P/partial startup cleanup.
                     let h = crate::daemon::spawn_daemon_with_sink(
                         config.clone(),
+                        false,
                         |_| {},
                         Some((cc.egui_ctx.clone(), window_visible.clone())),
                     );
@@ -1743,7 +1745,7 @@ impl MiApp {
             };
             let cell_w = (scroll_inner_w / cols as f32).min(126.0);
             let row_h = 104.0_f32;
-            let rows = (devices.len() + cols - 1) / cols;
+            let rows = devices.len().div_ceil(cols);
             let grid_h = rows as f32 * row_h;
             let top_pad = if rows == 1 {
                 ((orb_area.height() - grid_h) * 0.5).max(4.0)
@@ -2484,6 +2486,7 @@ fn paint_preset_button(
     resp
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_button_body(
     ui: &mut egui::Ui,
     rect: Rect,

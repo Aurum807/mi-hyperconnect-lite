@@ -73,6 +73,85 @@ mod imp {
     const WLAN_INTERFACE_STATE_CONNECTED: u32 = 1;
     const WLAN_CONNECTION_MODE_PROFILE: u32 = 0;
     const DOT11_BSS_TYPE_INFRASTRUCTURE: u32 = 1;
+    const P2P_PROFILE_PREFIX: &str = "MiHC-P2P-";
+    const TEMP_XML_PREFIX: &str = "mi-p2p-";
+    const TEMP_XML_MAX_AGE: Duration = Duration::from_secs(300);
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct P2pRestoreState {
+        profile_name: String,
+        prev_profile_name: Option<String>,
+        iface: String,
+        #[serde(default)]
+        owner_pid: u32,
+    }
+
+    pub(super) fn should_skip_restore_cleanup(
+        owner_pid: Option<u32>,
+        self_pid: u32,
+        is_alive: impl Fn(u32) -> bool,
+    ) -> bool {
+        matches!(owner_pid, Some(pid) if pid != 0 && pid != self_pid && is_alive(pid))
+    }
+
+    pub(super) fn is_process_alive(pid: u32) -> bool {
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const STILL_ACTIVE: u32 = 259;
+        const ERROR_ACCESS_DENIED: u32 = 5;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> isize;
+            fn GetExitCodeProcess(process: isize, exit_code: *mut u32) -> i32;
+            fn GetLastError() -> u32;
+            fn CloseHandle(h_object: isize) -> i32;
+        }
+
+        if pid == 0 {
+            return false;
+        }
+        // SAFETY: `OpenProcess` takes plain scalars; any returned handle is closed below.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle == 0 {
+            // Conservatively treat access-denied PIDs as alive to avoid interrupting another process.
+            // SAFETY: `GetLastError` reads the calling thread's error slot with no preconditions.
+            return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+        }
+        let mut exit_code: u32 = 0;
+        // SAFETY: `handle` is open and `exit_code` points to valid writable stack storage.
+        let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+        // SAFETY: `handle` was acquired above and is closed once.
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        ok != 0 && exit_code == STILL_ACTIVE
+    }
+
+    fn restore_state_path() -> PathBuf {
+        crate::paths::data_dir().join("p2p_restore.json")
+    }
+
+    fn p2p_profile_name(ssid: &str) -> String {
+        format!("{P2P_PROFILE_PREFIX}{ssid}")
+    }
+
+    fn save_restore_state(state: &P2pRestoreState) {
+        if let Ok(json) = serde_json::to_vec(state) {
+            crate::warn_on_err!(
+                write_private_file_sync(&restore_state_path(), &json),
+                "[p2p] save restore state failed"
+            );
+        }
+    }
+
+    fn clear_restore_state() {
+        let path = restore_state_path();
+        if path.exists()
+            && let Err(err) = std::fs::remove_file(&path)
+        {
+            tracing::debug!("[p2p] remove restore state {}: {err}", path.display());
+        }
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -101,6 +180,21 @@ mod imp {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
+    struct WlanProfileInfo {
+        profile_name: [u16; 256],
+        flags: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct WlanProfileInfoList {
+        num_items: u32,
+        index: u32,
+        items: [WlanProfileInfo; 1],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
     struct WlanConnectionParameters {
         mode: u32,
         profile: *const u16,
@@ -123,6 +217,12 @@ mod imp {
             client_handle: isize,
             reserved: *mut core::ffi::c_void,
             interface_list: *mut *mut WlanInterfaceInfoList,
+        ) -> u32;
+        fn WlanGetProfileList(
+            client_handle: isize,
+            interface_guid: *const Guid,
+            reserved: *mut core::ffi::c_void,
+            profile_list: *mut *mut WlanProfileInfoList,
         ) -> u32;
         fn WlanFreeMemory(memory: *mut core::ffi::c_void);
         fn WlanSetProfile(
@@ -185,18 +285,23 @@ mod imp {
         fn open_primary() -> Option<Self> {
             let mut negotiated = 0u32;
             let mut handle = 0isize;
+            // SAFETY: Out-pointers reference valid writable locals; `reserved` is null per Win32 spec.
             let rc = unsafe { WlanOpenHandle(2, core::ptr::null_mut(), &mut negotiated, &mut handle) };
             if rc != 0 || handle == 0 {
                 return None;
             }
             let mut list_ptr: *mut WlanInterfaceInfoList = core::ptr::null_mut();
+            // SAFETY: `handle` is live from `WlanOpenHandle`; `list_ptr` receives a wlanapi buffer.
             let rc = unsafe { WlanEnumInterfaces(handle, core::ptr::null_mut(), &mut list_ptr) };
             if rc != 0 || list_ptr.is_null() {
+                // SAFETY: `handle` is owned by this function on error return.
                 unsafe {
                     let _ = WlanCloseHandle(handle, core::ptr::null_mut());
                 }
                 return None;
             }
+            // SAFETY: `WlanEnumInterfaces` returned success with non-null `list_ptr` containing
+            // `num_items` contiguous `WlanInterfaceInfo` entries; freed via `WlanFreeMemory` below.
             let guid = unsafe {
                 let count = (*list_ptr).num_items as usize;
                 let base = (*list_ptr).items.as_ptr();
@@ -215,6 +320,7 @@ mod imp {
                 chosen
             };
             let Some(guid) = guid else {
+                // SAFETY: `handle` is owned by this function on error return.
                 unsafe {
                     let _ = WlanCloseHandle(handle, core::ptr::null_mut());
                 }
@@ -223,10 +329,43 @@ mod imp {
             Some(Self { handle, guid })
         }
 
+        fn list_profiles(&self) -> Vec<String> {
+            let mut list_ptr: *mut WlanProfileInfoList = core::ptr::null_mut();
+            // SAFETY: `self.handle` and `self.guid` are valid; `list_ptr` receives a wlanapi buffer.
+            let rc = unsafe {
+                WlanGetProfileList(
+                    self.handle,
+                    &self.guid,
+                    core::ptr::null_mut(),
+                    &mut list_ptr,
+                )
+            };
+            if rc != 0 || list_ptr.is_null() {
+                return Vec::new();
+            }
+            // SAFETY: `list_ptr` holds `num_items` contiguous `WlanProfileInfo` structs and is
+            // released via `WlanFreeMemory` before returning.
+            unsafe {
+                let count = (*list_ptr).num_items as usize;
+                let base = (*list_ptr).items.as_ptr();
+                let mut names = Vec::with_capacity(count);
+                for idx in 0..count {
+                    let item = &*base.add(idx);
+                    let name = utf16_z_to_string(&item.profile_name);
+                    if !name.is_empty() {
+                        names.push(name);
+                    }
+                }
+                WlanFreeMemory(list_ptr.cast());
+                names
+            }
+        }
+
         fn current_profile_name(&self) -> Option<String> {
             let mut size = 0u32;
             let mut data: *mut u8 = core::ptr::null_mut();
             let mut vtype = 0u32;
+            // SAFETY: Valid handle, guid pointer, and writable out-parameters.
             let rc = unsafe {
                 WlanQueryInterface(
                     self.handle,
@@ -240,28 +379,36 @@ mod imp {
             };
             if rc != 0 || data.is_null() || (size as usize) < 8 + 512 {
                 if !data.is_null() {
+                    // SAFETY: `data` was allocated by `WlanQueryInterface`.
                     unsafe { WlanFreeMemory(data.cast()) };
                 }
                 return None;
             }
-            let name = unsafe {
-                let is_state = u32::from_ne_bytes(*(data as *const [u8; 4]));
+            // SAFETY: Checked `size >= 8 + 512`; `WLAN_CONNECTION_ATTRIBUTES` begins with
+            // `WLAN_INTERFACE_STATE` (u32 at offset 0) and `strProfileName[256]` (u16 at offset 8).
+            unsafe {
+                let is_state = core::ptr::read_unaligned(data.cast::<u32>());
                 let out = if is_state == WLAN_INTERFACE_STATE_CONNECTED {
-                    let slice = core::slice::from_raw_parts(data.add(8) as *const u16, 256);
-                    let s = utf16_z_to_string(slice);
+                    let mut buf = [0u16; 256];
+                    core::ptr::copy_nonoverlapping(
+                        data.add(8),
+                        buf.as_mut_ptr().cast::<u8>(),
+                        buf.len() * 2,
+                    );
+                    let s = utf16_z_to_string(&buf);
                     (!s.is_empty()).then_some(s)
                 } else {
                     None
                 };
                 WlanFreeMemory(data.cast());
                 out
-            };
-            name
+            }
         }
 
         fn set_profile(&self, xml: &str) -> std::result::Result<(), (u32, u32)> {
             let wxml = wide(xml);
             let mut reason = 0u32;
+            // SAFETY: `wxml` is NUL-terminated UTF-16 and lives across the call; `reason` is writable.
             let rc = unsafe {
                 WlanSetProfile(
                     self.handle,
@@ -287,30 +434,32 @@ mod imp {
                 bss_type: DOT11_BSS_TYPE_INFRASTRUCTURE,
                 flags: 0,
             };
+            // SAFETY: `params` and the referenced `wname` live for the duration of `WlanConnect`.
             unsafe { WlanConnect(self.handle, &self.guid, &params, core::ptr::null_mut()) }
         }
 
-        fn disconnect(&self) {
-            unsafe {
-                let _ = WlanDisconnect(self.handle, &self.guid, core::ptr::null_mut());
-            }
+        fn disconnect(&self) -> u32 {
+            // SAFETY: `self.handle` and `self.guid` remain valid while `&self` is borrowed.
+            unsafe { WlanDisconnect(self.handle, &self.guid, core::ptr::null_mut()) }
         }
 
-        fn delete_profile(&self, name: &str) {
+        fn delete_profile(&self, name: &str) -> u32 {
             let wname = wide(name);
+            // SAFETY: `wname` is NUL-terminated UTF-16 and lives across the call.
             unsafe {
-                let _ = WlanDeleteProfile(
+                WlanDeleteProfile(
                     self.handle,
                     &self.guid,
                     wname.as_ptr(),
                     core::ptr::null_mut(),
-                );
+                )
             }
         }
     }
 
     impl Drop for WlanSession {
         fn drop(&mut self) {
+            // SAFETY: `self.handle` was returned by `WlanOpenHandle` and is closed exactly once.
             unsafe {
                 let _ = WlanCloseHandle(self.handle, core::ptr::null_mut());
             }
@@ -322,6 +471,8 @@ mod imp {
         assert_eq!(core::mem::size_of::<Guid>(), 16);
         assert_eq!(core::mem::size_of::<WlanInterfaceInfo>(), 532);
         assert_eq!(core::mem::size_of::<WlanInterfaceInfoList>(), 540);
+        assert_eq!(core::mem::size_of::<WlanProfileInfo>(), 516);
+        assert_eq!(core::mem::size_of::<WlanProfileInfoList>(), 524);
         assert_eq!(core::mem::size_of::<WlanConnectionParameters>(), 40);
     }
 
@@ -375,14 +526,14 @@ mod imp {
                 }
             } else if (key == "ssid") && !val.is_empty() && connected && ssid.is_none() {
                 ssid = Some(val.to_string());
-            } else if key == "hardware" || key == "硬件" {
-                if val.eq_ignore_ascii_case("off") || val == "关" {
-                    radio_hw_off = true;
-                }
-            } else if key == "software" || key == "软件" {
-                if val.eq_ignore_ascii_case("off") || val == "关" {
-                    radio_sw_off = true;
-                }
+            } else if (key == "hardware" || key == "硬件")
+                && (val.eq_ignore_ascii_case("off") || val == "关")
+            {
+                radio_hw_off = true;
+            } else if (key == "software" || key == "软件")
+                && (val.eq_ignore_ascii_case("off") || val == "关")
+            {
+                radio_sw_off = true;
             }
         }
 
@@ -409,14 +560,15 @@ mod imp {
             .replace('\'', "&apos;")
     }
 
-    fn build_wpa2_profile_xml(ssid: &str, password: &str) -> String {
+    pub(super) fn build_wpa2_profile_xml(profile_name: &str, ssid: &str, password: &str) -> String {
+        let escaped_profile = xml_escape(profile_name);
         let escaped_ssid = xml_escape(ssid);
         let escaped_pw = xml_escape(password);
         let hex_ssid = hex::encode_upper(ssid.as_bytes());
         format!(
             r#"<?xml version="1.0"?>
 <WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">
-  <name>{escaped_ssid}</name>
+  <name>{escaped_profile}</name>
   <SSIDConfig>
     <SSID>
       <hex>{hex_ssid}</hex>
@@ -444,9 +596,93 @@ mod imp {
         )
     }
 
+    /// Removes leftover `mi-p2p-*.xml` temp files (older than 5 min) and any orphaned
+    /// `MiHC-P2P-*` WLAN profiles left behind after a crash or forced termination, restoring
+    /// the prior profile only when disconnected or still attached to a `MiHC-P2P-*` profile.
+    ///
+    /// Must only run from the primary daemon instance (after `single_instance::acquire_daemon()`).
+    /// Also skips destructive cleanup if `p2p_restore.json` records a different still-live PID.
+    pub fn cleanup_stale_p2p_state() {
+        let now = std::time::SystemTime::now();
+        if let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if name_str.starts_with(TEMP_XML_PREFIX) && name_str.ends_with(".xml") {
+                    let path = entry.path();
+                    let age = std::fs::metadata(&path)
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| now.duration_since(t).ok())
+                        .unwrap_or_default();
+                    if age < TEMP_XML_MAX_AGE {
+                        continue;
+                    }
+                    match std::fs::remove_file(&path) {
+                        Ok(()) => tracing::info!("[p2p] removed stale temp XML: {}", path.display()),
+                        Err(err) => tracing::warn!(
+                            "[p2p] failed to remove stale temp XML {}: {err}",
+                            path.display()
+                        ),
+                    }
+                }
+            }
+        }
+
+        let restore = std::fs::read(restore_state_path())
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<P2pRestoreState>(&bytes).ok());
+        if should_skip_restore_cleanup(
+            restore.as_ref().map(|r| r.owner_pid),
+            std::process::id(),
+            is_process_alive,
+        ) {
+            tracing::warn!(
+                "[p2p] skipping stale P2P cleanup because owner PID {:?} is still alive",
+                restore.as_ref().map(|r| r.owner_pid)
+            );
+            return;
+        }
+        clear_restore_state();
+
+        let Some(wlan) = WlanSession::open_primary() else {
+            return;
+        };
+        let current = wlan.current_profile_name();
+        let on_stale_p2p = current
+            .as_deref()
+            .is_some_and(|name| name.starts_with(P2P_PROFILE_PREFIX));
+        if on_stale_p2p {
+            let rc = wlan.disconnect();
+            tracing::info!("[p2p] disconnected from stale P2P profile {current:?} (rc={rc})");
+        }
+        let mut removed = 0usize;
+        for name in wlan.list_profiles() {
+            if name.starts_with(P2P_PROFILE_PREFIX) {
+                let rc = wlan.delete_profile(&name);
+                if rc == 0 {
+                    removed += 1;
+                    tracing::info!("[p2p] deleted stale P2P WLAN profile: {name}");
+                } else {
+                    tracing::warn!("[p2p] failed to delete stale profile {name} (rc={rc})");
+                }
+            }
+        }
+        if (current.is_none() || on_stale_p2p)
+            && let Some(prev) = restore
+                .and_then(|r| r.prev_profile_name)
+                .filter(|s| !s.starts_with(P2P_PROFILE_PREFIX))
+        {
+            let rc = wlan.connect_profile(&prev);
+            tracing::info!("[p2p] restored previous WLAN profile after crash recovery: {prev} (rc={rc})");
+        } else if removed > 0 {
+            tracing::info!("[p2p] startup cleanup removed {removed} stale P2P WLAN profile(s)");
+        }
+    }
+
     struct P2pProfileGuard {
         iface: String,
-        temp_ssid: String,
+        profile_name: String,
         prev_ssid: Option<String>,
         cleaned: bool,
     }
@@ -458,51 +694,71 @@ mod imp {
             }
             self.cleaned = true;
             if let Some(wlan) = WlanSession::open_primary() {
-                wlan.disconnect();
-                wlan.delete_profile(&self.temp_ssid);
+                let d_rc = wlan.disconnect();
+                let del_rc = wlan.delete_profile(&self.profile_name);
+                if d_rc != 0 {
+                    tracing::debug!("[p2p] WlanDisconnect rc={d_rc}");
+                }
+                if del_rc != 0 {
+                    tracing::debug!("[p2p] WlanDeleteProfile({}) rc={del_rc}", self.profile_name);
+                }
                 if let Some(ref prev) = self.prev_ssid {
                     tracing::info!(
-                        "[p2p] restoring previous WLAN profile on interface={} (ssid={prev})",
+                        "[p2p] restoring previous WLAN profile on interface={} (profile={prev})",
                         self.iface
                     );
-                    let _ = wlan.connect_profile(prev);
+                    let c_rc = wlan.connect_profile(prev);
+                    if c_rc != 0 {
+                        tracing::warn!("[p2p] WlanConnect({prev}) failed rc={c_rc}");
+                    }
                 } else {
                     tracing::info!(
                         "[p2p] removed temporary P2P WLAN profile on interface={}",
                         self.iface
                     );
                 }
+                clear_restore_state();
                 return;
             }
-            let _ = run_netsh(&[
-                "wlan",
-                "disconnect",
-                &format!("interface={}", self.iface),
-            ]);
-            let _ = run_netsh(&[
-                "wlan",
-                "delete",
-                "profile",
-                &format!("name={}", self.temp_ssid),
-                &format!("interface={}", self.iface),
-            ]);
+            crate::warn_on_err!(
+                run_netsh(&[
+                    "wlan",
+                    "disconnect",
+                    &format!("interface={}", self.iface),
+                ]),
+                "[p2p] netsh wlan disconnect failed"
+            );
+            crate::warn_on_err!(
+                run_netsh(&[
+                    "wlan",
+                    "delete",
+                    "profile",
+                    &format!("name={}", self.profile_name),
+                    &format!("interface={}", self.iface),
+                ]),
+                "[p2p] netsh wlan delete profile failed"
+            );
             if let Some(ref prev) = self.prev_ssid {
                 tracing::info!(
-                    "[p2p] restoring previous WLAN profile on interface={} (ssid={prev})",
+                    "[p2p] restoring previous WLAN profile on interface={} (profile={prev})",
                     self.iface
                 );
-                let _ = run_netsh(&[
-                    "wlan",
-                    "connect",
-                    &format!("name={prev}"),
-                    &format!("interface={}", self.iface),
-                ]);
+                crate::warn_on_err!(
+                    run_netsh(&[
+                        "wlan",
+                        "connect",
+                        &format!("name={prev}"),
+                        &format!("interface={}", self.iface),
+                    ]),
+                    "[p2p] netsh wlan connect restore failed"
+                );
             } else {
                 tracing::info!(
                     "[p2p] removed temporary P2P WLAN profile on interface={}",
                     self.iface
                 );
             }
+            clear_restore_state();
         }
     }
 
@@ -547,16 +803,25 @@ mod imp {
         ensure!(!ssid.is_empty() && ssid.len() <= 32, "invalid P2P SSID length");
         ensure!(!password.is_empty(), "empty P2P passphrase");
 
-        let xml = build_wpa2_profile_xml(ssid, password);
+        let profile_name = p2p_profile_name(ssid);
+        let xml = build_wpa2_profile_xml(&profile_name, ssid, password);
 
         // Fast native path via wlanapi.dll: zero subprocess spawns, WPA2 passphrase never touches disk!
         if let Some(wlan) = WlanSession::open_primary() {
-            let prev_ssid = wlan.current_profile_name().filter(|s| s != ssid);
+            let prev_ssid = wlan
+                .current_profile_name()
+                .filter(|s| s != ssid && !s.starts_with(P2P_PROFILE_PREFIX));
+            save_restore_state(&P2pRestoreState {
+                profile_name: profile_name.clone(),
+                prev_profile_name: prev_ssid.clone(),
+                iface: iface.to_string(),
+                owner_pid: std::process::id(),
+            });
             match wlan.set_profile(&xml) {
                 Ok(()) => {
                     let mut guard = P2pProfileGuard {
                         iface: iface.to_string(),
-                        temp_ssid: ssid.to_string(),
+                        profile_name: profile_name.clone(),
                         prev_ssid,
                         cleaned: false,
                     };
@@ -575,7 +840,7 @@ mod imp {
                             Duration::from_millis(200)
                         };
                         if !connected_issued || last_connect_try.elapsed() >= retry_after {
-                            let rc = wlan.connect_profile(ssid);
+                            let rc = wlan.connect_profile(&profile_name);
                             last_connect_try = Instant::now();
                             if rc == 0 {
                                 connected_issued = true;
@@ -587,6 +852,7 @@ mod imp {
                     bail!("timed out waiting for DHCP address in P2P subnet {kcp_ip}/24 on {iface}");
                 }
                 Err((rc, reason)) => {
+                    clear_restore_state();
                     tracing::warn!(
                         "[p2p] WlanSetProfile failed (code={rc} reason={reason}); falling back to netsh"
                     );
@@ -599,11 +865,13 @@ mod imp {
         let prev_handle = std::thread::spawn(move || {
             detect_windows_wlan()
                 .and_then(|info| info.connected_ssid)
-                .filter(|s| s != &ssid_owned)
+                .filter(|s| s != &ssid_owned && !s.starts_with(P2P_PROFILE_PREFIX))
         });
 
-        let xml_path: PathBuf =
-            std::env::temp_dir().join(format!("mi-p2p-{}.xml", uuid::Uuid::new_v4().simple()));
+        let xml_path: PathBuf = std::env::temp_dir().join(format!(
+            "{TEMP_XML_PREFIX}{}.xml",
+            uuid::Uuid::new_v4().simple()
+        ));
         write_private_file_sync(&xml_path, xml.as_bytes())
             .context("write temporary WLAN profile XML")?;
 
@@ -626,9 +894,16 @@ mod imp {
             );
         }
 
+        save_restore_state(&P2pRestoreState {
+            profile_name: profile_name.clone(),
+            prev_profile_name: prev_ssid.clone(),
+            iface: iface.to_string(),
+            owner_pid: std::process::id(),
+        });
+
         let mut guard = P2pProfileGuard {
             iface: iface.to_string(),
-            temp_ssid: ssid.to_string(),
+            profile_name: profile_name.clone(),
             prev_ssid,
             cleaned: false,
         };
@@ -651,7 +926,7 @@ mod imp {
                 let conn = run_netsh(&[
                     "wlan",
                     "connect",
-                    &format!("name={ssid}"),
+                    &format!("name={profile_name}"),
                     &format!("interface={iface}"),
                 ]);
                 last_connect_try = Instant::now();
@@ -841,6 +1116,8 @@ mod imp {
     use super::WlanAdapterInfo;
     use crate::session::Session;
 
+    pub fn cleanup_stale_p2p_state() {}
+
     pub fn detect_windows_wlan() -> Option<WlanAdapterInfo> {
         None
     }
@@ -854,7 +1131,7 @@ mod imp {
     }
 }
 
-pub use imp::{detect_windows_wlan, spawn_inbound_p2p_handler};
+pub use imp::{cleanup_stale_p2p_state, detect_windows_wlan, spawn_inbound_p2p_handler};
 
 /// Helper for tests and diagnostics.
 pub const DEFAULT_P2P_JOIN_TIMEOUT: Duration = Duration::from_secs(14);
@@ -898,5 +1175,28 @@ There is 1 interface on the system:
         let info = parse_wlan_interfaces(sample).unwrap();
         assert_eq!(info.interface_name, "WLAN");
         assert_eq!(info.connected_ssid.as_deref(), Some("今川金"));
+    }
+
+    #[test]
+    fn profile_xml_separates_prefixed_profile_name_from_ssid() {
+        let xml = super::imp::build_wpa2_profile_xml(
+            "MiHC-P2P-DIRECT-AB-1234",
+            "DIRECT-AB-1234",
+            "pass&word<1>",
+        );
+        assert!(xml.contains("<name>MiHC-P2P-DIRECT-AB-1234</name>"));
+        assert!(xml.contains("<name>DIRECT-AB-1234</name>"));
+        assert!(xml.contains("pass&amp;word&lt;1&gt;"));
+    }
+
+    #[test]
+    fn skip_restore_cleanup_respects_live_owner_pid() {
+        let me = std::process::id();
+        assert!(!super::imp::should_skip_restore_cleanup(None, me, |_| true));
+        assert!(!super::imp::should_skip_restore_cleanup(Some(0), me, |_| true));
+        assert!(!super::imp::should_skip_restore_cleanup(Some(me), me, |_| true));
+        assert!(super::imp::should_skip_restore_cleanup(Some(me + 1), me, |_| true));
+        assert!(!super::imp::should_skip_restore_cleanup(Some(me + 1), me, |_| false));
+        assert!(super::imp::is_process_alive(me));
     }
 }

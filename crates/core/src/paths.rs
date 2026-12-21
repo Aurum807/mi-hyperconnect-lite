@@ -37,3 +37,16 @@ pub fn default_receive_dir() -> PathBuf {
         .unwrap_or_else(|| data_dir().join("Received"))
         .join("MiHyperConnect")
 }
+
+/// Returns the legacy v1.x (C# edition) data directory when present on Windows.
+pub fn legacy_v1_data_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        let local = std::env::var_os("LOCALAPPDATA")?;
+        let candidate = PathBuf::from(local).join("mi-hyperconnect-lite");
+        if candidate != data_dir() && candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    None
+}

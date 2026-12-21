@@ -219,6 +219,7 @@ pub fn decode_tcp_in_place(
     tag: &[u8; 16],
     mut plaintext: Vec<u8>,
 ) -> Result<FileChunk> {
+    #[allow(deprecated)]
     cipher
         .decrypt_in_place_detached(
             Nonce::from_slice(nonce),
@@ -280,9 +281,11 @@ pub fn tcp_packet_with_cipher(
     packet.extend_from_slice(data);
     packet.extend_from_slice(&metadata);
     packet.extend_from_slice(&metadata_len.to_be_bytes());
+    #[allow(deprecated)]
     let tag = cipher
         .encrypt_in_place_detached(Nonce::from_slice(&nonce), b"", &mut packet[38..])
         .map_err(|_| anyhow::anyhow!("MiExpress TCP packet encryption failed"))?;
+    #[allow(deprecated)]
     packet[22..38].copy_from_slice(tag.as_slice());
     Ok(packet)
 }

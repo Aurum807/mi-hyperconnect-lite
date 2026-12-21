@@ -54,7 +54,9 @@ impl PhysicalActor {
             self.fail_upgrade(full, "link upgrade cancelled".into());
             return Ok(());
         }
-        let mut connection = self.connections.remove(&full).unwrap();
+        let Some(mut connection) = self.connections.remove(&full) else {
+            return Ok(());
+        };
         let outcome = self
             .process_logical(&mut connection, envelope, inline_auth, candidate)
             .await;
@@ -277,9 +279,8 @@ impl PhysicalActor {
                 generation,
                 kind
             );
-            let (local, peer) = {
-                let upgrade = self.upgrade.as_ref().unwrap();
-                (upgrade.local, upgrade.peer)
+            let Some((local, peer)) = self.upgrade.as_ref().map(|u| (u.local, u.peer)) else {
+                anyhow::bail!("missing active link upgrade state");
             };
             self.secondary_route = Some((local, peer));
             self.session.set_link_route(local, peer);
@@ -419,7 +420,7 @@ impl PhysicalActor {
         );
         if is_cert {
             let peer_key = match &self.cached_peer {
-                Some(key) => key.clone(),
+                Some(key) => *key,
                 None => {
                     let cached = self
                         .session
@@ -432,7 +433,7 @@ impl PhysicalActor {
                         "inbound certificate auth: loaded and verified cached phone public key full={full} service={}",
                         connection.service
                     ));
-                    self.cached_peer = Some(key.clone());
+                    self.cached_peer = Some(key);
                     key
                 }
             };
@@ -465,7 +466,7 @@ impl PhysicalActor {
             return Ok(true);
         }
         if let Some(key) = &connection.auth.peer_key {
-            self.cached_peer = Some(key.clone());
+            self.cached_peer = Some(*key);
         }
         let has_private = connection.auth.has_private_data();
         let has_quick = connection.quick_request.is_some();

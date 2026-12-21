@@ -271,8 +271,10 @@ fn run_daemon_host(config: AppConfig) {
     let popup_ev = popup_tx.clone();
     let tray_state_ev = tray_state_tx.clone();
 
+    // `run_startup_cleanup = true` is safe only because `acquire_daemon()` succeeded above.
     let handle = daemon::spawn_daemon_with_sink(
         config.clone(),
+        true,
         move |ev: &DaemonEvent| {
             {
                 let mut g = snap_ev.lock().unwrap_or_else(|e| e.into_inner());
@@ -332,19 +334,27 @@ fn run_daemon_host(config: AppConfig) {
                         let _ = inner_tx.send(cmd).await;
                     }
                 });
-                let _ = ipc::run_server(
-                    ipc_server_tx,
-                    ipc_bcast_srv,
-                    snap_srv,
-                    || {
-                        ipc::spawn_settings_window();
-                    },
-                    |files| {
-                        ipc::spawn_send_window(files);
-                    },
-                )
-                .await;
+                mi_core::warn_on_err!(
+                    ipc::run_server(
+                        ipc_server_tx,
+                        ipc_bcast_srv,
+                        snap_srv,
+                        || {
+                            ipc::spawn_settings_window();
+                        },
+                        |files| {
+                            ipc::spawn_send_window(files);
+                        },
+                    )
+                    .await,
+                    "daemon IPC server stopped with error"
+                );
                 fwd.abort();
+                if let Err(err) = fwd.await
+                    && !err.is_cancelled()
+                {
+                    tracing::error!("IPC config forwarder exited abnormally: {err}");
+                }
             });
         })
         .expect("spawn ipc host");

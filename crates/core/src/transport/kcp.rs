@@ -42,7 +42,8 @@ pub(crate) struct Kcp {
     output: NonNull<OutputQueue>,
 }
 
-// A Kcp instance belongs to one async actor. C never retains a thread-local pointer.
+// SAFETY: A Kcp instance belongs to one async actor (`&mut self` for all mutations).
+// C never retains a thread-local pointer or accesses `output` concurrently.
 unsafe impl Send for Kcp {}
 
 unsafe extern "C" fn emit(
@@ -68,12 +69,14 @@ unsafe extern "C" fn emit(
 impl Kcp {
     pub fn new() -> Result<Self> {
         let output = NonNull::from(Box::leak(Box::<OutputQueue>::default()));
+        // SAFETY: `output` points to a leaked valid `OutputQueue` owned by this `Kcp` instance.
         let Some(handle) = NonNull::new(unsafe { ikcp_create(0x12345678, output.as_ptr().cast()) })
         else {
             // SAFETY: `output` was allocated via `Box::leak` above and C never took ownership.
             unsafe { drop(Box::from_raw(output.as_ptr())) };
             anyhow::bail!("KCP allocation failed");
         };
+        // SAFETY: `handle` is a live `ikcpcb` pointer returned by `ikcp_create`.
         unsafe {
             ikcp_setoutput(handle.as_ptr(), emit);
             ikcp_wndsize(handle.as_ptr(), 4096, 4096);
@@ -84,6 +87,7 @@ impl Kcp {
 
     pub fn send(&mut self, data: &[u8]) -> Result<()> {
         let len = c_int::try_from(data.len()).context("KCP payload exceeds c_int::MAX")?;
+        // SAFETY: `handle` is live and `data` is readable for `len` bytes.
         let result = unsafe { ikcp_send(self.handle.as_ptr(), data.as_ptr().cast(), len) };
         anyhow::ensure!(result >= 0, "KCP send failed: {result}");
         Ok(())
@@ -91,21 +95,26 @@ impl Kcp {
 
     pub fn input(&mut self, packet: &[u8]) -> Result<()> {
         let len = c_long::try_from(packet.len()).context("KCP datagram exceeds c_long::MAX")?;
+        // SAFETY: `handle` is live and `packet` is readable for `len` bytes.
         let result = unsafe { ikcp_input(self.handle.as_ptr(), packet.as_ptr().cast(), len) };
         anyhow::ensure!(result >= 0, "KCP rejected datagram: {result}");
         Ok(())
     }
 
     pub fn update(&mut self, current: u32) {
+        // SAFETY: `handle` is live and exclusively borrowed via `&mut self`.
         unsafe { ikcp_update(self.handle.as_ptr(), current) }
     }
     pub fn check(&self, current: u32) -> u32 {
+        // SAFETY: `handle` is live and `ikcp_check` only reads internal timers.
         unsafe { ikcp_check(self.handle.as_ptr(), current) }
     }
     pub fn flush(&mut self) {
+        // SAFETY: `handle` is live and exclusively borrowed via `&mut self`.
         unsafe { ikcp_flush(self.handle.as_ptr()) }
     }
     pub fn wait_snd(&self) -> usize {
+        // SAFETY: `handle` is live and `ikcp_waitsnd` only reads queue length.
         unsafe { ikcp_waitsnd(self.handle.as_ptr()) }.max(0) as usize
     }
     pub fn output(&mut self) -> Vec<Vec<u8>> {
@@ -113,11 +122,13 @@ impl Kcp {
         unsafe { std::mem::take(&mut (*self.output.as_ptr()).0) }
     }
     pub fn receive(&mut self) -> Result<Option<Vec<u8>>> {
+        // SAFETY: `handle` is live and exclusively borrowed via `&mut self`.
         let length = unsafe { ikcp_peeksize(self.handle.as_ptr()) };
         if length < 0 {
             return Ok(None);
         }
         let mut buffer = vec![0; length as usize];
+        // SAFETY: `buffer` has capacity and length `length` writable bytes.
         let count = unsafe { ikcp_recv(self.handle.as_ptr(), buffer.as_mut_ptr().cast(), length) };
         anyhow::ensure!(count >= 0, "KCP receive failed: {count}");
         buffer.truncate(count as usize);

@@ -96,7 +96,9 @@ impl PhysicalActor {
             .collect::<Vec<_>>();
         let reason = format!("previous {old_kind} Physical closed cleanly");
         for full in &retired {
-            let mut connection = self.connections.remove(full).unwrap();
+            let Some(mut connection) = self.connections.remove(full) else {
+                continue;
+            };
             if self.network_full == *full {
                 self.reelect_network_full();
             }
@@ -155,7 +157,9 @@ impl PhysicalActor {
             .filter_map(|(full, c)| (c.physical == 1).then_some(*full))
             .collect::<Vec<_>>();
         for full in &retired {
-            let mut connection = self.connections.remove(full).unwrap();
+            let Some(mut connection) = self.connections.remove(full) else {
+                continue;
+            };
             if self.network_full == *full {
                 self.reelect_network_full();
             }
@@ -252,7 +256,9 @@ impl PhysicalActor {
             .as_ref()
             .is_some_and(|upgrade| upgrade.full == full)
         {
-            let upgrade = self.upgrade.take().unwrap();
+            let Some(upgrade) = self.upgrade.take() else {
+                return;
+            };
             self.session
                 .set_link_route(upgrade.previous_route.0, upgrade.previous_route.1);
             let _ = upgrade.reply.send(Err(anyhow::anyhow!(reason.clone())));

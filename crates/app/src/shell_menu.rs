@@ -1,6 +1,7 @@
 //! Windows Explorer integration:
 //! - Second-layer classic context menu ("显示更多选项" -> "用小米互联发送")
 //! - First-layer "发送到" (`SendTo\小米互联发送.lnk`)
+//!
 //! Uses pure Win32 Registry API (`advapi32`) so `*` in `HKCU\Software\Classes\*\shell`
 //! is never misinterpreted as a shell wildcard.
 
@@ -73,6 +74,7 @@ mod imp {
     fn set_sz(subkey: &str, name: Option<&str>, val: &str) -> Result<()> {
         let sk_w = to_wide(subkey);
         let mut hkey: isize = 0;
+        // SAFETY: `sk_w` is NUL-terminated UTF-16 and `hkey` points to writable stack storage.
         let rc = unsafe {
             RegCreateKeyExW(
                 HKEY_CURRENT_USER,
@@ -91,6 +93,7 @@ mod imp {
         }
         let name_w = name.map(to_wide);
         let val_w = to_wide(val);
+        // SAFETY: `hkey` is open; `name_w` (if any) and `val_w` are NUL-terminated UTF-16 buffers.
         let rc2 = unsafe {
             RegSetValueExW(
                 hkey,
@@ -101,6 +104,7 @@ mod imp {
                 (val_w.len() * 2) as u32,
             )
         };
+        // SAFETY: `hkey` was created/opened above and is closed once.
         unsafe {
             let _ = RegCloseKey(hkey);
         }
@@ -113,6 +117,7 @@ mod imp {
     fn read_default_sz(subkey: &str) -> Option<String> {
         let sk_w = to_wide(subkey);
         let mut hkey: isize = 0;
+        // SAFETY: `sk_w` is NUL-terminated UTF-16 and `hkey` is writable stack storage.
         if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sk_w.as_ptr(), 0, KEY_READ, &mut hkey) }
             != ERROR_SUCCESS
         {
@@ -120,6 +125,7 @@ mod imp {
         }
         let mut len: u32 = 0;
         let mut kind: u32 = 0;
+        // SAFETY: Null data buffer queries required byte length without writing.
         let q1 = unsafe {
             RegQueryValueExW(
                 hkey,
@@ -130,13 +136,15 @@ mod imp {
                 &mut len,
             )
         };
-        if q1 != ERROR_SUCCESS || kind != REG_SZ || len < 2 || len > 8192 {
+        if q1 != ERROR_SUCCESS || kind != REG_SZ || !(2..=8192).contains(&len) {
+            // SAFETY: `hkey` was opened by `RegOpenKeyExW` above.
             unsafe {
                 let _ = RegCloseKey(hkey);
             }
             return None;
         }
         let mut buf = vec![0u16; (len as usize).div_ceil(2)];
+        // SAFETY: `buf` holds at least `len` writable bytes matching `len` passed to Win32.
         let q2 = unsafe {
             RegQueryValueExW(
                 hkey,
@@ -147,6 +155,7 @@ mod imp {
                 &mut len,
             )
         };
+        // SAFETY: `hkey` was opened by `RegOpenKeyExW` above and is closed once.
         unsafe {
             let _ = RegCloseKey(hkey);
         }
@@ -174,7 +183,11 @@ mod imp {
 
     fn create_sendto_shortcut(exe: &str, lnk: &std::path::Path) -> Result<()> {
         if let Some(parent) = lnk.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            mi_core::warn_on_err!(
+                std::fs::create_dir_all(parent),
+                "failed to create SendTo directory {}",
+                parent.display()
+            );
         }
         let work_dir = std::path::Path::new(exe)
             .parent()
@@ -222,6 +235,7 @@ mod imp {
         } else {
             for base in [STAR_SUBKEY, DIR_SUBKEY] {
                 let w = to_wide(base);
+                // SAFETY: `w` is a NUL-terminated UTF-16 subkey path under `HKEY_CURRENT_USER`.
                 unsafe {
                     let _ = RegDeleteTreeW(HKEY_CURRENT_USER, w.as_ptr());
                 }

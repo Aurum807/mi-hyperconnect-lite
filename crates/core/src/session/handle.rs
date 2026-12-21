@@ -153,7 +153,7 @@ impl Session {
         if self.state().kind() != Some(super::LinkKind::Ble) {
             return None;
         }
-        let port = (*self.inner.peer_lan_port.lock().unwrap())?;
+        let port = (*crate::common::lock_or_recover(&self.inner.peer_lan_port, "session.peer_lan_port"))?;
         let (local_ip, ip) =
             crate::discovery::find_default_gateway_for_lan(preferred_local_ip).ok()??;
         Some(DeviceEndpoint {
@@ -235,10 +235,10 @@ impl Session {
         SdkPlatform::Windows
     }
     pub fn local_ip(&self) -> Ipv4Addr {
-        self.inner.route.lock().unwrap().0
+        crate::common::lock_or_recover(&self.inner.route, "session.route").0
     }
     pub fn peer_ip(&self) -> Ipv4Addr {
-        self.inner.route.lock().unwrap().1
+        crate::common::lock_or_recover(&self.inner.route, "session.route").1
     }
     pub fn peer_port(&self) -> Option<u16> {
         (self.inner.endpoint.port != 0).then_some(self.inner.endpoint.port)
@@ -247,10 +247,12 @@ impl Session {
         self.inner.endpoint.ip
     }
     pub(crate) fn set_link_route(&self, local: Ipv4Addr, remote: Ipv4Addr) {
-        *self.inner.route.lock().unwrap() = (local, remote);
+        *crate::common::lock_or_recover(&self.inner.route, "session.route") = (local, remote);
     }
+    #[allow(dead_code)]
     pub(crate) fn local_ip_for_peer(&self, peer_ip: Ipv4Addr) -> Ipv4Addr {
-        let (route_local, route_peer) = *self.inner.route.lock().unwrap();
+        let (route_local, route_peer) =
+            *crate::common::lock_or_recover(&self.inner.route, "session.route");
         if route_peer == peer_ip && !route_local.is_unspecified() {
             return route_local;
         }
@@ -259,31 +261,34 @@ impl Session {
         }
         Ipv4Addr::UNSPECIFIED
     }
+    #[allow(dead_code)]
     pub(crate) fn retain_p2p_link(&self, link: DirectGroup) {
-        if let Some(previous) = self.inner.p2p_link.lock().unwrap().replace(link) {
+        if let Some(previous) =
+            crate::common::lock_or_recover(&self.inner.p2p_link, "session.p2p_link").replace(link)
+        {
             tokio::spawn(async move {
                 let _ = previous.close().await;
             });
         }
     }
     pub(crate) fn release_p2p_link(&self) {
-        if let Some(link) = self.inner.p2p_link.lock().unwrap().take() {
+        if let Some(link) =
+            crate::common::lock_or_recover(&self.inner.p2p_link, "session.p2p_link").take()
+        {
             tokio::spawn(async move {
                 let _ = link.close().await;
             });
         }
     }
     pub fn peer_short_id(&self) -> String {
-        self.inner.peer_short.lock().unwrap().clone()
+        crate::common::lock_or_recover(&self.inner.peer_short, "session.peer_short").clone()
     }
+    #[allow(dead_code)]
     fn peer_lan_info(&self) -> Option<crate::session::PeerLanInfo> {
-        self.inner.peer_lan.lock().unwrap().clone()
+        crate::common::lock_or_recover(&self.inner.peer_lan, "session.peer_lan").clone()
     }
     pub(crate) fn peer_service_data(&self, unique_name: &str) -> Option<Vec<u8>> {
-        self.inner
-            .peer_services
-            .lock()
-            .unwrap()
+        crate::common::lock_or_recover(&self.inner.peer_services, "session.peer_services")
             .get(unique_name)
             .cloned()
     }
@@ -291,11 +296,13 @@ impl Session {
         self.inner.events.subscribe()
     }
     /// Lazily created per-session state owned by a feature module.
+    #[allow(dead_code)]
     pub(crate) fn extension<T>(&self) -> Arc<T>
     where
         T: Any + Send + Sync + Default + 'static,
     {
-        let mut extensions = self.inner.extensions.lock().unwrap();
+        let mut extensions =
+            crate::common::lock_or_recover(&self.inner.extensions, "session.extensions");
         extensions
             .entry(TypeId::of::<T>())
             .or_insert_with(|| Arc::new(T::default()))
@@ -330,6 +337,7 @@ impl Session {
     /// One CAST SDK connection per session, with an independent lease for each
     /// screen owner. Near-field upgrades retain it until the session closes.
     /// Cloning a Channel preserves its existing lease.
+    #[allow(dead_code)]
     pub(crate) async fn open_cast(&self) -> Result<Channel> {
         let pool = self.inner.cast.clone();
         let mut current = pool.current.lock().await;
@@ -441,6 +449,7 @@ impl Session {
             .context("connection is closed")?;
         wait.await?
     }
+    #[allow(dead_code)]
     pub(crate) async fn begin_link_upgrade(&self, query: &[u8], timeout: Duration) -> Result<u32> {
         let (reply, wait) = oneshot::channel();
         self.inner
@@ -461,6 +470,7 @@ impl Session {
             .await?;
         wait.await?
     }
+    #[allow(dead_code)]
     pub(crate) async fn cancel_active_link_upgrade(&self) -> Result<()> {
         let (reply, wait) = oneshot::channel();
         self.inner
@@ -539,7 +549,7 @@ impl Session {
                 .context("session close acknowledgement interrupted")
                 .and_then(|result| result)
         };
-        let link = self.inner.p2p_link.lock().unwrap().take();
+        let link = crate::common::lock_or_recover(&self.inner.p2p_link, "session.p2p_link").take();
         let released = if let Some(link) = link {
             link.close().await
         } else {

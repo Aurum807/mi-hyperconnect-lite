@@ -55,17 +55,11 @@ impl Channel {
     }
     pub fn subscribe(&self) -> broadcast::Receiver<ChannelEvent> {
         if let Some(lease) = &self.lease {
-            return lease
-                .initial
-                .lock()
-                .unwrap()
+            return crate::common::lock_or_recover(&lease.initial, "cast.initial")
                 .take()
                 .unwrap_or_else(|| self.inner.events.subscribe());
         }
-        self.inner
-            .initial
-            .lock()
-            .unwrap()
+        crate::common::lock_or_recover(&self.inner.initial, "channel.initial")
             .take()
             .unwrap_or_else(|| self.inner.events.subscribe())
     }

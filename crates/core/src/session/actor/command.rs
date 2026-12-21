@@ -143,7 +143,9 @@ impl PhysicalActor {
             full,
             query.len(),
         );
-        self.connections.get_mut(&full).unwrap().upgrade = UpgradeState::Client { query };
+        if let Some(c) = self.connections.get_mut(&full) {
+            c.upgrade = UpgradeState::Client { query };
+        }
         self.phase(&format!(
             "opened Logical for link upgrade query full={full} carrier={} timeout_ms={}",
             self.transport.kind(),
@@ -413,7 +415,9 @@ impl PhysicalActor {
                     close_frame(connection.local, connection.remote, connection.full),
                 )
             } else {
-                let connection = self.connections.remove(&full).unwrap();
+                let Some(connection) = self.connections.remove(&full) else {
+                    return Ok(());
+                };
                 if let Some(channel) = &connection.channel {
                     channel.notify_closed("channel closed".into());
                     let _ = channel.inner.commands.send(MediaCommand::Stop).await;

@@ -28,7 +28,9 @@ impl PhysicalActor {
                     .as_ref()
                     .is_some_and(|upgrade| upgrade.full == full)
                 {
-                    let upgrade = self.upgrade.take().unwrap();
+                    let Some(upgrade) = self.upgrade.take() else {
+                        return;
+                    };
                     if let Some(c) = self.connections.get_mut(&full) {
                         c.upgrade = UpgradeState::None;
                     }
@@ -61,7 +63,9 @@ impl PhysicalActor {
                         let mut unclaimed = Some(channel);
                         if let Some(waiters) = self.waiters.get_mut(&service) {
                             while let Some(waiter) = waiters.pop_front() {
-                                let channel = unclaimed.take().unwrap();
+                                let Some(channel) = unclaimed.take() else {
+                                    break;
+                                };
                                 match waiter.send(Ok(channel)) {
                                     Ok(()) => break,
                                     Err(Ok(channel)) => unclaimed = Some(channel),
