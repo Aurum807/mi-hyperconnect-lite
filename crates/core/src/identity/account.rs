@@ -893,18 +893,17 @@ impl Drop for StagingDirGuard {
 }
 
 fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
     }
-    false
+    #[cfg(not(target_os = "windows"))]
+    {
+        meta.file_type().is_symlink()
+    }
 }
 
 fn cleanup_stale_staging_dirs_in(staging_root: &Path) -> usize {

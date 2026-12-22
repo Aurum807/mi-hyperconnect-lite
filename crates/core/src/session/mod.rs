@@ -217,6 +217,7 @@ enum Command {
         timeout: Duration,
         reply: oneshot::Sender<Result<u32>>,
     },
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     CancelLinkUpgrade {
         full: u32,
         reply: oneshot::Sender<Result<()>>,
@@ -225,6 +226,7 @@ enum Command {
     CancelActiveLinkUpgrade {
         reply: oneshot::Sender<Result<()>>,
     },
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     UpgradePhysical {
         params: UpgradePhysicalParams,
         reply: oneshot::Sender<Result<()>>,

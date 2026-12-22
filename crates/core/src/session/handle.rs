@@ -146,6 +146,7 @@ impl Session {
     }
 
     #[cfg(target_os = "linux")]
+    #[allow(dead_code)]
     fn hotspot_endpoint(&self, preferred_local_ip: Option<Ipv4Addr>) -> Option<DeviceEndpoint> {
         if self.state().kind() != Some(super::LinkKind::Ble) {
             return None;
@@ -163,6 +164,7 @@ impl Session {
     }
 
     #[cfg(target_os = "linux")]
+    #[allow(dead_code)]
     async fn probe_hotspot(
         account: &Account,
         endpoint: &DeviceEndpoint,
@@ -460,6 +462,7 @@ impl Session {
             .await?;
         wait.await?
     }
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub(crate) async fn cancel_link_upgrade(&self, full: u32) -> Result<()> {
         let (reply, wait) = oneshot::channel();
         self.inner
@@ -477,6 +480,7 @@ impl Session {
             .await?;
         wait.await?
     }
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub(crate) async fn upgrade_physical(
         &self,
         params: crate::session::UpgradePhysicalParams,
