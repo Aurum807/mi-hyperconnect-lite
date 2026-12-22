@@ -12,7 +12,7 @@ use p256::{
     PublicKey,
     ecdh::EphemeralSecret,
     ecdsa::{DerSignature, VerifyingKey},
-    elliptic_curve::sec1::ToEncodedPoint,
+    elliptic_curve::{Generate, sec1::ToSec1Point},
 };
 use prost::Message as _;
 use rand::RngCore;
@@ -61,9 +61,9 @@ impl Auth {
         peer_type: u32,
         expected_short: Option<String>,
     ) -> Result<Self> {
-        let ephemeral = EphemeralSecret::random(&mut rand::rngs::OsRng);
+        let ephemeral = EphemeralSecret::generate();
         let point = PublicKey::from(&ephemeral)
-            .to_encoded_point(false)
+            .to_sec1_point(false)
             .as_bytes()
             .to_vec();
         let mut nonce = vec![0; 32];
@@ -438,16 +438,10 @@ mod tests {
 
     #[test]
     fn p256_ecdh_and_aes_gcm_roundtrip() {
-        let a = EphemeralSecret::random(&mut rand::rngs::OsRng);
-        let b = EphemeralSecret::random(&mut rand::rngs::OsRng);
-        let pa = PublicKey::from(&a)
-            .to_encoded_point(false)
-            .as_bytes()
-            .to_vec();
-        let pb = PublicKey::from(&b)
-            .to_encoded_point(false)
-            .as_bytes()
-            .to_vec();
+        let a = EphemeralSecret::generate();
+        let b = EphemeralSecret::generate();
+        let pa = PublicKey::from(&a).to_sec1_point(false).as_bytes().to_vec();
+        let pb = PublicKey::from(&b).to_sec1_point(false).as_bytes().to_vec();
         let sa = a
             .diffie_hellman(&PublicKey::from_sec1_bytes(&pb).unwrap())
             .raw_secret_bytes()

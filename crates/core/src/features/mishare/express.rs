@@ -308,6 +308,10 @@ impl Control {
         else {
             bail!("first MiExpress message from phone was not a TCP handshake");
         };
+        ensure!(
+            (1..=16).contains(&lanes),
+            "phone negotiated invalid MiExpress TCP lane count: {lanes}"
+        );
         tracing::info!(
             "[mishare send] MiExpress TCP handshake received: local={local} peer={peer}:{port} lanes={lanes}"
         );

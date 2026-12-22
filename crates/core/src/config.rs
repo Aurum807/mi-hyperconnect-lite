@@ -103,10 +103,39 @@ fn backup_corrupt_config(path: &std::path::Path, raw: &[u8]) -> Option<PathBuf> 
 
 fn backup_unreadable_config(path: &std::path::Path) -> Option<PathBuf> {
     let name = path.file_name()?.to_string_lossy();
+    let prefix = format!("{name}.corrupt.");
     let ts = crate::common::epoch_secs();
-    let backup = path.with_file_name(format!("{name}.corrupt.{ts}"));
-    if !backup.exists() && std::fs::copy(path, &backup).is_ok() {
-        return Some(backup);
+    for suffix in 0..100u32 {
+        let candidate_name = if suffix == 0 {
+            format!("{prefix}{ts}")
+        } else {
+            format!("{prefix}{ts}-{suffix}")
+        };
+        let backup = path.with_file_name(candidate_name);
+        if backup.exists() {
+            continue;
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let Ok(mut src) = std::fs::File::open(path) else {
+            return None;
+        };
+        match opts.open(&backup) {
+            Ok(mut dst) => {
+                if std::io::copy(&mut src, &mut dst).is_ok() {
+                    return Some(backup);
+                }
+                let _ = std::fs::remove_file(&backup);
+                return None;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
     }
     None
 }
@@ -176,7 +205,17 @@ impl AppConfig {
     }
 
     pub fn load() -> Self {
-        load_from_path(&paths::config_file())
+        let path = paths::config_file();
+        if let Some(parent) = path.parent()
+            && let Err(err) = crate::common::verify_private_dir_if_exists(parent)
+        {
+            tracing::warn!(
+                "refusing to read config from untrusted directory {}: {err}",
+                parent.display()
+            );
+            return Self::safe_fallback_defaults();
+        }
+        load_from_path(&path)
     }
 
     pub fn save(&self) -> Result<()> {

@@ -69,8 +69,14 @@ fn main() -> Result<()> {
     } else {
         "ui"
     };
-    mi_core::common::logging::init_logging_for(log_role, "info");
-    let config = AppConfig::load();
+    let config = if cli.preview_step.is_none() {
+        paths::ensure_trusted_app_dirs()?;
+        mi_core::common::logging::init_logging_for(log_role, "info");
+        AppConfig::load()
+    } else {
+        mi_core::common::logging::init_logging_for(log_role, "info");
+        AppConfig::default()
+    };
 
     if cli.status {
         let rt = tokio::runtime::Runtime::new()?;

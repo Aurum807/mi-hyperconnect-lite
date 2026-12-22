@@ -8,12 +8,15 @@ use anyhow::{Context, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use der::{
     Any, Decode, DecodePem, Encode, EncodePem, Tag, Tagged,
-    asn1::{BitString, SetOfVec, Utf8StringRef},
+    asn1::{BitString, Utf8StringRef},
     oid::ObjectIdentifier,
     pem::LineEnding,
 };
 use ecdsa::signature::{Signer, Verifier};
-use p256::ecdsa::{DerSignature, SigningKey, VerifyingKey};
+use p256::{
+    ecdsa::{DerSignature, SigningKey, VerifyingKey},
+    elliptic_curve::Generate,
+};
 use pkcs8::{DecodePrivateKey, EncodePrivateKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -25,7 +28,7 @@ use std::{
 use x509_cert::{
     Certificate,
     attr::AttributeTypeAndValue,
-    name::{RdnSequence, RelativeDistinguishedName},
+    name::{Name, RdnSequence, RelativeDistinguishedName},
     request::{CertReq, CertReqInfo, Version as CsrVersion},
 };
 
@@ -40,8 +43,12 @@ fn device_subject(uid: &str, device_id: &str, device_type: u32) -> String {
 
 fn validate_dates(cert: &Certificate) -> Result<()> {
     let now = SystemTime::now();
-    let nb = cert.tbs_certificate.validity.not_before.to_system_time();
-    let na = cert.tbs_certificate.validity.not_after.to_system_time();
+    let nb = cert
+        .tbs_certificate()
+        .validity()
+        .not_before
+        .to_system_time();
+    let na = cert.tbs_certificate().validity().not_after.to_system_time();
     ensure!(
         now >= nb && now <= na,
         "account certificate is expired or not yet valid"
@@ -51,8 +58,8 @@ fn validate_dates(cert: &Certificate) -> Result<()> {
 
 pub(crate) fn extract_common_name(cert: &Certificate) -> Result<String> {
     let mut found: Option<String> = None;
-    for rdn in &cert.tbs_certificate.subject.0 {
-        for atv in rdn.0.iter() {
+    for rdn in cert.tbs_certificate().subject().iter_rdn() {
+        for atv in rdn.iter() {
             if atv.oid == OID_CN {
                 ensure!(found.is_none(), "certificate has multiple CN attributes");
                 let tag = atv.value.tag();
@@ -72,15 +79,15 @@ pub(crate) fn extract_common_name(cert: &Certificate) -> Result<String> {
 }
 
 pub(crate) fn extract_verifying_key(cert: &Certificate) -> Result<VerifyingKey> {
-    let spki_der = cert.tbs_certificate.subject_public_key_info.to_der()?;
+    let spki_der = cert.tbs_certificate().subject_public_key_info().to_der()?;
     VerifyingKey::from_public_key_der(&spki_der)
         .map_err(|e| anyhow::anyhow!("invalid peer P-256 public key in cert: {e}"))
 }
 
 pub(crate) fn verify_cert_signature(cert: &Certificate, issuer_key: &VerifyingKey) -> Result<()> {
-    let tbs_der = cert.tbs_certificate.to_der()?;
+    let tbs_der = cert.tbs_certificate().to_der()?;
     let sig_bytes = cert
-        .signature
+        .signature()
         .as_bytes()
         .context("certificate signature not byte-aligned")?;
     let sig = DerSignature::from_bytes(sig_bytes)
@@ -98,9 +105,10 @@ pub(crate) fn build_csr_pem(cn: &str, signing_key: &SigningKey) -> Result<String
         oid: OID_CN,
         value: cn_val,
     };
-    let mut rdn_set = SetOfVec::new();
-    rdn_set.insert(atv)?;
-    let subject = RdnSequence(vec![RelativeDistinguishedName(rdn_set)]);
+    let rdn = RelativeDistinguishedName::try_from(vec![atv])?;
+    let mut rdn_seq = RdnSequence::default();
+    rdn_seq.push(rdn);
+    let subject = Name::from_der(&rdn_seq.to_der()?)?;
 
     let verifying_key = signing_key.verifying_key();
     let spki_doc = verifying_key
@@ -424,7 +432,7 @@ impl Account {
         validate_dates(&self.cert2)?;
         validate_dates(&self.cert3)?;
         ensure!(
-            self.cert3.tbs_certificate.issuer == self.cert2.tbs_certificate.subject,
+            self.cert3.tbs_certificate().issuer() == self.cert2.tbs_certificate().subject(),
             "device certificate issuer does not match account certificate subject"
         );
         let name = extract_common_name(&self.cert3)?;
@@ -505,7 +513,7 @@ impl Account {
             SigningKey::from_pkcs8_pem(&pem)
                 .map_err(|e| anyhow::anyhow!("invalid stored private key: {e}"))?
         } else {
-            let pkey = SigningKey::random(&mut rand::rngs::OsRng);
+            let pkey = SigningKey::generate();
             let pem = pkey
                 .to_pkcs8_pem(LineEnding::LF)
                 .map_err(|e| anyhow::anyhow!("encode private key PEM failed: {e}"))?;
@@ -609,6 +617,7 @@ impl AccountStore {
     }
 
     fn load_index(&self) -> Result<AccountIndex> {
+        crate::common::verify_private_dir_if_exists(&self.root)?;
         let path = self.index_path();
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,
@@ -964,7 +973,7 @@ mod tests {
 
     #[test]
     fn csr_allows_long_utf8_cn() {
-        let key = SigningKey::random(&mut rand::rngs::OsRng);
+        let key = SigningKey::generate();
         let cn = device_subject("1234567890", "win-0123456789abcdef", 4);
         assert!(cn.len() > 64);
         let pem = build_csr_pem(&cn, &key).expect("CSR generation must succeed");

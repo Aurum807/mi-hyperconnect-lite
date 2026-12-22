@@ -119,7 +119,7 @@ async fn request_text(
         .text_response
         .unwrap_or_default();
     ensure!(
-        reply.sequence() as u8 == sequence && reply.item() as usize == item,
+        reply.sequence() == u32::from(sequence) && reply.item() as usize == item,
         "phone clipboard text response does not match request"
     );
     match reply.status() {
@@ -292,7 +292,7 @@ async fn fetch_files(
         .file_info_response
         .unwrap_or_default();
     ensure!(
-        info.sequence() as u8 == metadata.sequence,
+        info.sequence() == u32::from(metadata.sequence),
         "phone clipboard file info sequence mismatch"
     );
     ensure!(

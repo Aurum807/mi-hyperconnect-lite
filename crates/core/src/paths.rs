@@ -1,4 +1,5 @@
 //! Cross-platform application directories and config paths.
+use crate::{Result, common::ensure_private_dir_sync};
 use directories::ProjectDirs;
 use std::path::PathBuf;
 
@@ -6,53 +7,77 @@ pub fn project_dirs() -> Option<ProjectDirs> {
     ProjectDirs::from("io", "aurum807", "mi-hyperconnect-lite")
 }
 
-fn fallback_dir() -> PathBuf {
+fn try_fallback_dir() -> Result<PathBuf> {
     #[cfg(unix)]
     {
         if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR")
             && !runtime.is_empty()
         {
-            return PathBuf::from(runtime).join("mi-hyperconnect-lite");
+            let rt = PathBuf::from(runtime);
+            if rt.is_absolute() {
+                return Ok(rt.join("mi-hyperconnect-lite"));
+            }
         }
-        unsafe extern "C" {
-            fn geteuid() -> u32;
-        }
-        // SAFETY: `geteuid` takes no arguments and always succeeds.
-        let uid = unsafe { geteuid() };
-        std::env::temp_dir().join(format!("mi-hyperconnect-lite-{uid}"))
+        anyhow::bail!(
+            "cannot resolve private application directory: HOME/XDG data/config dirs and absolute XDG_RUNTIME_DIR are all unset"
+        );
     }
     #[cfg(target_os = "windows")]
     {
         if let Some(local) = std::env::var_os("LOCALAPPDATA")
             && !local.is_empty()
         {
-            return PathBuf::from(local)
+            return Ok(PathBuf::from(local)
                 .join("aurum807")
-                .join("mi-hyperconnect-lite");
+                .join("mi-hyperconnect-lite"));
         }
         if let Some(home) = std::env::var_os("USERPROFILE")
             && !home.is_empty()
         {
-            return PathBuf::from(home).join(".mi-hyperconnect-lite");
+            return Ok(PathBuf::from(home).join(".mi-hyperconnect-lite"));
         }
-        std::env::temp_dir().join(format!("mi-hyperconnect-lite-{}", std::process::id()))
+        anyhow::bail!(
+            "cannot resolve private application directory: LOCALAPPDATA and USERPROFILE are unset"
+        );
     }
     #[cfg(not(any(unix, target_os = "windows")))]
     {
-        std::env::temp_dir().join(format!("mi-hyperconnect-lite-{}", std::process::id()))
+        anyhow::bail!("cannot resolve private application directory on this platform");
     }
 }
 
+pub fn try_config_dir() -> Result<PathBuf> {
+    match project_dirs() {
+        Some(d) => Ok(d.config_dir().to_path_buf()),
+        None => try_fallback_dir(),
+    }
+}
+
+pub fn try_data_dir() -> Result<PathBuf> {
+    match project_dirs() {
+        Some(d) => Ok(d.data_local_dir().to_path_buf()),
+        None => try_fallback_dir(),
+    }
+}
+
+/// Validates (and privately creates with `0700` on Unix) the application's root directories
+/// before any config, logs, or account credentials are read or created.
+pub fn ensure_trusted_app_dirs() -> Result<()> {
+    let cfg = try_config_dir()?;
+    let data = try_data_dir()?;
+    ensure_private_dir_sync(&cfg)?;
+    ensure_private_dir_sync(&data)?;
+    ensure_private_dir_sync(&data.join("accounts"))?;
+    ensure_private_dir_sync(&data.join("logs"))?;
+    Ok(())
+}
+
 pub fn config_dir() -> PathBuf {
-    project_dirs()
-        .map(|d| d.config_dir().to_path_buf())
-        .unwrap_or_else(fallback_dir)
+    try_config_dir().unwrap_or_else(|err| panic!("{err}"))
 }
 
 pub fn data_dir() -> PathBuf {
-    project_dirs()
-        .map(|d| d.data_local_dir().to_path_buf())
-        .unwrap_or_else(fallback_dir)
+    try_data_dir().unwrap_or_else(|err| panic!("{err}"))
 }
 
 pub fn accounts_dir() -> PathBuf {
@@ -61,6 +86,10 @@ pub fn accounts_dir() -> PathBuf {
 
 pub fn icons_cache_dir() -> PathBuf {
     data_dir().join("icons")
+}
+
+pub fn try_logs_dir() -> Result<PathBuf> {
+    Ok(try_data_dir()?.join("logs"))
 }
 
 pub fn logs_dir() -> PathBuf {

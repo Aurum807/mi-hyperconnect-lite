@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$Version = "2.3.0",
+    [string]$Version = "2.3.1",
     [string]$DistRoot = "",
     [switch]$SkipBuild,
     [switch]$AllowStale
@@ -153,23 +153,28 @@ Copy-Item -LiteralPath (Join-Path $RepoRoot "CHANGELOG.md") "$pkgDir\CHANGELOG.m
 Copy-Item -LiteralPath (Join-Path $RepoRoot "README.md") "$pkgDir\README.md" -Force
 Copy-Item -LiteralPath (Join-Path $RepoRoot "scripts\bench-memory.ps1") "$pkgDir\scripts\bench-memory.ps1" -Force
 
-@'
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+function Write-BatNoBom([string]$Path, [string]$Content) {
+    [System.IO.File]::WriteAllText($Path, $Content, $utf8NoBom)
+}
+
+Write-BatNoBom "$pkgDir\启动小米互联轻量版.bat" @'
 @echo off
 chcp 65001 >nul
 start "" "%~dp0mi-hyperconnect.exe"
-'@ | Set-Content -Path "$pkgDir\启动小米互联轻量版.bat" -Encoding UTF8
+'@
 
-@'
+Write-BatNoBom "$pkgDir\启动纯后台服务.bat" @'
 @echo off
 chcp 65001 >nul
 start "" "%~dp0mi-hyperconnect.exe" --daemon
-'@ | Set-Content -Path "$pkgDir\启动纯后台服务.bat" -Encoding UTF8
+'@
 
-@'
+Write-BatNoBom "$pkgDir\发送文件.bat" @'
 @echo off
 chcp 65001 >nul
 start "" "%~dp0mi-hyperconnect.exe" --send-ui %*
-'@ | Set-Content -Path "$pkgDir\发送文件.bat" -Encoding UTF8
+'@
 
 @'
 param([switch]$Remove)
@@ -200,13 +205,13 @@ if (-not $Remove) {
 Read-Host "按回车键退出"
 '@ | Set-Content -Path "$pkgDir\scripts\config-firewall.ps1" -Encoding UTF8
 
-@'
+Write-BatNoBom "$pkgDir\配置防火墙放行(可选).bat" @'
 @echo off
 chcp 65001 >nul
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\config-firewall.ps1"
-'@ | Set-Content -Path "$pkgDir\配置防火墙放行(可选).bat" -Encoding UTF8
+'@
 
-@'
+Write-BatNoBom "$pkgDir\一键卸载还原.bat" @'
 @echo off
 chcp 65001 >nul
 echo 正在停止小米互联轻量版并移除开机自启与右键菜单项...
@@ -221,7 +226,7 @@ echo 如需清理本地账号凭证、配置与日志，请手动删除：
 echo   %LOCALAPPDATA%\aurum807\mi-hyperconnect-lite
 echo   %APPDATA%\aurum807\mi-hyperconnect-lite
 pause
-'@ | Set-Content -Path "$pkgDir\一键卸载还原.bat" -Encoding UTF8
+'@
 
 Compress-Archive -Path "$pkgDir\*" -DestinationPath $zipPath -Force
 

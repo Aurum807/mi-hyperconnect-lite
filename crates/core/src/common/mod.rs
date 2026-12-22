@@ -65,13 +65,67 @@ pub(crate) fn aes_decrypt(key: &[u8], data: &[u8]) -> Result<Vec<u8>> {
         .map_err(|_| anyhow::anyhow!("AES-256-GCM decryption failed"))
 }
 
+#[cfg(unix)]
+fn verify_unix_ancestors(dir: &Path, euid: u32) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    for ancestor in dir.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        let Ok(lmeta) = std::fs::symlink_metadata(ancestor) else {
+            continue;
+        };
+        let meta = if lmeta.file_type().is_symlink() {
+            ensure!(
+                lmeta.uid() == 0,
+                "refusing to traverse user-owned symlink ancestor: {}",
+                ancestor.display()
+            );
+            std::fs::metadata(ancestor)?
+        } else {
+            lmeta
+        };
+        ensure!(
+            meta.is_dir(),
+            "refusing to traverse non-directory ancestor: {}",
+            ancestor.display()
+        );
+        let uid = meta.uid();
+        ensure!(
+            uid == euid || uid == 0,
+            "refusing to traverse ancestor owned by another user: {}",
+            ancestor.display()
+        );
+        let mode = meta.mode();
+        if (mode & 0o022) != 0 {
+            ensure!(
+                uid == 0 && (mode & 0o1000) != 0,
+                "refusing to traverse group/world-writable non-sticky ancestor: {}",
+                ancestor.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Verifies an existing private directory without creating it (no-op if it does not exist).
+pub fn verify_private_dir_if_exists(dir: &Path) -> Result<()> {
+    if std::fs::symlink_metadata(dir).is_err() {
+        return Ok(());
+    }
+    ensure_private_dir_sync(dir)
+}
+
 pub fn ensure_private_dir_sync(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
         unsafe extern "C" {
             fn geteuid() -> u32;
         }
+        // SAFETY: `geteuid` takes no arguments and always succeeds.
+        let euid = unsafe { geteuid() };
+        verify_unix_ancestors(dir, euid)?;
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -82,8 +136,6 @@ pub fn ensure_private_dir_sync(dir: &Path) -> Result<()> {
             "refusing to use non-directory or symlink path: {}",
             dir.display()
         );
-        // SAFETY: `geteuid` takes no arguments and always succeeds.
-        let euid = unsafe { geteuid() };
         ensure!(
             meta.uid() == euid,
             "refusing to use private directory owned by another user: {}",
@@ -94,6 +146,16 @@ pub fn ensure_private_dir_sync(dir: &Path) -> Result<()> {
             "refusing to use group/world-writable private directory: {}",
             dir.display()
         );
+        if (meta.mode() & 0o077) != 0 {
+            let dir_file = std::fs::File::open(dir)?;
+            let fmeta = dir_file.metadata()?;
+            ensure!(
+                fmeta.dev() == meta.dev() && fmeta.ino() == meta.ino(),
+                "private directory changed while tightening permissions: {}",
+                dir.display()
+            );
+            dir_file.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+        }
     }
     #[cfg(not(unix))]
     {
@@ -111,6 +173,39 @@ pub fn ensure_private_dir_sync(dir: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Best-effort permission tightening (`0600`) for an existing owned regular file (e.g. rotated
+/// legacy `daemon.log` / `daemon.log.1` after upgrading on Unix).
+pub(crate) fn tighten_existing_private_file(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        unsafe extern "C" {
+            fn geteuid() -> u32;
+        }
+        let Ok(lmeta) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        if !lmeta.file_type().is_file() {
+            return;
+        }
+        // SAFETY: `geteuid` takes no arguments and always succeeds.
+        let euid = unsafe { geteuid() };
+        if lmeta.uid() != euid || (lmeta.mode() & 0o077) == 0 {
+            return;
+        }
+        if let Ok(file) = std::fs::File::open(path)
+            && let Ok(fmeta) = file.metadata()
+            && fmeta.dev() == lmeta.dev()
+            && fmeta.ino() == lmeta.ino()
+            && fmeta.uid() == euid
+        {
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 /// Opens (or creates) an append-only private file, rejecting symlinks/reparse points and
@@ -168,6 +263,25 @@ pub(crate) fn open_private_append_file(path: &Path) -> std::io::Result<std::fs::
         opts.access_mode(0x0016_0084);
     }
     let file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        unsafe extern "C" {
+            fn geteuid() -> u32;
+        }
+        // SAFETY: `geteuid` takes no arguments and always succeeds.
+        let euid = unsafe { geteuid() };
+        let fmeta = file.metadata()?;
+        if !fmeta.file_type().is_file() || fmeta.uid() != euid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing to append to file not owned by current user",
+            ));
+        }
+        if (fmeta.mode() & 0o077) != 0 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
     #[cfg(target_os = "windows")]
     if let Err(code) = win_acl::restrict_file_to_current_user(&file) {
         // Must not call `tracing::warn!` here: `logging.rs` invokes this function while
@@ -756,6 +870,31 @@ mod tests {
             .metadata()
             .expect("open_private_append_file handle must support metadata() for log rotation");
         assert_eq!(meta.len(), b"first-line\n".len() as u64);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_tightens_legacy_log_and_dir_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("mhc-unix-perm-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_private_dir_sync(&dir).unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        let log = dir.join("daemon.log");
+        std::fs::write(&log, b"old-line\n").unwrap();
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let f = open_private_append_file(&log).unwrap();
+        assert_eq!(f.metadata().unwrap().permissions().mode() & 0o777, 0o600);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

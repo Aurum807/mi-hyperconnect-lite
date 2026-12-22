@@ -23,8 +23,10 @@ struct RotatingState {
 
 impl RotatingState {
     fn open(path: PathBuf, backup: PathBuf) -> io::Result<Self> {
+        super::tighten_existing_private_file(&backup);
         let written = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         if written > MAX_LOG_BYTES {
+            super::tighten_existing_private_file(&path);
             let _ = std::fs::remove_file(&backup);
             let _ = std::fs::rename(&path, &backup);
         }
@@ -121,6 +123,9 @@ impl Write for FileGuard<'_> {
             if w.write_all(buf).is_ok() {
                 Some(w.buffer().len())
             } else {
+                // Drop the invalidated handle so subsequent writes retry reopening after backoff.
+                st.writer = None;
+                st.next_reopen_retry = Some(Instant::now() + ROTATE_RETRY_BACKOFF);
                 None
             }
         } else {
@@ -171,23 +176,27 @@ pub fn init_logging_for(role: &str, level: &str) {
         "daemon" | "ui" | "cli" => role,
         _ => "app",
     };
-    let log_dir = crate::paths::logs_dir();
-    let dir_ok = super::ensure_private_dir_sync(&log_dir).is_ok();
-    let log_path = log_dir.join(format!("{safe_role}.log"));
-    let backup_path = log_dir.join(format!("{safe_role}.log.1"));
+    let log_dir = crate::paths::try_logs_dir().ok();
+    let dir_ok = log_dir
+        .as_deref()
+        .is_some_and(|dir| super::ensure_private_dir_sync(dir).is_ok());
 
-    if dir_ok && let Ok(state) = RotatingState::open(log_path, backup_path) {
-        let writer = FileMakeWriter(Arc::new(Mutex::new(state)));
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_target(true)
-            .with_ansi(false)
-            .with_writer(writer)
-            .try_init();
-    } else {
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_target(true)
-            .try_init();
+    if dir_ok && let Some(log_dir) = log_dir {
+        let log_path = log_dir.join(format!("{safe_role}.log"));
+        let backup_path = log_dir.join(format!("{safe_role}.log.1"));
+        if let Ok(state) = RotatingState::open(log_path, backup_path) {
+            let writer = FileMakeWriter(Arc::new(Mutex::new(state)));
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_target(true)
+                .with_ansi(false)
+                .with_writer(writer)
+                .try_init();
+            return;
+        }
     }
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(true)
+        .try_init();
 }

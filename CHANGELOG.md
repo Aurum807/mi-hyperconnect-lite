@@ -1,5 +1,30 @@
 # Changelog
 
+## v2.3.1 (2026-12-22)
+
+**安全依赖升级与 CI 审计修复：清零 `cargo-audit` 全部高危漏洞与 unsound 警告 · 修复 dsh 审查 3 项残留问题**
+
+### 安全与依赖修复
+- **清零 `cargo-audit` 漏洞与 unsound 警告（`Cargo.toml`、`Cargo.lock`、`account.rs`、`auth.rs`）**：
+  - 依赖总数由 `608` 精简至 `536`：`3 vulnerabilities` → **`0`**，`1 unsound` → **`0`**，`9 unmaintained` → **`2`**（仅剩 macOS `metal` 链路的 `paste` 与上游 `ab_glyph`/`epaint` 依赖的 `ttf-parser`）；
+  - 升级 RustCrypto 协议栈（`p256 0.14`、`ecdsa 0.17`、`x509-cert 0.3`、`der 0.8`、`spki 0.8`、`pkcs8 0.11`、`signature 3`、`sha1/sha2 0.11`、`hkdf 0.13`），消除 `crypto-bigint 0.5.5` 计时侧信道通告（`RUSTSEC-2026-0387`）；
+  - 移除 `eframe` 默认 `accesskit` 特性，消除 `quick-xml 0.30.0` 两项高危 DoS 漏洞（`RUSTSEC-2026-0194`、`RUSTSEC-2026-0195`）及 `zbus_names 3`/`zvariant 4` 告警；
+  - 升级 `tray-icon 0.28`（`libappindicator 0.10` / `gtk 0.19` / `glib 0.22`）与 `rfd 0.18`（MSRV 同步调整为 `1.92`），消除 Linux `glib 0.18.5` unsound 警告（`RUSTSEC-2024-0429`）及 `proc-macro-error` / `zbus 5` 未维护告警。
+- **CI `audit` 任务最小权限修复（`.github/workflows/ci-release.yml`）**：
+  - 工作流顶层收敛为 `contents: read`，为 `audit` 任务单独授予 `checks: write` 解决 `Resource not accessible by integration` 报错，为 `release` 任务单独授予 `contents: write`。
+
+### dsh `v2.3.0` 审查残留修复与细节加固
+- **消除 Unix `/tmp` 可预建目录回退并前置根目录校验（`paths.rs`、`common/mod.rs`、`main.rs`、`config.rs`、`account.rs`）**：
+  - 移除 Unix 下 `/tmp/mi-hyperconnect-lite-<euid>` 回退路径，新增 `try_config_dir()`/`try_data_dir()`/`ensure_trusted_app_dirs()`，在读取日志、配置与账号（含 `--send` CLI）前先校验目录及祖先归属与权限并 fail-closed。
+- **Unix 升级后自动收紧旧日志与目录权限（`common/mod.rs`、`common/logging.rs`）**：
+  - `ensure_private_dir_sync` 与 `open_private_append_file` 对当前用户拥有的既有 `0755` 目录及 `0644` 日志（含轮转备份 `.log.1`）自动通过打开后的句柄收紧为 `0700` / `0600`。
+- **严格校验 `userId`（`identity/qr.rs`）**：
+  - 仅接受非空且非 `"null"` 的字符串或正整数，避免缺失/`null` 时生成 `accounts/null-pc`；补充单测。
+- **其它加固与打包修复**：
+  - `clipboard/fetch.rs` 序列号比对改为 `u32::from(sequence)`、`clipboard/mod.rs` 在 `send_networking` 成功后才递增发布代际、`mishare/express.rs` 校验 `lanes` 范围 `1..=16`、`config.rs` 不可读配置备份改用 `create_new` + `0600`、`scripts/package-release.ps1` 以无 BOM UTF-8 生成 `.bat` 启动脚本。
+
+---
+
 ## v2.3.0 (2026-12-22)
 
 **全面安全与稳定性加固：会话抗畸形帧、剪贴板缓存/基线/敏感内容保护、IPC 双向挑战应答、MiShare 落盘与 MOTW 竞态消除、KCP C 层 OOM 防护**
@@ -15,6 +40,7 @@
   - 媒体通道补充代际标识、`MAX_ACCEPTED_CHANNELS` 上限、发送字节预算与发送截止时间。
 - **IPC 双向 HMAC-SHA256 挑战应答与认证隔离（`ipc.rs`、`identity/account.rs`）**：
   - IPC 握手升级为双向随机 nonce + HMAC-SHA256 挑战应答（token 不再明文上线），并增加写超时与 512 KiB 行上限；
+  - 修复 IPC 客户端握手后 `BufReader::into_inner()` 丢弃预读缓冲导致吞掉初始化事件的问题（改为直接移入读取线程并复用 `reader`）；
   - `account.rs` 统一使用禁重定向 HTTP 客户端，在写入 `cert2.pem`/`cert3.pem` 前先在内存中完成证书链签发者与签名校验，并为扫码登录临时目录 `.staging/<uuid>` 引入 RAII `StagingDirGuard` 自动清理。
 
 ### 文件互传、剪贴板与日志可靠性

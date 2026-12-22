@@ -230,10 +230,7 @@ impl QrLogin {
         );
         let mut credentials = Credentials {
             sid: self.sid.clone(),
-            user_id: authorized["userId"]
-                .as_str()
-                .map(str::to_string)
-                .unwrap_or_else(|| authorized["userId"].to_string()),
+            user_id: parse_user_id(&authorized["userId"])?,
             c_user_id: authorized["cUserId"].as_str().unwrap_or_default().into(),
             security: required(&authorized, "ssecurity")?.into(),
             service_token: String::new(),
@@ -292,6 +289,35 @@ impl QrLogin {
     }
 }
 
+fn parse_user_id(value: &serde_json::Value) -> Result<String> {
+    match value {
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            ensure!(
+                !trimmed.is_empty(),
+                "authorization response has empty userId"
+            );
+            ensure!(
+                !trimmed.eq_ignore_ascii_case("null"),
+                "authorization response has invalid userId"
+            );
+            Ok(trimmed.to_owned())
+        }
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                ensure!(i > 0, "authorization response has invalid userId");
+                Ok(i.to_string())
+            } else if let Some(u) = n.as_u64() {
+                ensure!(u > 0, "authorization response has invalid userId");
+                Ok(u.to_string())
+            } else {
+                anyhow::bail!("authorization response userId must be an integer or string");
+            }
+        }
+        _ => anyhow::bail!("authorization response missing valid userId"),
+    }
+}
+
 fn service_token(sid: &str, headers: &[String]) -> Option<String> {
     let specific_name = format!("{sid}_serviceToken");
     let (mut specific, mut generic) = (None, None);
@@ -307,4 +333,35 @@ fn service_token(sid: &str, headers: &[String]) -> Option<String> {
         }
     }
     specific.or(generic)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_user_id;
+    use serde_json::json;
+
+    #[test]
+    fn parse_user_id_accepts_only_valid_strings_or_positive_integers() {
+        assert_eq!(parse_user_id(&json!("123456789")).unwrap(), "123456789");
+        assert_eq!(parse_user_id(&json!(" 987654 ")).unwrap(), "987654");
+        assert_eq!(parse_user_id(&json!(123456789u64)).unwrap(), "123456789");
+        for bad in [
+            json!(null),
+            json!(""),
+            json!("   "),
+            json!("null"),
+            json!("NULL"),
+            json!(0),
+            json!(-42),
+            json!(12.5),
+            json!(true),
+            json!([]),
+            json!({}),
+        ] {
+            assert!(
+                parse_user_id(&bad).is_err(),
+                "expected invalid userId to be rejected: {bad}"
+            );
+        }
+    }
 }

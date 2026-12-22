@@ -474,14 +474,14 @@ impl Clipboard {
             history.insert(sequence, local);
             prune_local_history(&mut history, epoch_ms());
         }
-        self.inner.context.generation.fetch_add(1, Ordering::AcqRel);
-        self.inner.context.updates.send_replace(());
         if let Err(err) = self.inner.context.session.send_networking(1, &frame).await {
             let mut history =
                 crate::common::lock_or_recover(&self.inner.context.local, "clipboard.local");
             history.remove(&sequence);
             return Err(err);
         }
+        self.inner.context.generation.fetch_add(1, Ordering::AcqRel);
+        self.inner.context.updates.send_replace(());
         self.inner.context.session.report_phase(format!(
             "clipboard: published sequence={sequence} items={}; retaining content for phone fetch",
             advertisement.mimes.len()
