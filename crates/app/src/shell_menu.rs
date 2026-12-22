@@ -462,12 +462,11 @@ mod imp {
         Ok(())
     }
     pub fn ensure_registered(_enabled: bool) {}
-    pub fn registration_status() -> (bool, bool) {
-        (false, false)
-    }
 }
 
-pub use imp::{ensure_registered, registration_status, set_enabled};
+#[cfg(target_os = "windows")]
+pub use imp::registration_status;
+pub use imp::{ensure_registered, set_enabled};
 
 #[cfg(test)]
 mod tests {

@@ -24,6 +24,7 @@ impl OfferResponder {
         }
     }
 
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn is_closed(&self) -> bool {
         self.tx
             .lock()
@@ -40,6 +41,7 @@ impl std::fmt::Debug for OfferResponder {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub struct ClipboardToastPayload {
     pub direction: String,
     pub preview: String,
@@ -49,6 +51,7 @@ pub struct ClipboardToastPayload {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub enum PopupUpdate {
     Transfer(Option<TransferSnapshot>),
     Clipboard(ClipboardToastPayload),

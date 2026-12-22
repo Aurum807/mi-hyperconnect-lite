@@ -685,6 +685,7 @@ impl MiApp {
         frame: &eframe::Frame,
         width: f32,
     ) {
+        let _ = frame;
         let subtitle = match self.screen {
             Screen::Login => format!("v{} · 轻量后台版", env!("CARGO_PKG_VERSION")),
             Screen::Settings if self.feature_hub_mode => {

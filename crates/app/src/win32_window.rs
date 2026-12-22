@@ -180,6 +180,7 @@ pub fn apply_rounded_corners(_frame: &eframe::Frame) {}
 pub fn attach_parent_console() {}
 
 #[cfg(not(target_os = "windows"))]
+#[allow(dead_code)]
 pub fn begin_drag(_frame: &eframe::Frame) {}
 
 #[cfg(not(target_os = "windows"))]
