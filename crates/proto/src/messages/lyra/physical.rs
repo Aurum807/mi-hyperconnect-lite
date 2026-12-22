@@ -88,7 +88,7 @@ impl PhysicalFrame {
         }
     }
 
-    pub fn encode(&self) -> Vec<u8> {
+    fn encode_outer(&self) -> Vec<u8> {
         let mut inner = pb::PhysicalFrameInner {
             id: (self.id != 0).then_some(self.id),
             kind: Some(self.body.kind()),
@@ -106,7 +106,15 @@ impl PhysicalFrame {
         let outer = pb::PhysicalOuter {
             envelope: Some(pb::PhysicalEnvelope { frame: Some(inner) }),
         };
-        wire::mesh(1, &outer.encode_to_vec())
+        outer.encode_to_vec()
+    }
+
+    pub fn try_encode(&self) -> Result<Vec<u8>> {
+        wire::try_mesh(1, &self.encode_outer())
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        wire::mesh(1, &self.encode_outer())
     }
 
     pub fn decode(data: &[u8]) -> Result<Self> {

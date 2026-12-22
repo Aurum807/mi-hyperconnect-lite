@@ -1,5 +1,5 @@
 //! Cross-platform Xiaomi Lyra identity, pure-Rust P-256 device certificates, and multi-account store.
-use super::http::{account_post, required};
+use super::http::{account_post, build_no_redirect_client, required};
 use crate::{
     Result,
     common::{ensure_private_dir_sync, epoch_secs, save_private, write_private_file_sync},
@@ -15,13 +15,12 @@ use der::{
 use ecdsa::signature::{Signer, Verifier};
 use p256::ecdsa::{DerSignature, SigningKey, VerifyingKey};
 use pkcs8::{DecodePrivateKey, EncodePrivateKey};
-use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use spki::{AlgorithmIdentifierOwned, DecodePublicKey, EncodePublicKey, SubjectPublicKeyInfoOwned};
 use std::{
     path::{Path, PathBuf},
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 use x509_cert::{
     Certificate,
@@ -51,21 +50,25 @@ fn validate_dates(cert: &Certificate) -> Result<()> {
 }
 
 pub(crate) fn extract_common_name(cert: &Certificate) -> Result<String> {
+    let mut found: Option<String> = None;
     for rdn in &cert.tbs_certificate.subject.0 {
         for atv in rdn.0.iter() {
             if atv.oid == OID_CN {
+                ensure!(found.is_none(), "certificate has multiple CN attributes");
                 let tag = atv.value.tag();
-                if matches!(
+                let value = if matches!(
                     tag,
                     Tag::Utf8String | Tag::PrintableString | Tag::Ia5String | Tag::TeletexString
                 ) {
-                    return Ok(std::str::from_utf8(atv.value.value())?.to_owned());
-                }
-                return Ok(String::from_utf8_lossy(atv.value.value()).into_owned());
+                    std::str::from_utf8(atv.value.value())?.to_owned()
+                } else {
+                    String::from_utf8_lossy(atv.value.value()).into_owned()
+                };
+                found = Some(value);
             }
         }
     }
-    anyhow::bail!("certificate missing CN")
+    found.context("certificate missing CN")
 }
 
 pub(crate) fn extract_verifying_key(cert: &Certificate) -> Result<VerifyingKey> {
@@ -420,6 +423,10 @@ impl Account {
     fn validate(&self) -> Result<()> {
         validate_dates(&self.cert2)?;
         validate_dates(&self.cert3)?;
+        ensure!(
+            self.cert3.tbs_certificate.issuer == self.cert2.tbs_certificate.subject,
+            "device certificate issuer does not match account certificate subject"
+        );
         let name = extract_common_name(&self.cert3)?;
         ensure!(
             name == device_subject(&self.uid, &self.device_id, self.device_type),
@@ -458,19 +465,18 @@ impl Account {
                 "directory is already registered as device type {existing_type}"
             );
         }
-        let client = Client::new();
-        let cert2 = account_post(
+        let client = build_no_redirect_client(Duration::from_secs(25))?;
+        let cert2_resp = account_post(
             &client,
             &credentials,
             "/appgateway/miot/miconnect_server/MiconnectService/common/lv2Cert",
             b"{}",
         )
         .await?;
-        save_private(
-            &directory.join("cert2.pem"),
-            required(&cert2, "cert")?.as_bytes(),
-        )
-        .await?;
+        let cert2_pem = required(&cert2_resp, "cert")?;
+        let parsed_cert2 = Certificate::from_pem(cert2_pem.as_bytes())
+            .context("invalid lv2Cert PEM returned by Xiaomi server")?;
+        validate_dates(&parsed_cert2)?;
         if !device_path.exists() {
             let prefix = if cfg!(windows) { "win" } else { "linux" };
             let value = serde_json::json!({
@@ -518,19 +524,31 @@ impl Account {
         });
         let mut json = serde_json::to_vec(&payload)?;
         json.push(b'\n');
-        let cert3 = account_post(
+        let cert3_resp = account_post(
             &client,
             &credentials,
             "/appgateway/miot/miconnect_server/MiconnectService/common/lyra/getCert",
             &json,
         )
         .await?;
-        save_private(
-            &directory.join("cert3.pem"),
-            required(&cert3, "cert")?.as_bytes(),
-        )
-        .await?;
-        Self::load_profile(directory, profile).await
+        let cert3_pem = required(&cert3_resp, "cert")?;
+        let parsed_cert3 = Certificate::from_pem(cert3_pem.as_bytes())
+            .context("invalid device cert PEM returned by Xiaomi server")?;
+        // Validate cert2 + cert3 chain in memory before writing either PEM to disk.
+        let candidate = Self {
+            directory: directory.to_path_buf(),
+            uid: credentials.user_id,
+            device_id: device_id.to_owned(),
+            device_type,
+            region: credentials.region,
+            pkey,
+            cert2: parsed_cert2,
+            cert3: parsed_cert3,
+        };
+        candidate.validate()?;
+        save_private(&directory.join("cert2.pem"), cert2_pem.as_bytes()).await?;
+        save_private(&directory.join("cert3.pem"), cert3_pem.as_bytes()).await?;
+        Ok(candidate)
     }
 }
 
@@ -674,12 +692,35 @@ impl AccountStore {
         Ok(dir)
     }
 
+    pub fn new_staging_guard(&self) -> Result<StagingDirGuard> {
+        self.new_staging_dir().map(StagingDirGuard::new)
+    }
+
     pub async fn commit_credentials(
         &self,
         staging_dir: &Path,
         credentials: &Credentials,
         profile: DeviceProfile,
     ) -> Result<AccountRecord> {
+        self.commit_credentials_if(staging_dir, credentials, profile, || true)
+            .await?
+            .context("credential commit unexpectedly cancelled")
+    }
+
+    pub async fn commit_credentials_if<F>(
+        &self,
+        staging_dir: &Path,
+        credentials: &Credentials,
+        profile: DeviceProfile,
+        allow_commit: F,
+    ) -> Result<Option<AccountRecord>>
+    where
+        F: Fn() -> bool,
+    {
+        if !allow_commit() {
+            let _ = tokio::fs::remove_dir_all(staging_dir).await;
+            return Ok(None);
+        }
         ensure!(
             !credentials.user_id.trim().is_empty(),
             "account credentials missing user_id"
@@ -693,6 +734,9 @@ impl AccountStore {
         )
         .await?;
         let _ = tokio::fs::remove_dir_all(staging_dir).await;
+        if !allow_commit() {
+            return Ok(None);
+        }
 
         let mut index = self.load_index()?;
         let record = AccountRecord {
@@ -712,7 +756,7 @@ impl AccountStore {
         }
         index.active_id = Some(id);
         self.save_index(&index)?;
-        Ok(record)
+        Ok(Some(record))
     }
 
     pub async fn complete_login(
@@ -721,12 +765,74 @@ impl AccountStore {
         credentials: &Credentials,
         profile: DeviceProfile,
     ) -> Result<(AccountRecord, Account)> {
-        let record = self
-            .commit_credentials(staging_dir, credentials, profile)
-            .await?;
-        let dir = self.account_dir(&record.id)?;
-        let account = Account::register_profile(&dir, profile).await?;
-        Ok((record, account))
+        self.complete_login_if(staging_dir, credentials, profile, || true)
+            .await?
+            .context("login completion unexpectedly cancelled")
+    }
+
+    pub async fn complete_login_if<F>(
+        &self,
+        staging_dir: &Path,
+        credentials: &Credentials,
+        profile: DeviceProfile,
+        allow_commit: F,
+    ) -> Result<Option<(AccountRecord, Account)>>
+    where
+        F: Fn() -> bool,
+    {
+        if !allow_commit() {
+            let _ = tokio::fs::remove_dir_all(staging_dir).await;
+            return Ok(None);
+        }
+        ensure!(
+            !credentials.user_id.trim().is_empty(),
+            "account credentials missing user_id"
+        );
+        let id = format!("{}-{}", credentials.user_id.trim(), profile.slug());
+        let target_dir = self.account_dir(&id)?;
+        let existed_before = target_dir.exists();
+        ensure_private_dir_sync(&target_dir)?;
+        save_private(
+            &target_dir.join("credentials.json"),
+            &serde_json::to_vec_pretty(credentials)?,
+        )
+        .await?;
+        let account = match Account::register_profile(&target_dir, profile).await {
+            Ok(account) => account,
+            Err(err) => {
+                if !existed_before {
+                    let _ = tokio::fs::remove_dir_all(&target_dir).await;
+                }
+                return Err(err);
+            }
+        };
+        let _ = tokio::fs::remove_dir_all(staging_dir).await;
+        // Re-check epoch after network registration before publishing `active_id` in `index.json`.
+        if !allow_commit() {
+            if !existed_before {
+                let _ = tokio::fs::remove_dir_all(&target_dir).await;
+            }
+            return Ok(None);
+        }
+        let mut index = self.load_index()?;
+        let record = AccountRecord {
+            id: id.clone(),
+            user_id: credentials.user_id.trim().to_owned(),
+            profile,
+            region: credentials.region,
+            label: String::new(),
+            avatar_path: None,
+        };
+        if let Some(existing) = index.accounts.iter_mut().find(|r| r.id == id) {
+            existing.user_id = record.user_id.clone();
+            existing.profile = profile;
+            existing.region = credentials.region;
+        } else {
+            index.accounts.push(record.clone());
+        }
+        index.active_id = Some(id);
+        self.save_index(&index)?;
+        Ok(Some((record, account)))
     }
 
     pub async fn load_active(&self) -> Result<Option<(AccountRecord, Account)>> {
@@ -756,6 +862,87 @@ impl AccountStore {
         }
         Ok(())
     }
+}
+
+/// RAII guard removing a temporary login staging directory on drop unless disarmed.
+pub struct StagingDirGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl StagingDirGuard {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn cleanup_stale_staging_dirs_in(staging_root: &Path) -> usize {
+    let Ok(root_meta) = std::fs::symlink_metadata(staging_root) else {
+        return 0;
+    };
+    if is_symlink_or_reparse(&root_meta) || !root_meta.is_dir() {
+        return 0;
+    }
+    let Ok(entries) = std::fs::read_dir(staging_root) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if uuid::Uuid::parse_str(name_str).is_err() {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+            continue;
+        }
+        if std::fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Removes orphaned login staging directories under `<accounts_dir>/.staging`.
+pub fn cleanup_stale_staging_dirs() -> usize {
+    cleanup_stale_staging_dirs_in(&crate::paths::accounts_dir().join(".staging"))
 }
 
 fn validate_account_id(id: &str) -> Result<()> {
@@ -791,5 +978,33 @@ mod tests {
         assert_eq!(ServiceRegion::parse_slug("eu"), Some(ServiceRegion::De));
         assert_eq!(DeviceProfile::Pc.device_type(), 4);
         assert_eq!(DeviceProfile::OtherPc.device_type(), 21);
+    }
+
+    #[test]
+    fn staging_dir_guard_cleans_up_unless_disarmed_and_sweeps_orphans() {
+        let root = std::env::temp_dir().join(format!("mhc-staging-{}", uuid::Uuid::new_v4()));
+        let store = AccountStore::new(&root);
+
+        let dropped_path = {
+            let guard = store.new_staging_guard().unwrap();
+            let p = guard.path().to_path_buf();
+            std::fs::write(p.join("credentials.json"), b"temp").unwrap();
+            assert!(p.exists());
+            p
+        };
+        assert!(!dropped_path.exists());
+
+        let kept_path = {
+            let mut guard = store.new_staging_guard().unwrap();
+            let p = guard.path().to_path_buf();
+            std::fs::write(p.join("qr.png"), b"png").unwrap();
+            guard.disarm();
+            p
+        };
+        assert!(kept_path.exists());
+        assert_eq!(cleanup_stale_staging_dirs_in(&root.join(".staging")), 1);
+        assert!(!kept_path.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

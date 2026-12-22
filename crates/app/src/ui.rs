@@ -47,6 +47,9 @@ pub const WIN_H_SETTINGS: f32 = 790.0;
 pub const WIN_H_LAUNCH: f32 = 564.0;
 pub const WIN_H_SEND: f32 = 520.0;
 pub const WIN_H_SEND_CONTEXT: f32 = 444.0;
+const MAX_AVATAR_BYTES: u64 = 20 * 1024 * 1024;
+const DIAG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const SEND_AWAITING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SendUiMode {
@@ -99,6 +102,7 @@ pub struct MiApp {
     send_queue: Vec<PathBuf>,
     send_mode: SendUiMode,
     send_awaiting_result: bool,
+    send_awaiting_since: Option<std::time::Instant>,
     send_result_overlay: Option<(bool, String, std::time::Instant)>,
     transfer: Option<TransferSnapshot>,
     logs: VecDeque<String>,
@@ -115,10 +119,17 @@ pub struct MiApp {
     show_logs_modal: bool,
     show_diagnostics_modal: bool,
     diag_report: Option<DiagnosticReport>,
+    diag_rx: Option<std::sync::mpsc::Receiver<DiagnosticReport>>,
+    diag_deadline: Option<std::time::Instant>,
+    diag_timed_out: bool,
     diag_copied: bool,
     path_text: String,
     dir_presets: Vec<(&'static str, PathBuf)>,
     dir_exists: bool,
+    dir_check_rx: Option<std::sync::mpsc::Receiver<(u64, bool)>>,
+    dir_check_gen: u64,
+    dir_check_due_at: Option<std::time::Instant>,
+    dir_check_started_at: Option<std::time::Instant>,
     rounded_applied: bool,
     window_visible: Arc<AtomicBool>,
 }
@@ -196,12 +207,15 @@ impl MiApp {
                 }
                 Err(e) => {
                     tracing::warn!("IPC unavailable, falling back to in-process daemon: {e:#}");
+                    let popup_tx = crate::popup_win32::spawn_popup_thread();
+                    let confirm_fn = crate::popup_win32::make_confirm_offer_fn(popup_tx);
                     // Non-primary fallback: skip destructive P2P/partial startup cleanup.
                     let h = crate::daemon::spawn_daemon_with_sink(
                         config.clone(),
                         false,
                         |_| {},
                         Some((cc.egui_ctx.clone(), window_visible.clone())),
+                        Some(confirm_fn),
                     );
                     if config.setup_completed {
                         let _ = h.tx.try_send(DaemonCommand::StartService);
@@ -221,7 +235,26 @@ impl MiApp {
             }
         };
         let dir_presets = build_dir_presets();
-        let dir_exists = config.receive_dir.exists();
+        let (dir_exists, dir_check_rx, dir_check_gen, dir_check_started_at) = if preview_mode {
+            (true, None, 0, None)
+        } else {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let path = config.receive_dir.clone();
+            let ctx_wake = cc.egui_ctx.clone();
+            let started = std::thread::Builder::new()
+                .name("mi-dir-check".into())
+                .spawn(move || {
+                    let exists = path.exists();
+                    let _ = tx.send((1u64, exists));
+                    ctx_wake.request_repaint();
+                })
+                .ok();
+            if started.is_some() {
+                (false, Some(rx), 1, Some(std::time::Instant::now()))
+            } else {
+                (false, None, 1, None)
+            }
+        };
 
         let connected_peers = if preview_mode {
             vec![
@@ -252,6 +285,7 @@ impl MiApp {
             send_queue: initial_send_files,
             send_mode,
             send_awaiting_result: false,
+            send_awaiting_since: None,
             send_result_overlay: None,
             transfer: None,
             logs: VecDeque::from([format!(
@@ -275,10 +309,17 @@ impl MiApp {
             show_logs_modal: false,
             show_diagnostics_modal: preview_step == Some(4),
             diag_report: (preview_step == Some(4)).then(diagnostics::demo_report),
+            diag_rx: None,
+            diag_deadline: None,
+            diag_timed_out: false,
             diag_copied: false,
             path_text,
             dir_presets,
             dir_exists,
+            dir_check_rx,
+            dir_check_gen,
+            dir_check_due_at: None,
+            dir_check_started_at,
             rounded_applied: false,
             window_visible,
         }
@@ -349,15 +390,164 @@ impl MiApp {
         }
     }
 
+    fn start_diagnostics(&mut self, ctx: &egui::Context) {
+        if self.diag_rx.is_some() {
+            return;
+        }
+        self.diag_report = None;
+        self.diag_copied = false;
+        self.diag_timed_out = false;
+        let cfg = self.config.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx_wake = ctx.clone();
+        match std::thread::Builder::new()
+            .name("mi-diagnostics".into())
+            .spawn(move || {
+                let report = diagnostics::run_diagnostics(&cfg);
+                let _ = tx.send(report);
+                ctx_wake.request_repaint();
+            }) {
+            Ok(_) => {
+                self.diag_rx = Some(rx);
+                self.diag_deadline = Some(std::time::Instant::now() + DIAG_TIMEOUT);
+            }
+            Err(err) => {
+                self.diag_deadline = None;
+                tracing::warn!("failed to spawn diagnostics thread: {err}");
+            }
+        }
+    }
+
+    fn poll_diagnostics(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.diag_rx.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(report) => {
+                self.diag_report = Some(report);
+                self.diag_rx = None;
+                self.diag_deadline = None;
+                self.diag_timed_out = false;
+                ctx.request_repaint();
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                if self
+                    .diag_deadline
+                    .is_some_and(|d| std::time::Instant::now() >= d)
+                {
+                    tracing::warn!("diagnostics timed out after {}s", DIAG_TIMEOUT.as_secs());
+                    self.diag_rx = None;
+                    self.diag_deadline = None;
+                    self.diag_timed_out = true;
+                    ctx.request_repaint();
+                } else {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(120));
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.diag_rx = None;
+                self.diag_deadline = None;
+            }
+        }
+    }
+
+    fn spawn_dir_exists_check(&mut self, ctx: &egui::Context, path: PathBuf) {
+        if self.preview_mode {
+            return;
+        }
+        self.dir_check_gen = self.dir_check_gen.wrapping_add(1);
+        let check_gen = self.dir_check_gen;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx_wake = ctx.clone();
+        if std::thread::Builder::new()
+            .name("mi-dir-check".into())
+            .spawn(move || {
+                let exists = path.exists();
+                let _ = tx.send((check_gen, exists));
+                ctx_wake.request_repaint();
+            })
+            .is_ok()
+        {
+            self.dir_check_rx = Some(rx);
+            self.dir_check_started_at = Some(std::time::Instant::now());
+        }
+    }
+
+    fn schedule_dir_exists_check(&mut self, ctx: &egui::Context, delay_ms: u64) {
+        if self.preview_mode {
+            return;
+        }
+        if delay_ms == 0 {
+            self.dir_check_due_at = None;
+            let path = self.config.receive_dir.clone();
+            self.spawn_dir_exists_check(ctx, path);
+        } else {
+            self.dir_check_due_at =
+                Some(std::time::Instant::now() + std::time::Duration::from_millis(delay_ms));
+            ctx.request_repaint_after(std::time::Duration::from_millis(delay_ms));
+        }
+    }
+
+    fn poll_dir_exists_check(&mut self, ctx: &egui::Context) {
+        if let Some(due) = self.dir_check_due_at {
+            if std::time::Instant::now() >= due {
+                self.dir_check_due_at = None;
+                let path = self.config.receive_dir.clone();
+                self.spawn_dir_exists_check(ctx, path);
+            } else {
+                let wait = due.saturating_duration_since(std::time::Instant::now());
+                ctx.request_repaint_after(wait);
+            }
+        }
+        let Some(rx) = self.dir_check_rx.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok((check_gen, exists)) => {
+                if check_gen == self.dir_check_gen {
+                    self.dir_exists = exists;
+                    self.dir_check_rx = None;
+                    self.dir_check_started_at = None;
+                    ctx.request_repaint();
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                if self
+                    .dir_check_started_at
+                    .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(10))
+                {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(120));
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.dir_check_rx = None;
+                self.dir_check_started_at = None;
+            }
+        }
+    }
+
     fn drain_events(&mut self, ctx: &egui::Context) {
         let Some(daemon) = &self.daemon else {
             return;
         };
         let mut pending_avatar: Option<PathBuf> = None;
-        while let Ok(ev) = daemon.rx.try_recv() {
+        let mut daemon_disconnected = false;
+        loop {
+            let ev = match daemon.rx.try_recv() {
+                Ok(ev) => ev,
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    daemon_disconnected = true;
+                    break;
+                }
+            };
             match ev {
                 DaemonEvent::AccountUpdated(rec) => {
                     pending_avatar = rec.as_ref().and_then(|r| r.avatar_path.clone());
+                    handle_account_updated_send_state(
+                        &mut self.send_awaiting_result,
+                        &mut self.send_awaiting_since,
+                    );
                     if rec.is_some() {
                         self.show_qr_panel = false;
                         // Release QR texture immediately after login (fixes AUDIT 1.3).
@@ -366,7 +556,7 @@ impl MiApp {
                     self.account = rec;
                 }
                 DaemonEvent::QrReady { png_bytes } => {
-                    if let Ok(img) = image::load_from_memory(&png_bytes) {
+                    if let Ok(img) = mi_core::common::decode_image_limited(&png_bytes) {
                         let rgba = img.to_rgba8();
                         let size = [rgba.width() as usize, rgba.height() as usize];
                         let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
@@ -388,25 +578,23 @@ impl MiApp {
                 }
                 DaemonEvent::SessionState(s) => self.session_status = s,
                 DaemonEvent::TransferUpdated(t) => {
-                    if let Some(ref tr) = t
-                        && self.screen == Screen::SendFiles
-                        && self.send_awaiting_result
-                        && tr.done
-                        && tr.direction.starts_with("发送")
-                    {
-                        self.send_awaiting_result = false;
-                        let detail = if tr.failed {
-                            tr.status.clone()
-                        } else {
-                            tr.direction.clone()
-                        };
-                        self.send_result_overlay = Some((
-                            !tr.failed,
-                            detail,
-                            std::time::Instant::now() + std::time::Duration::from_secs(2),
-                        ));
-                        self.send_queue.clear();
-                        ctx.request_repaint_after(std::time::Duration::from_millis(80));
+                    if let Some(ref tr) = t {
+                        let now = std::time::Instant::now();
+                        if self.send_awaiting_result && !tr.done && tr.direction.starts_with("发送")
+                        {
+                            self.send_awaiting_since = Some(now);
+                        }
+                        if handle_terminal_send_transfer(
+                            tr,
+                            self.screen == Screen::SendFiles,
+                            &mut self.send_awaiting_result,
+                            &mut self.send_awaiting_since,
+                            &mut self.send_queue,
+                            &mut self.send_result_overlay,
+                            now,
+                        ) {
+                            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+                        }
                     }
                     self.transfer = t;
                 }
@@ -419,10 +607,20 @@ impl MiApp {
                 }
             }
         }
+        if daemon_disconnected
+            && handle_send_channel_disconnected(
+                &mut self.send_awaiting_result,
+                &mut self.send_awaiting_since,
+                &mut self.send_result_overlay,
+                std::time::Instant::now(),
+            )
+        {
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        }
         if let Some(path) = pending_avatar
             && self.avatar_loaded_path.as_ref() != Some(&path)
-            && let Ok(bytes) = std::fs::read(&path)
-            && let Ok(img) = image::load_from_memory(&bytes)
+            && let Ok(bytes) = read_file_capped(&path, MAX_AVATAR_BYTES)
+            && let Ok(img) = mi_core::common::decode_image_limited(&bytes)
         {
             let masked = make_circular_rgba(&img, 152);
             let color = egui::ColorImage::from_rgba_unmultiplied([152, 152], &masked);
@@ -433,7 +631,7 @@ impl MiApp {
     }
 
     fn save_config(&mut self, ctx: &egui::Context) {
-        self.dir_exists = self.config.receive_dir.exists();
+        self.schedule_dir_exists_check(ctx, 0);
         if let Some(d) = &self.daemon {
             let _ =
                 d.tx.try_send(DaemonCommand::UpdateConfig(self.config.clone()));
@@ -995,7 +1193,14 @@ impl MiApp {
         let te_resp = edit_ui.add_sized(Vec2::new(input_w, 30.0), te);
         if te_resp.changed() {
             self.config.receive_dir = PathBuf::from(&self.path_text);
-            self.dir_exists = self.config.receive_dir.exists();
+            self.schedule_dir_exists_check(ctx, 250);
+        }
+        if te_resp.lost_focus() {
+            let typed = PathBuf::from(&self.path_text);
+            if self.config.receive_dir != typed {
+                self.config.receive_dir = typed;
+            }
+            self.save_config(ctx);
         }
 
         let browse_rect = Rect::from_min_size(
@@ -1208,15 +1413,14 @@ impl MiApp {
                         }
                     }
                     1 => {
-                        self.diag_report = Some(diagnostics::run_diagnostics(&self.config));
-                        self.diag_copied = false;
+                        self.start_diagnostics(ctx);
                         self.show_diagnostics_modal = true;
                     }
                     2 => self.show_logs_modal = true,
                     3 => {
                         self.persist_window_pos_sync(ctx);
                         if let Some(d) = &self.daemon {
-                            let _ = d.tx.try_send(DaemonCommand::Shutdown);
+                            d.send_shutdown_and_flush(std::time::Duration::from_millis(800));
                         }
                         self.allow_quit = true;
                         ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -1938,12 +2142,25 @@ impl MiApp {
                                 },
                             );
                             if resp.clicked() && can_send {
-                                self.send_awaiting_result = true;
                                 if let Some(d) = &self.daemon {
-                                    let _ = d.tx.try_send(DaemonCommand::SendFiles(
-                                        ep.clone(),
-                                        self.send_queue.clone(),
-                                    ));
+                                    let ok =
+                                        d.tx.try_send(DaemonCommand::SendFiles(
+                                            ep.clone(),
+                                            self.send_queue.clone(),
+                                        ))
+                                        .is_ok();
+                                    handle_send_dispatch_result(
+                                        ok,
+                                        &mut self.send_awaiting_result,
+                                        &mut self.send_awaiting_since,
+                                        &mut self.send_result_overlay,
+                                        std::time::Instant::now(),
+                                    );
+                                    if !ok {
+                                        ctx.request_repaint_after(
+                                            std::time::Duration::from_millis(80),
+                                        );
+                                    }
                                 } else if self.preview_mode {
                                     self.send_awaiting_result = false;
                                     self.send_result_overlay = Some((
@@ -2001,8 +2218,7 @@ impl MiApp {
                         }
                     }
                     1 => {
-                        self.diag_report = Some(diagnostics::run_diagnostics(&self.config));
-                        self.diag_copied = false;
+                        self.start_diagnostics(ctx);
                         self.show_diagnostics_modal = true;
                     }
                     _ => {}
@@ -2120,8 +2336,7 @@ impl MiApp {
                             && soft_button(ui, "解析日志定位原因", Vec2::new(124.0, 26.0)).clicked()
                         {
                             self.show_devices_modal = false;
-                            self.diag_report = Some(diagnostics::run_diagnostics(&self.config));
-                            self.diag_copied = false;
+                            self.start_diagnostics(ctx);
                             self.show_diagnostics_modal = true;
                         }
                     }
@@ -2150,8 +2365,7 @@ impl MiApp {
                     ui.horizontal(|ui| {
                         if soft_button(ui, "解析日志", Vec2::new(84.0, 26.0)).clicked() {
                             self.show_logs_modal = false;
-                            self.diag_report = Some(diagnostics::run_diagnostics(&self.config));
-                            self.diag_copied = false;
+                            self.start_diagnostics(ctx);
                             self.show_diagnostics_modal = true;
                         }
                         if ui.link("打开日志目录").clicked() {
@@ -2173,11 +2387,33 @@ impl MiApp {
                 .fixed_size(Vec2::new(408.0, 440.0))
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
-                    if self.diag_report.is_none() {
-                        self.diag_report = Some(diagnostics::run_diagnostics(&self.config));
-                    }
                     let mut reanalyze = false;
                     let mut copy_md: Option<String> = None;
+                    if self.diag_report.is_none() {
+                        ui.add_space(120.0);
+                        ui.vertical_centered(|ui| {
+                            if self.diag_rx.is_some() {
+                                ui.add(egui::Spinner::new().size(24.0).color(BLUE));
+                                ui.add_space(10.0);
+                                ui.label(
+                                    RichText::new("正在后台分析日志与网络环境，请稍候…")
+                                        .size(12.5)
+                                        .color(TEXT_SECONDARY),
+                                );
+                            } else {
+                                let msg = if self.diag_timed_out {
+                                    "日志诊断超时（15 秒），请点击重试。"
+                                } else {
+                                    "未能生成诊断报告，请重试。"
+                                };
+                                ui.label(RichText::new(msg).size(12.5).color(TEXT_SECONDARY));
+                                ui.add_space(10.0);
+                                if soft_button(ui, "重新解析", Vec2::new(88.0, 28.0)).clicked() {
+                                    reanalyze = true;
+                                }
+                            }
+                        });
+                    }
                     if let Some(report) = &self.diag_report {
                         let (badge_bg, badge_fg) = match report.overall {
                             Severity::Ok => (GREEN_BG, GREEN_TEXT),
@@ -2346,8 +2582,7 @@ impl MiApp {
                         });
                     }
                     if reanalyze {
-                        self.diag_report = Some(diagnostics::run_diagnostics(&self.config));
-                        self.diag_copied = false;
+                        self.start_diagnostics(ctx);
                     }
                     if let Some(md) = copy_md {
                         ctx.copy_text(md);
@@ -2368,6 +2603,23 @@ impl eframe::App for MiApp {
             self.rounded_applied = true;
         }
         self.drain_events(ctx);
+        if self.send_awaiting_result {
+            let now = std::time::Instant::now();
+            if check_send_awaiting_timeout(
+                &mut self.send_awaiting_result,
+                &mut self.send_awaiting_since,
+                &mut self.send_result_overlay,
+                now,
+            ) {
+                ctx.request_repaint_after(std::time::Duration::from_millis(80));
+            } else if let Some(since) = self.send_awaiting_since {
+                let rem =
+                    SEND_AWAITING_TIMEOUT.saturating_sub(now.saturating_duration_since(since));
+                ctx.request_repaint_after(rem.max(std::time::Duration::from_millis(80)));
+            }
+        }
+        self.poll_diagnostics(ctx);
+        self.poll_dir_exists_check(ctx);
         self.record_window_pos(ctx);
         if let Some(dirty_at) = self.pos_dirty_at
             && dirty_at.elapsed() >= std::time::Duration::from_millis(450)
@@ -2977,4 +3229,263 @@ fn install_light_theme_and_fonts(ctx: &egui::Context) {
         }
     }
     ctx.set_fonts(fonts);
+}
+
+fn read_file_capped(path: &std::path::Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file exceeds size limit",
+        ));
+    }
+    Ok(buf)
+}
+
+fn handle_send_dispatch_result(
+    dispatch_ok: bool,
+    send_awaiting_result: &mut bool,
+    send_awaiting_since: &mut Option<std::time::Instant>,
+    send_result_overlay: &mut Option<(bool, String, std::time::Instant)>,
+    now: std::time::Instant,
+) {
+    if dispatch_ok {
+        *send_awaiting_result = true;
+        *send_awaiting_since = Some(now);
+    } else {
+        *send_awaiting_result = false;
+        *send_awaiting_since = None;
+        *send_result_overlay = Some((
+            false,
+            "发送请求未能送达后台服务，请稍后重试".into(),
+            now + std::time::Duration::from_secs(2),
+        ));
+    }
+}
+
+fn handle_account_updated_send_state(
+    send_awaiting_result: &mut bool,
+    send_awaiting_since: &mut Option<std::time::Instant>,
+) {
+    *send_awaiting_result = false;
+    *send_awaiting_since = None;
+}
+
+fn handle_send_channel_disconnected(
+    send_awaiting_result: &mut bool,
+    send_awaiting_since: &mut Option<std::time::Instant>,
+    send_result_overlay: &mut Option<(bool, String, std::time::Instant)>,
+    now: std::time::Instant,
+) -> bool {
+    if *send_awaiting_result {
+        *send_awaiting_result = false;
+        *send_awaiting_since = None;
+        *send_result_overlay = Some((
+            false,
+            "与后台服务连接已断开，请重试".into(),
+            now + std::time::Duration::from_secs(2),
+        ));
+        true
+    } else {
+        *send_awaiting_since = None;
+        false
+    }
+}
+
+fn check_send_awaiting_timeout(
+    send_awaiting_result: &mut bool,
+    send_awaiting_since: &mut Option<std::time::Instant>,
+    send_result_overlay: &mut Option<(bool, String, std::time::Instant)>,
+    now: std::time::Instant,
+) -> bool {
+    if *send_awaiting_result
+        && send_awaiting_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= SEND_AWAITING_TIMEOUT)
+    {
+        *send_awaiting_result = false;
+        *send_awaiting_since = None;
+        *send_result_overlay = Some((
+            false,
+            "发送状态等待超时，请检查设备后重试".into(),
+            now + std::time::Duration::from_secs(2),
+        ));
+        true
+    } else {
+        false
+    }
+}
+
+fn handle_terminal_send_transfer(
+    tr: &TransferSnapshot,
+    on_send_screen: bool,
+    send_awaiting_result: &mut bool,
+    send_awaiting_since: &mut Option<std::time::Instant>,
+    send_queue: &mut Vec<PathBuf>,
+    send_result_overlay: &mut Option<(bool, String, std::time::Instant)>,
+    now: std::time::Instant,
+) -> bool {
+    if on_send_screen && *send_awaiting_result && tr.done && tr.direction.starts_with("发送") {
+        *send_awaiting_result = false;
+        *send_awaiting_since = None;
+        let detail = if tr.failed {
+            tr.status.clone()
+        } else {
+            tr.direction.clone()
+        };
+        *send_result_overlay = Some((!tr.failed, detail, now + std::time::Duration::from_secs(2)));
+        if !tr.failed {
+            send_queue.clear();
+        }
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_send_transfer(failed: bool) -> TransferSnapshot {
+        TransferSnapshot {
+            direction: "发送 → Xiaomi Pad".into(),
+            filename: "report.pdf".into(),
+            transferred: if failed { 10 } else { 100 },
+            total: 100,
+            status: if failed {
+                "连接中断".into()
+            } else {
+                "已完成".into()
+            },
+            done: true,
+            failed,
+            show_popup: true,
+        }
+    }
+
+    #[test]
+    fn send_dispatch_failure_keeps_queue_and_sets_error_overlay() {
+        let mut awaiting = false;
+        let mut since = None;
+        let queue = vec![PathBuf::from("keep.pdf")];
+        let mut overlay = None;
+        let now = std::time::Instant::now();
+
+        handle_send_dispatch_result(false, &mut awaiting, &mut since, &mut overlay, now);
+        assert!(!awaiting);
+        assert!(since.is_none());
+        assert_eq!(queue, vec![PathBuf::from("keep.pdf")]);
+        let Some((ok, ref detail, _)) = overlay else {
+            panic!("expected error overlay on try_send failure");
+        };
+        assert!(!ok);
+        assert!(!detail.is_empty());
+
+        handle_send_dispatch_result(true, &mut awaiting, &mut since, &mut overlay, now);
+        assert!(awaiting);
+        assert_eq!(since, Some(now));
+        assert_eq!(queue, vec![PathBuf::from("keep.pdf")]);
+    }
+
+    #[test]
+    fn send_awaiting_resets_on_timeout_and_disconnect_preserving_queue() {
+        let queue = [PathBuf::from("report.pdf")];
+        let t0 = std::time::Instant::now();
+        let mut awaiting = true;
+        let mut since = Some(t0);
+        let mut overlay = None;
+
+        assert!(!check_send_awaiting_timeout(
+            &mut awaiting,
+            &mut since,
+            &mut overlay,
+            t0 + std::time::Duration::from_secs(59),
+        ));
+        assert!(awaiting);
+        assert!(check_send_awaiting_timeout(
+            &mut awaiting,
+            &mut since,
+            &mut overlay,
+            t0 + SEND_AWAITING_TIMEOUT,
+        ));
+        assert!(!awaiting);
+        assert!(since.is_none());
+        assert!(matches!(overlay, Some((false, _, _))));
+        assert_eq!(queue.len(), 1);
+
+        awaiting = true;
+        since = Some(t0);
+        overlay = None;
+        assert!(handle_send_channel_disconnected(
+            &mut awaiting,
+            &mut since,
+            &mut overlay,
+            t0 + std::time::Duration::from_secs(1),
+        ));
+        assert!(!awaiting);
+        assert!(since.is_none());
+        assert!(matches!(overlay, Some((false, _, _))));
+        assert_eq!(queue.len(), 1);
+    }
+
+    #[test]
+    fn account_updated_resets_send_awaiting_result() {
+        let mut awaiting = true;
+        let mut since = Some(std::time::Instant::now());
+        handle_account_updated_send_state(&mut awaiting, &mut since);
+        assert!(!awaiting);
+        assert!(since.is_none());
+    }
+
+    #[test]
+    fn failed_send_transfer_preserves_queue_while_success_clears_it() {
+        let mut awaiting = true;
+        let mut since = Some(std::time::Instant::now());
+        let mut queue = vec![PathBuf::from("a.pdf"), PathBuf::from("b.jpg")];
+        let mut overlay = None;
+        let now = std::time::Instant::now();
+
+        assert!(handle_terminal_send_transfer(
+            &sample_send_transfer(true),
+            true,
+            &mut awaiting,
+            &mut since,
+            &mut queue,
+            &mut overlay,
+            now,
+        ));
+        assert!(!awaiting);
+        assert!(since.is_none());
+        assert_eq!(queue.len(), 2);
+        assert!(matches!(overlay, Some((false, _, _))));
+
+        awaiting = true;
+        since = Some(now);
+        assert!(handle_terminal_send_transfer(
+            &sample_send_transfer(false),
+            true,
+            &mut awaiting,
+            &mut since,
+            &mut queue,
+            &mut overlay,
+            now,
+        ));
+        assert!(!awaiting);
+        assert!(since.is_none());
+        assert!(queue.is_empty());
+        assert!(matches!(overlay, Some((true, _, _))));
+    }
+
+    #[test]
+    fn read_file_capped_enforces_size_limit() {
+        let path = std::env::temp_dir().join(format!("mhc-cap-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&path, b"0123456789").unwrap();
+        assert_eq!(read_file_capped(&path, 10).unwrap(), b"0123456789");
+        assert!(read_file_capped(&path, 9).is_err());
+        let _ = std::fs::remove_file(&path);
+    }
 }

@@ -1,16 +1,35 @@
 //! UniversalClipboard content pulling.
-use std::{collections::BTreeMap, path::Path, sync::atomic::Ordering};
+use std::{collections::BTreeMap, sync::atomic::Ordering};
 
-use crate::Result;
 use anyhow::{Context, bail, ensure};
 use prost::Message as _;
 use tokio::sync::{broadcast, watch};
+
+const MAX_CLIPBOARD_TEXT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CLIPBOARD_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_CLIPBOARD_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_CLIPBOARD_FILES_PER_AD: usize = 20;
+const MAX_CLIPBOARD_TOTAL_BYTES_PER_AD: u64 = 128 * 1024 * 1024;
+
+pub(super) fn clipboard_file_limit(mime_type: &str) -> u64 {
+    if mime_type.starts_with("image/") {
+        MAX_CLIPBOARD_IMAGE_BYTES
+    } else {
+        MAX_CLIPBOARD_FILE_BYTES
+    }
+}
+
+pub(super) fn is_text_within_limit(text: &str) -> bool {
+    text.len() <= MAX_CLIPBOARD_TEXT_BYTES
+}
 
 use super::{
     BOTH, ClipboardContent, ClipboardFile, ContextData, HTML, TEXT, TIMEOUT, TopicAdvertisement,
     mime, release, with_channel,
 };
 use crate::{
+    Result,
+    common::safe_name,
     features::files::channel as channel_file,
     protocol::messages::clipboard::{
         ClipboardEnvelope, ClipboardFileContentRequest, ClipboardFileInfoRequest,
@@ -48,9 +67,11 @@ async fn receive_message(
 ) -> Result<ClipboardEnvelope> {
     tokio::time::timeout(TIMEOUT, async {
         loop {
-            match incoming.recv().await? {
-                ChannelEvent::Closed(reason) => bail!("clipboard content channel closed: {reason}"),
-                ChannelEvent::Data(data) => {
+            match incoming.recv().await {
+                Ok(ChannelEvent::Closed(reason)) => {
+                    bail!("clipboard content channel closed: {reason}")
+                }
+                Ok(ChannelEvent::Data(data)) => {
                     if channel_file::decode(&data)?.is_some() {
                         continue;
                     }
@@ -59,6 +80,12 @@ async fn receive_message(
                         return Ok(message);
                     }
                 }
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(
+                        "[clipboard] fetch control receiver lagged; skipped {skipped} event(s)"
+                    );
+                }
+                Err(err @ broadcast::error::RecvError::Closed) => return Err(err.into()),
             }
         }
     })
@@ -96,7 +123,17 @@ async fn request_text(
         "phone clipboard text response does not match request"
     );
     match reply.status() {
-        0 => Ok(Some(reply.text.unwrap_or_default())),
+        0 => {
+            let text = reply.text.unwrap_or_default();
+            if !is_text_within_limit(&text) {
+                tracing::warn!(
+                    "[clipboard] ignoring oversized peer text ({} bytes > {MAX_CLIPBOARD_TEXT_BYTES})",
+                    text.len()
+                );
+                return Ok(None);
+            }
+            Ok(Some(text))
+        }
         1 => Ok(None),
         value => bail!("phone rejected clipboard text request: status={value}"),
     }
@@ -131,6 +168,7 @@ pub(super) async fn fetch(
     }
     let mut job = context.clone();
     job.cache = context.cache.join(uuid::Uuid::new_v4().to_string());
+    let _cache_guard = super::CachePathGuard::acquire(job.cache.clone());
     let result = async {
         tokio::fs::create_dir(&job.cache).await?;
         tokio::select! {
@@ -149,6 +187,13 @@ pub(super) async fn fetch(
     }
     if !matches!(&result, Ok(Some(content)) if !content.files.is_empty()) {
         let _ = tokio::fs::remove_dir_all(&job.cache).await;
+    } else {
+        let prune_root = context.cache.clone();
+        let protect_dir = job.cache.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            super::prune_cache_dir_with_protect(&prune_root, Some(&protect_dir))
+        })
+        .await;
     }
     result
 }
@@ -265,16 +310,29 @@ async fn fetch_files(
         })
         .collect();
     let mut out = Vec::new();
-    for (item, mime_type) in files {
+    let mut fetched_bytes: u64 = 0;
+    for (item, mime_type) in files.into_iter().take(MAX_CLIPBOARD_FILES_PER_AD) {
         let (name, size) = info
             .get(&item)
             .context("phone clipboard missing file metadata for item")?;
-        let basename = Path::new(name)
-            .file_name()
-            .context("phone clipboard filename is empty")?;
+        let max_bytes = clipboard_file_limit(&mime_type);
+        if *size > max_bytes {
+            tracing::warn!(
+                "[clipboard] ignoring oversized peer file ({} bytes > {max_bytes}, mime={mime_type})",
+                size
+            );
+            continue;
+        }
+        if fetched_bytes.saturating_add(*size) > MAX_CLIPBOARD_TOTAL_BYTES_PER_AD {
+            tracing::warn!(
+                "[clipboard] skipping remaining peer files: aggregate size exceeds {MAX_CLIPBOARD_TOTAL_BYTES_PER_AD} bytes"
+            );
+            break;
+        }
+        let basename = safe_name(name);
         let directory = context.cache.join(uuid::Uuid::new_v4().to_string());
         tokio::fs::create_dir(&directory).await?;
-        let destination = directory.join(basename);
+        let destination = directory.join(&basename);
         let mut file_rx = channel.subscribe();
         let mut failed_rx = channel.subscribe();
         let content_req = ClipboardEnvelope {
@@ -287,7 +345,7 @@ async fn fetch_files(
         };
         channel.send(&content_req.encode_to_vec()).await?;
         let received = tokio::select! {
-            result = channel_file::receive_file(channel, &mut file_rx, &destination, TIMEOUT) => result.with_context(|| format!("UniversalClipboard file receive sequence={} item={item}", metadata.sequence))?,
+            result = channel_file::receive_file_limited(channel, &mut file_rx, &destination, TIMEOUT, Some(max_bytes)) => result.with_context(|| format!("UniversalClipboard file receive sequence={} item={item}", metadata.sequence))?,
             failure = receive_message(&mut failed_rx, KIND_FILE_FAILURE) => {
                 let failure = failure?.file_failure.unwrap_or_default();
                 bail!("phone rejected clipboard file content request: status={}", failure.status());
@@ -297,10 +355,32 @@ async fn fetch_files(
             received.bytes == *size,
             "clipboard file size does not match phone metadata"
         );
+        fetched_bytes = fetched_bytes.saturating_add(received.bytes);
         out.push(ClipboardFile {
             path: received.path,
             mime_type,
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_safe_name_and_size_caps_enforced() {
+        assert_eq!(safe_name("../../CON.txt:payload"), "_CON.txt_payload");
+        assert_eq!(safe_name(".."), "file");
+        assert_eq!(safe_name("a\0b\nc.png"), "abc.png");
+        assert!(is_text_within_limit(&"x".repeat(MAX_CLIPBOARD_TEXT_BYTES)));
+        assert!(!is_text_within_limit(
+            &"x".repeat(MAX_CLIPBOARD_TEXT_BYTES + 1)
+        ));
+        assert_eq!(clipboard_file_limit("image/png"), MAX_CLIPBOARD_IMAGE_BYTES);
+        assert_eq!(
+            clipboard_file_limit("application/octet-stream"),
+            MAX_CLIPBOARD_FILE_BYTES
+        );
+    }
 }

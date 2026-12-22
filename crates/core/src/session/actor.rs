@@ -7,7 +7,7 @@ mod receive;
 mod sdk;
 
 use super::{
-    Channel, Command, MediaCommand, MediaEvent, Session, SessionEvent,
+    Channel, Command, MediaEvent, Session, SessionEvent,
     device::{network_device, physical_sync},
     random_id, random_key,
 };
@@ -21,10 +21,94 @@ use anyhow::ensure;
 use p256::ecdsa::VerifyingKey;
 use std::{
     collections::{BTreeMap, VecDeque},
+    fmt,
     net::Ipv4Addr,
     time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, oneshot};
+use zeroize::Zeroizing;
+
+const MAX_CONSECUTIVE_FRAME_ERRORS: u32 = 32;
+const MAX_UNAUTH_INBOUND_LOGICALS: usize = 8;
+pub(super) const MAX_ACCEPTED_CHANNELS: usize = 64;
+const DEFAULT_UNAUTH_DEADLINE: Duration = Duration::from_secs(15);
+pub(super) const UPGRADE_CLIENT_DEADLINE: Duration = Duration::from_secs(30);
+pub(super) const UPGRADE_LAN_FALLBACK_DEADLINE: Duration = Duration::from_secs(8);
+const ACCEPTED_CHANNEL_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const ACTOR_TICK_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Wrapper signaling a fatal pre-auth `NETWORKING` handshake failure (such as
+/// explicit peer auth rejection) that should fail fast instead of being ignored
+/// as an unauthenticated malformed frame.
+pub(super) struct FatalHandshakeError(pub(super) anyhow::Error);
+
+impl fmt::Debug for FatalHandshakeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.0, f)
+    }
+}
+
+impl fmt::Display for FatalHandshakeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for FatalHandshakeError {}
+
+#[derive(Default)]
+struct LinkErrorTracker {
+    counted: [u32; 2],
+    unauth: [u64; 2],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinkErrorDecision {
+    IgnoredUnauthenticated { unauth_count: u64, should_log: bool },
+    Counted { count: u32, exceeded: bool },
+}
+
+impl LinkErrorTracker {
+    fn slot(physical_id: u8) -> usize {
+        if physical_id == 0 { 0 } else { 1 }
+    }
+
+    fn reset(&mut self, physical_id: u8) {
+        self.counted[Self::slot(physical_id)] = 0;
+    }
+
+    fn record(&mut self, physical_id: u8, is_authenticated: bool) -> LinkErrorDecision {
+        let idx = Self::slot(physical_id);
+        if !is_authenticated {
+            self.unauth[idx] = self.unauth[idx].saturating_add(1);
+            let unauth_count = self.unauth[idx];
+            return LinkErrorDecision::IgnoredUnauthenticated {
+                unauth_count,
+                should_log: unauth_count == 1 || unauth_count.is_multiple_of(100),
+            };
+        }
+        self.counted[idx] = self.counted[idx].saturating_add(1);
+        let count = self.counted[idx];
+        LinkErrorDecision::Counted {
+            count,
+            exceeded: count >= MAX_CONSECUTIVE_FRAME_ERRORS,
+        }
+    }
+}
+
+fn frame_is_authenticated(message: &[u8]) -> bool {
+    let Ok((mesh_kind, _)) = crate::protocol::wire::unmesh(message) else {
+        return false;
+    };
+    match mesh_kind {
+        2 => crate::protocol::messages::lyra::LogicalEnvelope::decode(message)
+            .is_ok_and(|env| env.encrypted),
+        4 => crate::protocol::messages::data::DataFrame::decode(message).is_ok(),
+        5 => crate::protocol::messages::data::DataFrame::decode(message)
+            .is_ok_and(|frame| frame.encrypted),
+        _ => false,
+    }
+}
 
 /// Unified per-logical-channel medium upgrade state (GC-only).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -34,7 +118,7 @@ pub(super) enum UpgradeState {
     /// GC / client role (outbound `ServiceRequest+SERVER_QUERY` or inbound
     /// `ServiceResponse+SERVER_QUERY`), awaiting peer's `SERVER_AVAILABLE` and
     /// secondary-link migration.
-    Client { query: Vec<u8> },
+    Client { query: Vec<u8>, deadline: Instant },
 }
 
 impl UpgradeState {
@@ -42,16 +126,20 @@ impl UpgradeState {
         matches!(self, Self::Client { .. })
     }
 
+    pub(super) fn is_expired(&self, now: Instant) -> bool {
+        matches!(self, Self::Client { deadline, .. } if now >= *deadline)
+    }
+
     pub(super) fn query(&self) -> Option<&[u8]> {
         match self {
-            Self::Client { query } => Some(query),
+            Self::Client { query, .. } => Some(query),
             Self::None => None,
         }
     }
 
     pub(super) fn response_attachment(&self) -> Option<Vec<u8>> {
         match self {
-            Self::Client { query } => Some(query.clone()),
+            Self::Client { query, .. } => Some(query.clone()),
             Self::None => None,
         }
     }
@@ -65,6 +153,7 @@ struct LogicalConnection {
     service_responded: bool,
     sdk_port: Option<u16>,
     timeout_ms: u64,
+    created_at: Instant,
     local: u8,
     remote: u8,
     /// Peer's local logical id, used as the first byte of SDK wrappers.
@@ -77,9 +166,11 @@ struct LogicalConnection {
     outgoing: bool,
     phase: u8,
     sdk_id: u32,
-    trans_key: Vec<u8>,
+    trans_key: Zeroizing<Vec<u8>>,
     reply: Option<oneshot::Sender<Result<Channel>>>,
     channel: Option<Channel>,
+    channel_generation: Option<u64>,
+    channel_ready: bool,
     closing: bool,
 }
 
@@ -108,6 +199,7 @@ impl LogicalConnection {
             service_responded: false,
             sdk_port: None,
             timeout_ms: init.timeout_ms,
+            created_at: Instant::now(),
             local: init.local,
             remote: init.remote,
             peer_local: 0,
@@ -119,13 +211,15 @@ impl LogicalConnection {
             outgoing: init.outgoing,
             phase: 0,
             sdk_id: random_id() & 0x7fff_ffff,
-            trans_key: if init.outgoing {
+            trans_key: Zeroizing::new(if init.outgoing {
                 random_key()
             } else {
                 Vec::new()
-            },
+            }),
             reply: init.reply,
             channel: None,
+            channel_generation: None,
+            channel_ready: false,
             closing: false,
         }
     }
@@ -169,6 +263,10 @@ pub(super) struct PhysicalActor {
     peer_short: String,
     started: Instant,
     closing: Option<(Instant, oneshot::Sender<Result<()>>, bool)>,
+    error_tracker: LinkErrorTracker,
+    next_channel_generation: u64,
+    heartbeat_queue_failures: [u64; 2],
+    last_mesh_clamp_count: u64,
 }
 
 impl PhysicalActor {
@@ -209,6 +307,10 @@ impl PhysicalActor {
             peer_short: String::new(),
             started: Instant::now(),
             closing: None,
+            error_tracker: LinkErrorTracker::default(),
+            next_channel_generation: 1,
+            heartbeat_queue_failures: [0, 0],
+            last_mesh_clamp_count: crate::protocol::wire::mesh_clamp_count(),
         })
     }
     pub(super) fn route_for(&self, physical: u8) -> (Ipv4Addr, Ipv4Addr) {
@@ -247,6 +349,25 @@ impl PhysicalActor {
 }
 
 impl PhysicalActor {
+    fn link_is_authenticated(&self, physical_id: u8) -> bool {
+        self.connections
+            .values()
+            .any(|c| c.physical == physical_id && c.auth.complete())
+    }
+
+    pub(super) fn log_heartbeat_queue_failure(&mut self, physical_id: u8, err: &anyhow::Error) {
+        let idx = LinkErrorTracker::slot(physical_id);
+        self.heartbeat_queue_failures[idx] = self.heartbeat_queue_failures[idx].saturating_add(1);
+        let count = self.heartbeat_queue_failures[idx];
+        if count == 1 || count.is_multiple_of(20) {
+            tracing::warn!(
+                target: "session",
+                "[session] session={} heartbeat queue saturated on physical={physical_id} (count={count}): {err:#}",
+                self.session.log_id()
+            );
+        }
+    }
+
     pub(super) async fn run(mut self) -> Result<()> {
         self.phase("Physical device handshake");
         self.transport.queue(
@@ -257,24 +378,39 @@ impl PhysicalActor {
                 self.transport.medium(),
                 self.session.inner.options.wifi_capabilities.as_ref(),
             )
-            .encode(),
+            .try_encode()?,
         )?;
         self.flush().await?;
         let mut last_heartbeat = Instant::now();
+        // Persistent interval so continuous frame traffic can never starve
+        // heartbeat, reap, closing, idle, or upgrade deadlines (DA-1).
+        let mut deadline_tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + ACTOR_TICK_INTERVAL,
+            ACTOR_TICK_INTERVAL,
+        );
+        deadline_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let outcome: Result<()> = async {
             loop {
-                let tick_delay = if self.closing.is_some() || self.upgrade.is_some() {
+                let flush_delay = if self.closing.is_some() || self.upgrade.is_some() {
                     Duration::from_millis(25)
                 } else {
                     let mut d = self.transport.next_flush_delay();
                     if let Some(secondary) = &self.secondary {
                         d = d.min(secondary.next_flush_delay());
                     }
-                    d.min(Duration::from_millis(500))
+                    d.min(Duration::from_millis(200))
                 };
-                let tick = tokio::time::sleep(tick_delay);
-                tokio::select! {
-                    _ = tick => {
+                match next_actor_event(
+                    &mut deadline_tick,
+                    flush_delay,
+                    &mut self.media_events,
+                    &mut self.commands,
+                    &mut self.transport,
+                    &mut self.secondary,
+                )
+                .await
+                {
+                    ActorLoopEvent::Tick => {
                         if let Some(last) = self.transport.last_received()
                             && last.elapsed() >= self.session.inner.options.idle_timeout
                         {
@@ -294,8 +430,13 @@ impl PhysicalActor {
                             && (Instant::now() >= upgrade.deadline || upgrade.reply.is_closed())
                         {
                             let full = upgrade.full;
-                            self.fail_upgrade(full, "P2P Physical attachment timed out or cancelled".into());
+                            self.fail_upgrade(
+                                full,
+                                "P2P Physical attachment timed out or cancelled".into(),
+                            );
+                            self.fallback_quick_peer_port_to_lan(full).await;
                         }
+                        self.reap_stale_logicals().await;
                         if self.secondary_ready
                             && let Some(secondary) = &self.secondary
                             && let Some(last) = secondary.last_received()
@@ -309,15 +450,29 @@ impl PhysicalActor {
                                 anyhow::bail!("P2P Physical link timed out");
                             }
                         }
-                        if self.closing.is_none() && last_heartbeat.elapsed() >= Duration::from_secs(5) {
+                        if self.closing.is_none()
+                            && last_heartbeat.elapsed() >= Duration::from_secs(5)
+                        {
                             let uptime = self.started.elapsed().as_millis() as u64;
                             if self.physical_ready && self.transport.is_active() {
-                                self.transport.queue(&PhysicalFrame::heartbeat(uptime, 1).encode())?;
+                                match PhysicalFrame::heartbeat(uptime, 1)
+                                    .try_encode()
+                                    .and_then(|bytes| self.transport.queue(&bytes))
+                                {
+                                    Ok(()) => self.heartbeat_queue_failures[0] = 0,
+                                    Err(err) => self.log_heartbeat_queue_failure(0, &err),
+                                }
                             }
                             if self.secondary_ready
                                 && let Some(secondary) = &mut self.secondary
                             {
-                                secondary.queue(&PhysicalFrame::heartbeat(uptime, 1).encode())?;
+                                match PhysicalFrame::heartbeat(uptime, 1)
+                                    .try_encode()
+                                    .and_then(|bytes| secondary.queue(&bytes))
+                                {
+                                    Ok(()) => self.heartbeat_queue_failures[1] = 0,
+                                    Err(err) => self.log_heartbeat_queue_failure(1, &err),
+                                }
                             }
                             last_heartbeat = Instant::now();
                         }
@@ -327,20 +482,77 @@ impl PhysicalActor {
                             if *sent {
                                 break;
                             }
-                            if self.transport.is_active() {
-                                self.transport.queue(&PhysicalFrame::close(epoch_ms()).encode())?;
+                            if self.transport.is_active()
+                                && let Err(err) = PhysicalFrame::close(epoch_ms())
+                                    .try_encode()
+                                    .and_then(|bytes| self.transport.queue(&bytes))
+                            {
+                                tracing::debug!(
+                                    target: "session",
+                                    "[session] session={} failed to queue primary Physical close: {err:#}",
+                                    self.session.log_id()
+                                );
                             }
-                            if let Some(secondary) = &mut self.secondary {
-                                secondary.queue(&PhysicalFrame::close(epoch_ms()).encode())?;
+                            if let Some(secondary) = &mut self.secondary
+                                && let Err(err) = PhysicalFrame::close(epoch_ms())
+                                    .try_encode()
+                                    .and_then(|bytes| secondary.queue(&bytes))
+                            {
+                                tracing::debug!(
+                                    target: "session",
+                                    "[session] session={} failed to queue secondary Physical close: {err:#}",
+                                    self.session.log_id()
+                                );
                             }
                             if let Some((deadline, _, sent)) = &mut self.closing {
                                 *deadline = Instant::now() + Duration::from_millis(800);
                                 *sent = true;
                             }
                         }
-                    },
-                    message = self.transport.recv() => match message {
-                        Ok(message) => self.receive(&message, 0).await?,
+                    }
+                    ActorLoopEvent::Flush => {}
+                    ActorLoopEvent::Primary(message) => match message {
+                        Ok(message) => match self.receive(&message, 0).await {
+                            Ok(()) => self.error_tracker.reset(0),
+                            Err(error) if error.downcast_ref::<FatalHandshakeError>().is_some() => {
+                                return Err(error);
+                            }
+                            Err(error) => {
+                                let is_auth = self.link_is_authenticated(0)
+                                    && frame_is_authenticated(&message);
+                                match self.error_tracker.record(0, is_auth) {
+                                    LinkErrorDecision::IgnoredUnauthenticated {
+                                        unauth_count,
+                                        should_log,
+                                    } => {
+                                        if should_log {
+                                            tracing::debug!(
+                                                target: "session",
+                                                "[session] session={} ignored unauthenticated primary frame error (count={unauth_count}): {error:#}",
+                                                self.session.log_id()
+                                            );
+                                        }
+                                    }
+                                    LinkErrorDecision::Counted { count, exceeded } => {
+                                        tracing::warn!(
+                                            target: "session",
+                                            "[session] session={} dropped malformed primary frame ({count}/{MAX_CONSECUTIVE_FRAME_ERRORS}): {error:#}",
+                                            self.session.log_id()
+                                        );
+                                        if exceeded {
+                                            if self.secondary_ready && self.physical_active(1) {
+                                                self.error_tracker.reset(0);
+                                                self.retire_primary().await?;
+                                            } else {
+                                                return Err(error.context(
+                                                    "too many consecutive malformed frames",
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        },
                         Err(error) if self.physical_close_eof(&error) => {
                             self.phase("Physical close negotiated, transport ended");
                             break;
@@ -357,9 +569,53 @@ impl PhysicalActor {
                         }
                         Err(error) => return Err(error),
                     },
-                    message = recv_secondary(&mut self.secondary) => {
+                    ActorLoopEvent::Secondary(message) => {
                         let result = match message {
-                            Ok(message) => self.receive(&message, 1).await,
+                            Ok(message) => match self.receive(&message, 1).await {
+                                Ok(()) => {
+                                    self.error_tracker.reset(1);
+                                    Ok(())
+                                }
+                                Err(error)
+                                    if error.downcast_ref::<FatalHandshakeError>().is_some() =>
+                                {
+                                    Err(error)
+                                }
+                                Err(error) => {
+                                    let is_auth = self.link_is_authenticated(1)
+                                        && frame_is_authenticated(&message);
+                                    match self.error_tracker.record(1, is_auth) {
+                                        LinkErrorDecision::IgnoredUnauthenticated {
+                                            unauth_count,
+                                            should_log,
+                                        } => {
+                                            if should_log {
+                                                tracing::debug!(
+                                                    target: "session",
+                                                    "[session] session={} ignored unauthenticated secondary frame error (count={unauth_count}): {error:#}",
+                                                    self.session.log_id()
+                                                );
+                                            }
+                                            Ok(())
+                                        }
+                                        LinkErrorDecision::Counted { count, exceeded } => {
+                                            tracing::warn!(
+                                                target: "session",
+                                                "[session] session={} dropped malformed secondary frame ({count}/{MAX_CONSECUTIVE_FRAME_ERRORS}): {error:#}",
+                                                self.session.log_id()
+                                            );
+                                            if exceeded {
+                                                self.error_tracker.reset(1);
+                                                Err(error.context(
+                                                    "too many consecutive malformed secondary frames",
+                                                ))
+                                            } else {
+                                                Ok(())
+                                            }
+                                        }
+                                    }
+                                }
+                            },
                             Err(error) => Err(error),
                         };
                         if let Err(error) = result {
@@ -370,20 +626,32 @@ impl PhysicalActor {
                             if let Some(upgrade) = &self.upgrade {
                                 let full = upgrade.full;
                                 self.fail_upgrade(full, error.to_string());
+                                self.fallback_quick_peer_port_to_lan(full).await;
                             } else if self.transport.is_active() {
-                                self.retire_secondary(&format!("secondary Physical ended: {error}")).await?;
+                                self.retire_secondary(&format!(
+                                    "secondary Physical ended: {error}"
+                                ))
+                                .await?;
                             } else {
                                 return Err(error);
                             }
                         }
-                    },
-                    event = self.media_events.recv() => {
+                    }
+                    ActorLoopEvent::Media(event) => {
                         if let Some(event) = event {
                             self.media_event(event);
                         }
-                    },
-                    command = self.commands.recv() => match command {
-                        Some(command) => self.command(command).await?,
+                    }
+                    ActorLoopEvent::Command(command) => match command {
+                        Some(command) => {
+                            if let Err(error) = self.command(command).await {
+                                tracing::warn!(
+                                    target: "session",
+                                    "[session] session={} recoverable command error: {error:#}",
+                                    self.session.log_id()
+                                );
+                            }
+                        }
                         None => break,
                     },
                 }
@@ -400,7 +668,6 @@ impl PhysicalActor {
         for connection in self.connections.values_mut() {
             if let Some(channel) = &connection.channel {
                 channel.notify_closed("connection closed".into());
-                let _ = channel.inner.commands.send(MediaCommand::Stop).await;
             }
             if let Some(reply) = connection.reply.take() {
                 let _ = reply.send(Err(anyhow::anyhow!(
@@ -453,11 +720,325 @@ impl PhysicalActor {
         ));
         outcome
     }
+
+    async fn reap_stale_logicals(&mut self) {
+        let now = Instant::now();
+        let expired_unauth: Vec<u32> = self
+            .connections
+            .iter()
+            .filter_map(|(&full, c)| {
+                let is_unauth_inbound = !c.outgoing && !c.auth.complete();
+                if !is_unauth_inbound {
+                    return None;
+                }
+                let ttl = if c.timeout_ms == 0 {
+                    DEFAULT_UNAUTH_DEADLINE
+                } else {
+                    Duration::from_millis(c.timeout_ms.clamp(5_000, 30_000))
+                };
+                (now.saturating_duration_since(c.created_at) >= ttl).then_some(full)
+            })
+            .collect();
+        for full in expired_unauth {
+            if let Some(mut c) = self.connections.remove(&full) {
+                tracing::debug!(
+                    target: "session",
+                    "[session] evicted expired unauthenticated inbound logical full={full} service={}",
+                    c.service
+                );
+                if self.network_full == full {
+                    self.reelect_network_full();
+                }
+                if let Some(reply) = c.reply.take() {
+                    let _ = reply.send(Err(anyhow::anyhow!("inbound logical handshake timed out")));
+                }
+                if let Some(channel) = c.channel.take() {
+                    channel.notify_closed("handshake timed out".into());
+                }
+                c.channel_generation = None;
+                c.channel_ready = false;
+            }
+        }
+
+        let active_upgrade_full = self.upgrade.as_ref().map(|u| u.full);
+        let expired_upgrades: Vec<u32> = self
+            .connections
+            .iter()
+            .filter_map(|(&full, c)| {
+                (active_upgrade_full != Some(full) && c.upgrade.is_expired(now)).then_some(full)
+            })
+            .collect();
+        for full in expired_upgrades {
+            tracing::warn!(
+                target: "session",
+                "[session] clearing timed-out UpgradeState::Client on full={full}"
+            );
+            if let Some(c) = self.connections.get_mut(&full) {
+                c.upgrade = UpgradeState::None;
+            }
+            self.fail_upgrade(full, "link upgrade negotiation timed out".into());
+            self.fallback_quick_peer_port_to_lan(full).await;
+        }
+
+        let mut expired_accepted: Vec<u32> = Vec::new();
+        for channels in self.accepted.values_mut() {
+            channels.retain(|channel| {
+                if channel.is_closed() {
+                    return false;
+                }
+                if channel.service() != crate::session::CAST_SERVICE
+                    && channel.idle_elapsed() >= ACCEPTED_CHANNEL_IDLE_TIMEOUT
+                {
+                    channel.notify_closed("accepted channel idle timeout".into());
+                    expired_accepted.push(channel.id());
+                    return false;
+                }
+                true
+            });
+        }
+        self.accepted.retain(|_, channels| !channels.is_empty());
+        for channel_id in expired_accepted {
+            tracing::info!(
+                target: "session",
+                "[session] session={} closing idle unclaimed accepted channel id={channel_id}",
+                self.session.log_id()
+            );
+            self.force_close_channel_by_id(channel_id, "accepted channel idle timeout");
+        }
+    }
+}
+
+enum ActorLoopEvent {
+    Tick,
+    Flush,
+    Media(Option<MediaEvent>),
+    Command(Option<Command>),
+    Primary(Result<Vec<u8>>),
+    Secondary(Result<Vec<u8>>),
+}
+
+async fn next_actor_event(
+    deadline_tick: &mut tokio::time::Interval,
+    flush_delay: Duration,
+    media_events: &mut mpsc::Receiver<MediaEvent>,
+    commands: &mut mpsc::Receiver<Command>,
+    primary: &mut Box<dyn Link>,
+    secondary: &mut Option<Box<dyn Link>>,
+) -> ActorLoopEvent {
+    let flush_tick = tokio::time::sleep(flush_delay);
+    tokio::select! {
+        biased;
+        _ = deadline_tick.tick() => ActorLoopEvent::Tick,
+        event = media_events.recv() => ActorLoopEvent::Media(event),
+        command = commands.recv() => ActorLoopEvent::Command(command),
+        _ = flush_tick => ActorLoopEvent::Flush,
+        (physical_id, message) = recv_any(primary, secondary) => {
+            if physical_id == 0 {
+                ActorLoopEvent::Primary(message)
+            } else {
+                ActorLoopEvent::Secondary(message)
+            }
+        }
+    }
+}
+
+async fn recv_any(
+    primary: &mut Box<dyn Link>,
+    secondary: &mut Option<Box<dyn Link>>,
+) -> (u8, Result<Vec<u8>>) {
+    tokio::select! {
+        message = primary.recv() => (0, message),
+        message = recv_secondary(secondary) => (1, message),
+    }
 }
 
 async fn recv_secondary(secondary: &mut Option<Box<dyn Link>>) -> Result<Vec<u8>> {
     match secondary {
         Some(transport) => transport.recv().await,
         None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::messages::data::{DataFrame, DataKind};
+    use crate::protocol::messages::lyra::LogicalEnvelope;
+    use crate::transport::link::{LinkCapabilities, LinkId, LinkKind};
+
+    struct ContinuousLink {
+        id: LinkId,
+        frame: Vec<u8>,
+    }
+
+    impl Link for ContinuousLink {
+        fn id(&self) -> LinkId {
+            self.id.clone()
+        }
+        fn kind(&self) -> LinkKind {
+            LinkKind::Lan
+        }
+        fn capabilities(&self) -> LinkCapabilities {
+            LinkCapabilities::default()
+        }
+        fn is_active(&self) -> bool {
+            true
+        }
+        fn last_received(&self) -> Option<std::time::Instant> {
+            Some(std::time::Instant::now())
+        }
+        fn queue(&self, _message: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn flush(&self) -> crate::transport::link::BoxFuture<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn recv(&mut self) -> crate::transport::link::BoxFuture<'_, Result<Vec<u8>>> {
+            let frame = self.frame.clone();
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                Ok(frame)
+            })
+        }
+        fn close(&self) -> crate::transport::link::BoxFuture<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[test]
+    fn per_link_frame_error_counters_are_independent() {
+        let mut tracker = LinkErrorTracker::default();
+        for i in 1..MAX_CONSECUTIVE_FRAME_ERRORS {
+            assert_eq!(
+                tracker.record(0, true),
+                LinkErrorDecision::Counted {
+                    count: i,
+                    exceeded: false,
+                }
+            );
+        }
+        // 31 errors on primary + 1 on secondary must not exceed on either link.
+        assert_eq!(
+            tracker.record(1, true),
+            LinkErrorDecision::Counted {
+                count: 1,
+                exceeded: false,
+            }
+        );
+        // 32nd error on primary exceeds only primary; secondary stays at 1.
+        assert_eq!(
+            tracker.record(0, true),
+            LinkErrorDecision::Counted {
+                count: MAX_CONSECUTIVE_FRAME_ERRORS,
+                exceeded: true,
+            }
+        );
+        tracker.reset(0);
+        assert_eq!(
+            tracker.record(1, true),
+            LinkErrorDecision::Counted {
+                count: 2,
+                exceeded: false,
+            }
+        );
+    }
+
+    #[test]
+    fn unauthenticated_frame_errors_never_kill_or_increment_counted() {
+        let mut tracker = LinkErrorTracker::default();
+        for expected in 1..=105u64 {
+            assert_eq!(
+                tracker.record(0, false),
+                LinkErrorDecision::IgnoredUnauthenticated {
+                    unauth_count: expected,
+                    should_log: expected == 1 || expected == 100,
+                }
+            );
+        }
+        assert_eq!(tracker.counted[0], 0);
+        assert_eq!(
+            tracker.record(0, true),
+            LinkErrorDecision::Counted {
+                count: 1,
+                exceeded: false,
+            }
+        );
+
+        assert!(!frame_is_authenticated(b"garbage"));
+        let plain_logical = LogicalEnvelope {
+            local: 1,
+            remote: 2,
+            full: 3,
+            encrypted: false,
+            body: vec![0xaa],
+        }
+        .encode();
+        assert!(!frame_is_authenticated(&plain_logical));
+        let enc_logical = LogicalEnvelope {
+            local: 1,
+            remote: 2,
+            full: 3,
+            encrypted: true,
+            body: vec![0xaa],
+        }
+        .encode();
+        assert!(frame_is_authenticated(&enc_logical));
+        let plain_sdk = DataFrame {
+            kind: DataKind::Sdk,
+            slot: 1,
+            encrypted: false,
+            payload: vec![1, 2],
+        }
+        .encode();
+        assert!(!frame_is_authenticated(&plain_sdk));
+        let enc_sdk = DataFrame {
+            kind: DataKind::Sdk,
+            slot: 1,
+            encrypted: true,
+            payload: vec![1, 2],
+        }
+        .encode();
+        assert!(frame_is_authenticated(&enc_sdk));
+    }
+
+    #[tokio::test]
+    async fn persistent_deadline_tick_not_starved_by_continuous_frames() {
+        let mut deadline_tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + ACTOR_TICK_INTERVAL,
+            ACTOR_TICK_INTERVAL,
+        );
+        deadline_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let (_media_tx, mut media_rx) = mpsc::channel(4);
+        let (_cmd_tx, mut cmd_rx) = mpsc::channel(4);
+        let mut primary: Box<dyn Link> = Box::new(ContinuousLink {
+            id: LinkId::new(LinkKind::Lan, "flood"),
+            frame: vec![0u8; 4],
+        });
+        let mut secondary: Option<Box<dyn Link>> = None;
+
+        let end = Instant::now() + Duration::from_millis(160);
+        let mut ticks = 0u32;
+        let mut frames = 0u32;
+        while Instant::now() < end {
+            match next_actor_event(
+                &mut deadline_tick,
+                Duration::from_millis(200),
+                &mut media_rx,
+                &mut cmd_rx,
+                &mut primary,
+                &mut secondary,
+            )
+            .await
+            {
+                ActorLoopEvent::Tick => ticks += 1,
+                ActorLoopEvent::Primary(Ok(_)) => frames += 1,
+                _ => {}
+            }
+        }
+        assert!(frames > 0, "expected continuous frame traffic");
+        assert!(
+            ticks >= 2,
+            "persistent interval tick starved under continuous frames: ticks={ticks}, frames={frames}"
+        );
     }
 }

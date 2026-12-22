@@ -11,9 +11,14 @@ use crate::{
         sdk::{ChannelBody, ChannelControl},
     },
 };
-use anyhow::ensure;
 use prost::Message as _;
 use std::net::SocketAddr;
+
+/// Gate enforcing that every post-auth data frame (`Networking` and `Sdk`) carries
+/// an authenticated AEAD payload and never trusts a peer-claimed `encrypted=false`.
+pub(super) fn should_accept_data_frame(frame_encrypted: bool, auth_complete: bool) -> bool {
+    frame_encrypted && auth_complete
+}
 
 impl PhysicalActor {
     pub(super) async fn receive_data(&mut self, frame: DataFrame, physical_id: u8) -> Result<()> {
@@ -66,22 +71,31 @@ impl PhysicalActor {
             if candidate.physical != physical_id {
                 continue;
             }
-            let clear = if frame.kind == DataKind::Networking || frame.encrypted {
-                match candidate.auth.decrypt(&frame.payload) {
-                    Ok(clear) => clear,
-                    Err(error) => {
-                        tracing::debug!(
-                            target: "session",
-                            "[session] data frame slot {} candidate full={} service={} decrypt failed: {error:#}",
-                            frame.slot,
-                            full,
-                            candidate.service
-                        );
-                        continue;
-                    }
+            if !should_accept_data_frame(frame.encrypted, candidate.auth.complete()) {
+                tracing::warn!(
+                    target: "session",
+                    "[session] rejected unencrypted or pre-auth data frame slot={} kind={:?} full={} service={} encrypted={} auth_complete={}",
+                    frame.slot,
+                    frame.kind,
+                    full,
+                    candidate.service,
+                    frame.encrypted,
+                    candidate.auth.complete()
+                );
+                continue;
+            }
+            let clear = match candidate.auth.decrypt(&frame.payload) {
+                Ok(clear) => clear,
+                Err(error) => {
+                    tracing::debug!(
+                        target: "session",
+                        "[session] data frame slot {} candidate full={} service={} decrypt failed: {error:#}",
+                        frame.slot,
+                        full,
+                        candidate.service
+                    );
+                    continue;
                 }
-            } else {
-                frame.payload.clone()
             };
             chosen = Some((full, clear));
             break;
@@ -175,7 +189,18 @@ impl PhysicalActor {
                         }
                     }
                     NetworkingMessage::Reply { status, device, .. } => {
-                        ensure!(status == 0, "Networking sync rejected: {status}");
+                        if status != 0 {
+                            tracing::warn!(
+                                target: "session",
+                                "[session] Networking sync reply rejected status={status} full={full}"
+                            );
+                            if let Some(ready) = self.ready.take() {
+                                let _ = ready.send(Err(anyhow::anyhow!(
+                                    "Networking sync rejected: {status}"
+                                )));
+                            }
+                            return Ok(());
+                        }
                         let region_changed = match self.remember_networking_peer(&device) {
                             Ok(changed) => changed,
                             Err(error) => {
@@ -385,12 +410,25 @@ impl PhysicalActor {
         let device_type = self.session.account().device_type as u64;
         let packet = metadata_response(&own_id, response.seq_id(), device_type, action, status);
         if let Some(channel) = &c.channel
-            && let Err(error) = channel.send(&packet).await
+            && let Err(error) = channel.try_send(&packet)
         {
             tracing::warn!(
                 target: "session",
-                "[session] hardware-service response send failed (receiver dropped/closed): {error:#}"
+                "[session] hardware-service response dropped (queue full or closed): {error:#}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_accept_data_frame;
+
+    #[test]
+    fn rejects_plaintext_or_preauth_sdk_data_frames() {
+        assert!(!should_accept_data_frame(false, true));
+        assert!(!should_accept_data_frame(true, false));
+        assert!(!should_accept_data_frame(false, false));
+        assert!(should_accept_data_frame(true, true));
     }
 }

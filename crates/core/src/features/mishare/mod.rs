@@ -16,11 +16,24 @@ use uuid::Uuid;
 
 use crate::{
     Result,
+    common::safe_name,
     protocol::messages::mishare::{WireFileInfo, request_envelope},
     session::Session,
 };
 
 pub use receive::cleanup_stale_partial_files;
+
+pub type OfferConfirmFn = std::sync::Arc<
+    dyn Fn(&[FileInfo]) -> tokio::sync::oneshot::Receiver<bool> + Send + Sync + 'static,
+>;
+
+/// Explicit acceptance policy for inbound MiShare transfers.
+/// `Confirm` always asks the user before staging or accepting; `AutoAccept` must be opted into explicitly.
+#[derive(Clone)]
+pub enum ReceivePolicy {
+    Confirm(OfferConfirmFn),
+    AutoAccept,
+}
 
 const TRANSFER_SERVICE: &str = crate::protocol::service::MISHARE_TRANSFER;
 const PC_TRANSFER_SERVICE: &str = crate::protocol::service::PC_MISHARE_TRANSFER;
@@ -128,12 +141,48 @@ impl MiShare {
 
     /// Listen for and accept one file task from the connected phone.
     ///
-    /// When `flat` is `true`, files are saved directly inside `destination`
-    /// without overwriting existing files (e.g. `photo (1).jpg`). When `flat`
-    /// is `false`, each transfer is placed in its own timestamped subdirectory.
+    /// Fail-closed by default: requires an explicit [`ReceivePolicy`] via
+    /// [`Self::receive_files_with_policy`] so no caller silently auto-accepts files.
     pub fn receive_files_with_mode(&self, destination: PathBuf, flat: bool) -> TransferTask {
+        self.receive_files_with_confirm(destination, flat, None)
+    }
+
+    /// Listen for and accept one file task with an explicit [`ReceivePolicy`].
+    pub fn receive_files_with_policy(
+        &self,
+        destination: PathBuf,
+        flat: bool,
+        policy: ReceivePolicy,
+    ) -> TransferTask {
         let this = self.clone();
-        Self::spawn(move |context| async move { this.receive(destination, flat, &context).await })
+        Self::spawn(move |context| async move {
+            this.receive(destination, flat, policy, &context).await
+        })
+    }
+
+    /// Listen for and accept one file task, requiring `confirm` to approve incoming offers.
+    /// Passing `None` fails closed instead of silently auto-accepting.
+    pub fn receive_files_with_confirm(
+        &self,
+        destination: PathBuf,
+        flat: bool,
+        confirm: Option<OfferConfirmFn>,
+    ) -> TransferTask {
+        let this = self.clone();
+        Self::spawn(move |context| async move {
+            let Some(confirm_fn) = confirm else {
+                bail!(
+                    "incoming transfer declined: confirmation callback is required (use ReceivePolicy::AutoAccept to opt in)"
+                );
+            };
+            this.receive(
+                destination,
+                flat,
+                ReceivePolicy::Confirm(confirm_fn),
+                &context,
+            )
+            .await
+        })
     }
 
     fn spawn<F, Fut>(operation: F) -> TransferTask
@@ -289,111 +338,6 @@ fn task_directory(destination: &Path) -> Result<PathBuf> {
         SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis(),
         &Uuid::new_v4().to_string()[..8]
     )))
-}
-
-const MAX_SAFE_NAME_UNITS: usize = 200;
-
-fn is_windows_illegal_char(c: char) -> bool {
-    matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
-}
-
-fn is_windows_reserved_name(name: &str) -> bool {
-    let stem = name
-        .split('.')
-        .next()
-        .unwrap_or(name)
-        .trim_end_matches([' ', '.']);
-    let upper = stem.to_ascii_uppercase();
-    matches!(
-        upper.as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    )
-}
-
-fn truncate_to_limits(s: &str, max_bytes: usize, max_utf16: usize) -> &str {
-    let mut bytes = 0usize;
-    let mut utf16 = 0usize;
-    let mut end = 0usize;
-    for (idx, ch) in s.char_indices() {
-        let b = ch.len_utf8();
-        let u = ch.len_utf16();
-        if bytes + b > max_bytes || utf16 + u > max_utf16 {
-            break;
-        }
-        bytes += b;
-        utf16 += u;
-        end = idx + b;
-    }
-    &s[..end]
-}
-
-fn clamp_filename_length(name: &str) -> String {
-    if name.len() <= MAX_SAFE_NAME_UNITS && name.encode_utf16().count() <= MAX_SAFE_NAME_UNITS {
-        return name.to_owned();
-    }
-    if let Some((stem, ext)) = name.rsplit_once('.')
-        && !stem.is_empty()
-        && !ext.is_empty()
-        && ext.len() <= 24
-        && ext.encode_utf16().count() <= 24
-    {
-        let budget_bytes = MAX_SAFE_NAME_UNITS.saturating_sub(ext.len() + 1);
-        let budget_utf16 = MAX_SAFE_NAME_UNITS.saturating_sub(ext.encode_utf16().count() + 1);
-        let cut_stem = truncate_to_limits(stem, budget_bytes, budget_utf16)
-            .trim_end_matches(|c: char| c.is_whitespace() || c == '.');
-        if !cut_stem.is_empty() {
-            return format!("{cut_stem}.{ext}");
-        }
-    }
-    let cut = truncate_to_limits(name, MAX_SAFE_NAME_UNITS, MAX_SAFE_NAME_UNITS)
-        .trim_end_matches(|c: char| c.is_whitespace() || c == '.');
-    if cut.is_empty() {
-        "file".into()
-    } else {
-        cut.to_owned()
-    }
-}
-
-fn safe_name(name: &str) -> String {
-    let base = name.rsplit(['/', '\\']).next().unwrap_or("");
-    let cleaned: String = base
-        .chars()
-        .filter(|c| !c.is_control())
-        .map(|c| if is_windows_illegal_char(c) { '_' } else { c })
-        .collect();
-    let trimmed = cleaned
-        .trim_start_matches(|c: char| c.is_whitespace() || c == '.')
-        .trim_end_matches(|c: char| c.is_whitespace() || c == '.');
-    if trimmed.is_empty() {
-        return "file".into();
-    }
-    let prefixed = if is_windows_reserved_name(trimmed) {
-        format!("_{trimmed}")
-    } else {
-        trimmed.to_owned()
-    };
-    clamp_filename_length(&prefixed)
 }
 
 struct Outgoing {

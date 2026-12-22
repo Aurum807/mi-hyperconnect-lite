@@ -1,7 +1,10 @@
 //! Explicit user-initiated QR login and Xiaomi public profile (`usersCard`) lookup.
 use super::{
     account::{Credentials, ServiceRegion},
-    http::{http_error, json_response, required},
+    http::{
+        build_trusted_client, build_trusted_client_with_cookies, http_error, is_trusted_xiaomi_url,
+        json_response, read_bytes_limited, required,
+    },
 };
 use crate::{Result, common::save_private};
 use anyhow::{Context, ensure};
@@ -38,10 +41,7 @@ pub struct XiaomiUserProfile {
 pub async fn fetch_user_profile(user_id: &str, icons_dir: &Path) -> Result<XiaomiUserProfile> {
     let uid = user_id.trim();
     ensure!(!uid.is_empty(), "empty user_id");
-    let client = Client::builder()
-        .user_agent("MiHyperConnectLite/2.0")
-        .timeout(Duration::from_secs(12))
-        .build()?;
+    let client = build_trusted_client(Duration::from_secs(12))?;
     let resp = client
         .get("https://api.account.xiaomi.com/pass/usersCard")
         .query(&[("ids", uid)])
@@ -67,7 +67,7 @@ pub async fn fetch_user_profile(user_id: &str, icons_dir: &Path) -> Result<Xiaom
         .to_string();
 
     let mut avatar_path = None;
-    if !avatar_url.is_empty() && avatar_url.starts_with("https://") {
+    if !avatar_url.is_empty() && is_trusted_xiaomi_url(&avatar_url) {
         let mut hasher = sha2::Sha256::new();
         hasher.update(avatar_url.as_bytes());
         let hash_hex = hex::encode(hasher.finalize());
@@ -77,7 +77,7 @@ pub async fn fetch_user_profile(user_id: &str, icons_dir: &Path) -> Result<Xiaom
             avatar_path = Some(dest);
         } else if let Ok(img_resp) = client.get(&avatar_url).send().await
             && let Ok(img_resp) = img_resp.error_for_status()
-            && let Ok(bytes) = img_resp.bytes().await
+            && let Ok(bytes) = read_bytes_limited(img_resp).await
             && let Ok(resized) = resize_avatar_png(&bytes, 192)
             && save_private(&dest, &resized).await.is_ok()
         {
@@ -93,7 +93,7 @@ pub async fn fetch_user_profile(user_id: &str, icons_dir: &Path) -> Result<Xiaom
 }
 
 fn resize_avatar_png(bytes: &[u8], max_dim: u32) -> Result<Vec<u8>> {
-    let img = image::load_from_memory(bytes)?;
+    let img = crate::common::decode_image_limited(bytes)?;
     let scaled = if img.width() > max_dim || img.height() > max_dim {
         img.thumbnail(max_dim, max_dim)
     } else {
@@ -130,14 +130,8 @@ impl QrLogin {
             "unknown Xiaomi service SID"
         );
         let cookies = Arc::new(Jar::default());
-        let client = Client::builder()
-            .cookie_provider(cookies.clone())
-            .user_agent(format!(
-                "MiHyperConnectLite/{} ({})",
-                env!("CARGO_PKG_VERSION"),
-                std::env::consts::OS
-            ))
-            .build()?;
+        let client =
+            build_trusted_client_with_cookies(Duration::from_secs(15), Some(cookies.clone()))?;
         let initial = json_response(
             client
                 .get("https://account.xiaomi.com/pass/serviceLogin")
@@ -172,23 +166,30 @@ impl QrLogin {
         );
         let directory = directory.as_ref().to_path_buf();
         let image_path = directory.join("qr.png");
-        let qr_bytes = client
-            .get(required(&qr, "qr")?)
+        let qr_url = required(&qr, "qr")?;
+        ensure!(
+            is_trusted_xiaomi_url(qr_url),
+            "QR image URL is not a trusted HTTPS Xiaomi origin"
+        );
+        let polling_url = required(&qr, "lp")?;
+        ensure!(
+            is_trusted_xiaomi_url(polling_url),
+            "QR polling URL is not a trusted HTTPS Xiaomi origin"
+        );
+        let qr_resp = client
+            .get(qr_url)
+            .timeout(Duration::from_secs(15))
             .send()
             .await
             .map_err(http_error)?
             .error_for_status()
-            .map_err(http_error)?
-            .bytes()
-            .await
-            .map_err(http_error)?
-            .to_vec();
+            .map_err(http_error)?;
+        let qr_bytes = read_bytes_limited(qr_resp).await?;
         save_private(&image_path, &qr_bytes).await?;
-        let expires_in = Duration::from_secs(
-            qr["timeout"]
-                .as_u64()
-                .context("QR code response missing timeout")?,
-        );
+        let raw_timeout = qr["timeout"]
+            .as_u64()
+            .context("QR code response missing timeout")?;
+        let expires_in = Duration::from_secs(raw_timeout.clamp(1, 600));
         Ok(Self {
             image_path,
             qr_bytes,
@@ -197,7 +198,7 @@ impl QrLogin {
             directory,
             sid: sid.into(),
             region,
-            polling_url: required(&qr, "lp")?.into(),
+            polling_url: polling_url.into(),
             client,
             cookies,
             deadline: tokio::time::Instant::now() + expires_in,
@@ -238,7 +239,12 @@ impl QrLogin {
             service_token: String::new(),
             region: self.region,
         };
-        let mut exchange = reqwest::Url::parse(required(&authorized, "location")?)?;
+        let location = required(&authorized, "location")?;
+        ensure!(
+            is_trusted_xiaomi_url(location),
+            "authorization callback URL is not a trusted HTTPS Xiaomi origin"
+        );
+        let mut exchange = reqwest::Url::parse(location)?;
         if self.sid != "miconnect" {
             let nonce = authorized["nonce"]
                 .as_i64()

@@ -2,17 +2,57 @@
 use directories::ProjectDirs;
 use std::path::PathBuf;
 
-pub fn project_dirs() -> ProjectDirs {
+pub fn project_dirs() -> Option<ProjectDirs> {
     ProjectDirs::from("io", "aurum807", "mi-hyperconnect-lite")
-        .expect("unable to determine platform application directories")
+}
+
+fn fallback_dir() -> PathBuf {
+    #[cfg(unix)]
+    {
+        if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR")
+            && !runtime.is_empty()
+        {
+            return PathBuf::from(runtime).join("mi-hyperconnect-lite");
+        }
+        unsafe extern "C" {
+            fn geteuid() -> u32;
+        }
+        // SAFETY: `geteuid` takes no arguments and always succeeds.
+        let uid = unsafe { geteuid() };
+        std::env::temp_dir().join(format!("mi-hyperconnect-lite-{uid}"))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA")
+            && !local.is_empty()
+        {
+            return PathBuf::from(local)
+                .join("aurum807")
+                .join("mi-hyperconnect-lite");
+        }
+        if let Some(home) = std::env::var_os("USERPROFILE")
+            && !home.is_empty()
+        {
+            return PathBuf::from(home).join(".mi-hyperconnect-lite");
+        }
+        std::env::temp_dir().join(format!("mi-hyperconnect-lite-{}", std::process::id()))
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        std::env::temp_dir().join(format!("mi-hyperconnect-lite-{}", std::process::id()))
+    }
 }
 
 pub fn config_dir() -> PathBuf {
-    project_dirs().config_dir().to_path_buf()
+    project_dirs()
+        .map(|d| d.config_dir().to_path_buf())
+        .unwrap_or_else(fallback_dir)
 }
 
 pub fn data_dir() -> PathBuf {
-    project_dirs().data_local_dir().to_path_buf()
+    project_dirs()
+        .map(|d| d.data_local_dir().to_path_buf())
+        .unwrap_or_else(fallback_dir)
 }
 
 pub fn accounts_dir() -> PathBuf {

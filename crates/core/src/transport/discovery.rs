@@ -15,6 +15,25 @@ use std::{
 };
 
 const SERVICE: &str = "_lyra-mdns._udp.local.";
+const MAX_DISCOVERED_DEVICES: usize = 128;
+const MAX_WATCHER_EVENTS_PER_SEC: u32 = 64;
+const WATCHER_INSTANCE_TTL: Duration = Duration::from_secs(300);
+const WATCHER_UPSERT_DEDUP: Duration = Duration::from_millis(250);
+
+/// Peer IPv4 check for mDNS discovery: rejects public/non-private targets (blocking spoofed
+/// redirection to public hosts) while permitting RFC 1918 LAN addresses and `198.18.0.0/15`
+/// transparent-proxy fake-IP pools (e.g. Clash/Mihomo/sing-box). Excludes `192.168.49.0/24`
+/// reserved for temporary Wi-Fi Direct upgrades.
+fn is_allowed_discovered_peer_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, ..] = ip.octets();
+    if a == 192 && b == 168 && c == 49 {
+        return false;
+    }
+    if a == 198 && (b == 18 || b == 19) {
+        return true;
+    }
+    ip.is_private()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeviceEndpoint {
@@ -451,15 +470,24 @@ pub async fn discover(local_ip: Ipv4Addr, duration: Duration) -> Result<Vec<Devi
         duration.as_millis()
     );
     let daemon = ServiceDaemon::new().context("failed to start mDNS client")?;
-    daemon
-        .disable_interface(IfKind::All)
-        .context("failed to disable default mDNS interfaces")?;
-    daemon
-        .enable_interface(IfKind::Addr(IpAddr::V4(local_ip)))
-        .with_context(|| format!("failed to enable mDNS interface local_ip={local_ip}"))?;
-    let receiver = daemon
-        .browse(SERVICE)
-        .context("failed to start mDNS service browse")?;
+    let receiver = (|| -> Result<_> {
+        daemon
+            .disable_interface(IfKind::All)
+            .context("failed to disable default mDNS interfaces")?;
+        daemon
+            .enable_interface(IfKind::Addr(IpAddr::V4(local_ip)))
+            .with_context(|| format!("failed to enable mDNS interface local_ip={local_ip}"))?;
+        daemon
+            .browse(SERVICE)
+            .context("failed to start mDNS service browse")
+    })();
+    let receiver = match receiver {
+        Ok(receiver) => receiver,
+        Err(err) => {
+            let _ = daemon.shutdown();
+            return Err(err);
+        }
+    };
 
     let deadline = tokio::time::sleep(duration);
     tokio::pin!(deadline);
@@ -478,7 +506,10 @@ pub async fn discover(local_ip: Ipv4Addr, duration: Duration) -> Result<Vec<Devi
             event = receiver.recv_async() => {
                 match event {
                     Ok(ServiceEvent::ServiceResolved(info)) => {
-                        if let Some(ep) = resolve_service_info(&info, local_ip) {
+                        if let Some(ep) = resolve_service_info(&info, local_ip)
+                            && (found.contains_key(&ep.instance)
+                                || found.len() < MAX_DISCOVERED_DEVICES)
+                        {
                             let was_empty = found.is_empty();
                             found.insert(ep.instance.clone(), ep);
                             if was_empty {
@@ -579,7 +610,10 @@ fn resolve_service_info(info: &mdns_sd::ServiceInfo, local_ip: Ipv4Addr) -> Opti
     let ip = info
         .get_addresses_v4()
         .into_iter()
-        .find(|&&ip| ip != local_ip && !ip.is_loopback())?;
+        .find(|&&ip| ip != local_ip && is_allowed_discovered_peer_ipv4(ip))?;
+    if parsed.name.chars().any(char::is_control) {
+        return None;
+    }
     Some(DeviceEndpoint {
         local_ip,
         ip: *ip,
@@ -598,6 +632,69 @@ pub enum MdnsEvent {
     NetworkChanged(Vec<Ipv4Addr>),
 }
 
+struct WatcherLimiter {
+    window_start: std::time::Instant,
+    window_count: u32,
+    instances: BTreeMap<String, (std::time::Instant, DeviceEndpoint)>,
+}
+
+impl WatcherLimiter {
+    fn new() -> Self {
+        Self {
+            window_start: std::time::Instant::now(),
+            window_count: 0,
+            instances: BTreeMap::new(),
+        }
+    }
+
+    fn take_rate_slot(&mut self, now: std::time::Instant) -> bool {
+        if now.duration_since(self.window_start) >= Duration::from_secs(1) {
+            self.window_start = now;
+            self.window_count = 0;
+        }
+        if self.window_count >= MAX_WATCHER_EVENTS_PER_SEC {
+            return false;
+        }
+        self.window_count += 1;
+        true
+    }
+
+    fn allow_upsert(&mut self, ep: &DeviceEndpoint, now: std::time::Instant) -> bool {
+        self.instances
+            .retain(|_, (seen, _)| now.duration_since(*seen) <= WATCHER_INSTANCE_TTL);
+        if let Some((seen, prev)) = self.instances.get(&ep.instance)
+            && prev == ep
+            && now.duration_since(*seen) < WATCHER_UPSERT_DEDUP
+        {
+            return false;
+        }
+        if !self.instances.contains_key(&ep.instance)
+            && self.instances.len() >= MAX_DISCOVERED_DEVICES
+        {
+            return false;
+        }
+        if !self.take_rate_slot(now) {
+            return false;
+        }
+        self.instances
+            .insert(ep.instance.clone(), (now, ep.clone()));
+        true
+    }
+
+    fn allow_removed(&mut self, instance: &str, now: std::time::Instant) -> bool {
+        // Ignore removals for unknown instances so spoofed Goodbye frames cannot drain the
+        // shared global rate budget and starve legitimate peer discovery.
+        if self.instances.remove(instance).is_none() {
+            return false;
+        }
+        self.take_rate_slot(now)
+    }
+
+    fn clear(&mut self) {
+        self.instances.clear();
+    }
+}
+
 /// Persistent single-daemon mDNS watcher eliminating periodic daemon create/destroy churn.
 /// Automatically rebinds when local IPv4 interfaces change (e.g. Wi-Fi switch / wake).
 pub struct MdnsWatcher {
@@ -605,16 +702,40 @@ pub struct MdnsWatcher {
     local_ips: Vec<Ipv4Addr>,
     forward_tasks: Vec<tokio::task::JoinHandle<()>>,
     tx: tokio::sync::mpsc::Sender<MdnsEvent>,
+    net_tx: tokio::sync::watch::Sender<(u64, Vec<Ipv4Addr>)>,
+    net_seq: u64,
+    net_relay_task: Option<tokio::task::JoinHandle<()>>,
+    limiter: std::sync::Arc<std::sync::Mutex<WatcherLimiter>>,
+    needs_rebind: bool,
 }
 
 impl MdnsWatcher {
     pub fn start() -> (Self, tokio::sync::mpsc::Receiver<MdnsEvent>) {
         let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let (net_tx, mut net_rx) = tokio::sync::watch::channel((0u64, Vec::<Ipv4Addr>::new()));
+        let relay_tx = tx.clone();
+        let net_relay_task = tokio::spawn(async move {
+            while net_rx.changed().await.is_ok() {
+                let (seq, ips) = net_rx.borrow_and_update().clone();
+                if seq == 0 {
+                    continue;
+                }
+                // Deliver `NetworkChanged` reliably with backpressure instead of dropping via `try_send`.
+                if relay_tx.send(MdnsEvent::NetworkChanged(ips)).await.is_err() {
+                    break;
+                }
+            }
+        });
         let mut watcher = Self {
             daemons: Vec::new(),
             local_ips: Vec::new(),
             forward_tasks: Vec::new(),
             tx,
+            net_tx,
+            net_seq: 0,
+            net_relay_task: Some(net_relay_task),
+            limiter: std::sync::Arc::new(std::sync::Mutex::new(WatcherLimiter::new())),
+            needs_rebind: false,
         };
         watcher.sync_interfaces(true);
         (watcher, rx)
@@ -624,8 +745,9 @@ impl MdnsWatcher {
         &self.local_ips
     }
 
-    /// Re-check usable IPv4 interfaces; rebuilds mDNS daemons only if the set changed (or `force`).
-    /// Returns `true` when interfaces changed or a forced rebuild happened.
+    /// Re-check usable IPv4 interfaces; rebuilds mDNS daemons only if the set changed,
+    /// a dead daemon needs rebinding, or `force` is true.
+    /// Returns `true` when interfaces changed or a rebuild happened.
     pub fn sync_interfaces(&mut self, force: bool) -> bool {
         let mut next_ips: Vec<Ipv4Addr> = interfaces()
             .unwrap_or_default()
@@ -634,21 +756,23 @@ impl MdnsWatcher {
             .collect();
         next_ips.sort();
         next_ips.dedup();
-        if !force && next_ips == self.local_ips {
+        if !force && !self.needs_rebind && next_ips == self.local_ips {
             return false;
         }
         let changed = next_ips != self.local_ips;
         self.stop_all();
         self.local_ips = next_ips.clone();
+        self.needs_rebind = false;
         if changed {
+            crate::common::lock_or_recover(&self.limiter, "discovery.limiter").clear();
             tracing::info!("mDNS network interfaces updated: {next_ips:?}");
-            let _ = self
-                .tx
-                .try_send(MdnsEvent::NetworkChanged(next_ips.clone()));
+            self.net_seq = self.net_seq.wrapping_add(1).max(1);
+            self.net_tx.send_replace((self.net_seq, next_ips.clone()));
         }
         for ip in next_ips {
             if let Err(err) = self.spawn_for_ip(ip) {
                 tracing::warn!("mDNS watcher bind failed on {ip}: {err:#}");
+                self.needs_rebind = true;
             }
         }
         true
@@ -664,38 +788,83 @@ impl MdnsWatcher {
         for task in self.forward_tasks.drain(..) {
             task.abort();
         }
-        // Re-issuing browse on the live ServiceDaemon sends immediate PTR queries on the wire.
-        let ips: Vec<Ipv4Addr> = self.daemons.iter().map(|(ip, _)| *ip).collect();
-        for (ip, daemon) in &self.daemons {
+        // Re-issuing browse on live ServiceDaemons sends immediate PTR queries on the wire;
+        // shut down and remove any dead daemon whose `browse()` fails so it gets rebuilt.
+        let old = std::mem::take(&mut self.daemons);
+        let mut alive = Vec::with_capacity(old.len());
+        let mut dead_any = false;
+        for (ip, daemon) in old {
             let _ = daemon.stop_browse(SERVICE);
-            if let Ok(receiver) = daemon.browse(SERVICE) {
-                let tx = self.tx.clone();
-                let local_ip = *ip;
-                self.forward_tasks.push(tokio::spawn(async move {
-                    while let Ok(ev) = receiver.recv_async().await {
-                        forward_event(ev, local_ip, &tx).await;
-                    }
-                }));
+            match daemon.browse(SERVICE) {
+                Ok(receiver) => {
+                    let tx = self.tx.clone();
+                    let limiter = self.limiter.clone();
+                    self.forward_tasks.push(tokio::spawn(async move {
+                        while let Ok(ev) = receiver.recv_async().await {
+                            forward_event(ev, ip, &tx, &limiter).await;
+                        }
+                    }));
+                    alive.push((ip, daemon));
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "mDNS refresh browse failed on {ip}: {err:#}; shutting down daemon"
+                    );
+                    let _ = daemon.shutdown();
+                    dead_any = true;
+                }
             }
         }
+        self.daemons = alive;
+        if dead_any {
+            self.needs_rebind = true;
+        }
+        if self.needs_rebind {
+            let active: Vec<Ipv4Addr> = self.daemons.iter().map(|(ip, _)| *ip).collect();
+            let missing: Vec<Ipv4Addr> = self
+                .local_ips
+                .iter()
+                .copied()
+                .filter(|ip| !active.contains(ip))
+                .collect();
+            let mut still_missing = false;
+            for ip in missing {
+                if let Err(err) = self.spawn_for_ip(ip) {
+                    tracing::warn!("mDNS watcher rebind failed on {ip}: {err:#}");
+                    still_missing = true;
+                }
+            }
+            self.needs_rebind = still_missing;
+        }
+        let ips: Vec<Ipv4Addr> = self.daemons.iter().map(|(ip, _)| *ip).collect();
         tracing::debug!("mDNS active refresh sent on {ips:?}");
     }
 
     fn spawn_for_ip(&mut self, local_ip: Ipv4Addr) -> Result<()> {
         let daemon = ServiceDaemon::new().context("failed to start persistent mDNS daemon")?;
-        daemon
-            .disable_interface(IfKind::All)
-            .context("failed to disable default mDNS interfaces")?;
-        daemon
-            .enable_interface(IfKind::Addr(IpAddr::V4(local_ip)))
-            .with_context(|| format!("failed to enable mDNS interface local_ip={local_ip}"))?;
-        let receiver = daemon
-            .browse(SERVICE)
-            .context("failed to browse _lyra-mdns._udp.local.")?;
+        let receiver = (|| -> Result<_> {
+            daemon
+                .disable_interface(IfKind::All)
+                .context("failed to disable default mDNS interfaces")?;
+            daemon
+                .enable_interface(IfKind::Addr(IpAddr::V4(local_ip)))
+                .with_context(|| format!("failed to enable mDNS interface local_ip={local_ip}"))?;
+            daemon
+                .browse(SERVICE)
+                .context("failed to browse _lyra-mdns._udp.local.")
+        })();
+        let receiver = match receiver {
+            Ok(receiver) => receiver,
+            Err(err) => {
+                let _ = daemon.shutdown();
+                return Err(err);
+            }
+        };
         let tx = self.tx.clone();
+        let limiter = self.limiter.clone();
         self.forward_tasks.push(tokio::spawn(async move {
             while let Ok(ev) = receiver.recv_async().await {
-                forward_event(ev, local_ip, &tx).await;
+                forward_event(ev, local_ip, &tx, &limiter).await;
             }
         }));
         self.daemons.push((local_ip, daemon));
@@ -715,6 +884,9 @@ impl MdnsWatcher {
 
 impl Drop for MdnsWatcher {
     fn drop(&mut self) {
+        if let Some(task) = self.net_relay_task.take() {
+            task.abort();
+        }
         self.stop_all();
     }
 }
@@ -723,19 +895,25 @@ async fn forward_event(
     ev: ServiceEvent,
     local_ip: Ipv4Addr,
     tx: &tokio::sync::mpsc::Sender<MdnsEvent>,
+    limiter: &std::sync::Arc<std::sync::Mutex<WatcherLimiter>>,
 ) {
+    let now = std::time::Instant::now();
     match ev {
         ServiceEvent::ServiceResolved(info) => {
-            if let Some(ep) = resolve_service_info(&info, local_ip) {
+            if let Some(ep) = resolve_service_info(&info, local_ip)
+                && crate::common::lock_or_recover(limiter, "discovery.limiter")
+                    .allow_upsert(&ep, now)
+            {
                 let _ = tx.send(MdnsEvent::Upsert(ep)).await;
             }
         }
         ServiceEvent::ServiceRemoved(_, fullname) => {
-            let _ = tx
-                .send(MdnsEvent::Removed {
-                    instance: fullname.to_lowercase(),
-                })
-                .await;
+            let instance = fullname.to_lowercase();
+            if crate::common::lock_or_recover(limiter, "discovery.limiter")
+                .allow_removed(&instance, now)
+            {
+                let _ = tx.send(MdnsEvent::Removed { instance }).await;
+            }
         }
         _ => {}
     }
@@ -1272,5 +1450,54 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discovered_peer_ip_rejects_public_and_allows_rfc1918_and_fake_ip() {
+        assert!(is_allowed_discovered_peer_ipv4(Ipv4Addr::new(
+            192, 168, 1, 5
+        )));
+        assert!(is_allowed_discovered_peer_ipv4(Ipv4Addr::new(10, 0, 0, 5)));
+        assert!(is_allowed_discovered_peer_ipv4(Ipv4Addr::new(
+            172, 16, 5, 1
+        )));
+        assert!(is_allowed_discovered_peer_ipv4(Ipv4Addr::new(
+            198, 18, 0, 4
+        )));
+        assert!(!is_allowed_discovered_peer_ipv4(Ipv4Addr::new(
+            192, 168, 49, 1
+        )));
+        assert!(!is_allowed_discovered_peer_ipv4(Ipv4Addr::new(8, 8, 8, 8)));
+        assert!(!is_allowed_discovered_peer_ipv4(Ipv4Addr::new(1, 1, 1, 1)));
+        assert!(!is_allowed_discovered_peer_ipv4(Ipv4Addr::LOCALHOST));
+    }
+
+    #[test]
+    fn watcher_limiter_dedups_and_caps_instances_and_rate() {
+        let mut limiter = WatcherLimiter::new();
+        let now = std::time::Instant::now();
+        let ep0 = DeviceEndpoint::new(
+            Ipv4Addr::new(192, 168, 1, 2),
+            Ipv4Addr::new(192, 168, 1, 10),
+            34886,
+        );
+        let mut first = ep0.clone();
+        first.instance = "dev-0".into();
+        assert!(limiter.allow_upsert(&first, now));
+        // Duplicate upsert within dedup window is suppressed.
+        assert!(!limiter.allow_upsert(&first, now + Duration::from_millis(50)));
+        // After dedup window it passes.
+        assert!(limiter.allow_upsert(&first, now + Duration::from_millis(300)));
+
+        // Fill up to MAX_DISCOVERED_DEVICES across multiple seconds, then ensure new instance is rejected.
+        for i in 1..MAX_DISCOVERED_DEVICES {
+            let mut ep = ep0.clone();
+            ep.instance = format!("dev-{i}");
+            let t = now + Duration::from_secs(2 + (i as u64 / 32));
+            assert!(limiter.allow_upsert(&ep, t));
+        }
+        let mut overflow = ep0;
+        overflow.instance = "dev-overflow".into();
+        assert!(!limiter.allow_upsert(&overflow, now + Duration::from_secs(20)));
     }
 }

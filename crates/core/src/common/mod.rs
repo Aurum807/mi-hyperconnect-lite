@@ -65,20 +65,153 @@ pub(crate) fn aes_decrypt(key: &[u8], data: &[u8]) -> Result<Vec<u8>> {
         .map_err(|_| anyhow::anyhow!("AES-256-GCM decryption failed"))
 }
 
-pub(crate) fn ensure_private_dir_sync(dir: &Path) -> Result<()> {
+pub fn ensure_private_dir_sync(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::DirBuilderExt;
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        unsafe extern "C" {
+            fn geteuid() -> u32;
+        }
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(dir)?;
+        let meta = std::fs::symlink_metadata(dir)?;
+        ensure!(
+            !meta.file_type().is_symlink() && meta.is_dir(),
+            "refusing to use non-directory or symlink path: {}",
+            dir.display()
+        );
+        // SAFETY: `geteuid` takes no arguments and always succeeds.
+        let euid = unsafe { geteuid() };
+        ensure!(
+            meta.uid() == euid,
+            "refusing to use private directory owned by another user: {}",
+            dir.display()
+        );
+        ensure!(
+            (meta.mode() & 0o022) == 0,
+            "refusing to use group/world-writable private directory: {}",
+            dir.display()
+        );
     }
     #[cfg(not(unix))]
     {
         std::fs::create_dir_all(dir)?;
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            let meta = std::fs::symlink_metadata(dir)?;
+            ensure!(
+                meta.is_dir() && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0,
+                "refusing to use reparse-point or non-directory path: {}",
+                dir.display()
+            );
+        }
     }
     Ok(())
+}
+
+/// Opens (or creates) an append-only private file, rejecting symlinks/reparse points and
+/// tightening permissions to `0600` (Unix) or protected current-user+SYSTEM DACL (Windows).
+pub(crate) fn open_private_append_file(path: &Path) -> std::io::Result<std::fs::File> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to append to symlink",
+            ));
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing to append to reparse point",
+                ));
+            }
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        #[cfg(target_os = "linux")]
+        {
+            // Linux `O_NOFOLLOW` and `O_CLOEXEC` vary by architecture; only pass verified constants
+            // and fall back to the `symlink_metadata` check above (std already sets O_CLOEXEC) on
+            // other Linux architectures such as mips, powerpc, sparc, alpha, and parisc.
+            #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+            const OPEN_FLAGS: i32 = 0o100000 | 0o2000000; // O_NOFOLLOW | O_CLOEXEC
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            const OPEN_FLAGS: i32 = 0o400000 | 0o2000000; // O_NOFOLLOW | O_CLOEXEC
+            #[cfg(any(
+                target_arch = "arm",
+                target_arch = "aarch64",
+                target_arch = "x86",
+                target_arch = "x86_64",
+            ))]
+            opts.custom_flags(OPEN_FLAGS);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_APPEND_DATA (0x0004) | FILE_READ_ATTRIBUTES (0x0080) | READ_CONTROL (0x0002_0000) | WRITE_DAC (0x0004_0000) | SYNCHRONIZE (0x0010_0000)
+        // `FILE_READ_ATTRIBUTES` is required so `File::metadata()` (`GetFileInformationByHandle`)
+        // can read the actual file size for rotating logs instead of failing with ACCESS_DENIED.
+        opts.access_mode(0x0016_0084);
+    }
+    let file = opts.open(path)?;
+    #[cfg(target_os = "windows")]
+    if let Err(code) = win_acl::restrict_file_to_current_user(&file) {
+        // Must not call `tracing::warn!` here: `logging.rs` invokes this function while
+        // holding the non-reentrant `FileGuard` mutex, so tracing would self-deadlock.
+        eprintln!(
+            "could not tighten Windows ACL for {} (code={code})",
+            path.display()
+        );
+    }
+    Ok(file)
+}
+
+const MAX_IMAGE_DIMENSION: u32 = 8192;
+const MAX_IMAGE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
+
+fn safe_image_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_IMAGE_ALLOC_BYTES);
+    limits
+}
+
+/// Decodes an untrusted image buffer with strict dimension and allocation caps.
+pub fn decode_image_limited(bytes: &[u8]) -> Result<image::DynamicImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| anyhow::anyhow!("detect image format failed: {e}"))?;
+    reader.limits(safe_image_limits());
+    reader
+        .decode()
+        .map_err(|e| anyhow::anyhow!("decode image failed: {e}"))
+}
+
+/// Opens and decodes an image file with strict dimension and allocation caps.
+pub fn open_image_limited(path: &Path) -> Result<image::DynamicImage> {
+    let mut reader = image::ImageReader::open(path)
+        .map_err(|e| anyhow::anyhow!("open image failed: {e}"))?
+        .with_guessed_format()
+        .map_err(|e| anyhow::anyhow!("detect image format failed: {e}"))?;
+    reader.limits(safe_image_limits());
+    reader
+        .decode()
+        .map_err(|e| anyhow::anyhow!("decode image failed: {e}"))
 }
 
 #[cfg(target_os = "windows")]
@@ -336,6 +469,121 @@ mod win_acl {
     }
 }
 
+/// Removes ASCII control chars, Windows-illegal chars (`<>:"/\|?*`, preventing NTFS ADS injection),
+/// leading/trailing dots and whitespace, prefixes `_` on Windows reserved device names, and clamps
+/// length to 200 UTF-8 bytes and 200 UTF-16 code units while preserving short extensions.
+const MAX_SAFE_NAME_UNITS: usize = 200;
+
+fn is_windows_illegal_char(c: char) -> bool {
+    matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+}
+
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim_end_matches([' ', '.']);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn truncate_to_limits(s: &str, max_bytes: usize, max_utf16: usize) -> &str {
+    let mut bytes = 0usize;
+    let mut utf16 = 0usize;
+    let mut end = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let b = ch.len_utf8();
+        let u = ch.len_utf16();
+        if bytes + b > max_bytes || utf16 + u > max_utf16 {
+            break;
+        }
+        bytes += b;
+        utf16 += u;
+        end = idx + b;
+    }
+    &s[..end]
+}
+
+fn clamp_filename_length(name: &str) -> String {
+    if name.len() <= MAX_SAFE_NAME_UNITS && name.encode_utf16().count() <= MAX_SAFE_NAME_UNITS {
+        return name.to_owned();
+    }
+    if let Some((stem, ext)) = name.rsplit_once('.')
+        && !stem.is_empty()
+        && !ext.is_empty()
+        && ext.len() <= 24
+        && ext.encode_utf16().count() <= 24
+    {
+        let budget_bytes = MAX_SAFE_NAME_UNITS.saturating_sub(ext.len() + 1);
+        let budget_utf16 = MAX_SAFE_NAME_UNITS.saturating_sub(ext.encode_utf16().count() + 1);
+        let cut_stem = truncate_to_limits(stem, budget_bytes, budget_utf16)
+            .trim_end_matches(|c: char| c.is_whitespace() || c == '.');
+        if !cut_stem.is_empty() {
+            return format!("{cut_stem}.{ext}");
+        }
+    }
+    let cut = truncate_to_limits(name, MAX_SAFE_NAME_UNITS, MAX_SAFE_NAME_UNITS)
+        .trim_end_matches(|c: char| c.is_whitespace() || c == '.');
+    if cut.is_empty() {
+        "file".into()
+    } else {
+        cut.to_owned()
+    }
+}
+
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+pub fn safe_name(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned: String = base
+        .chars()
+        .filter(|c| !c.is_control() && !is_bidi_control(*c))
+        .map(|c| if is_windows_illegal_char(c) { '_' } else { c })
+        .collect();
+    let trimmed = cleaned
+        .trim_start_matches(|c: char| c.is_whitespace() || c == '.')
+        .trim_end_matches(|c: char| c.is_whitespace() || c == '.');
+    if trimmed.is_empty() {
+        return "file".into();
+    }
+    let prefixed = if is_windows_reserved_name(trimmed) {
+        format!("_{trimmed}")
+    } else {
+        trimmed.to_owned()
+    };
+    clamp_filename_length(&prefixed)
+}
+
 pub fn write_private_file_sync(path: &Path, data: &[u8]) -> Result<()> {
     use std::io::Write;
     if let Some(parent) = path.parent() {
@@ -359,14 +607,15 @@ pub fn write_private_file_sync(path: &Path, data: &[u8]) -> Result<()> {
         let mut file = opts.open(&tmp)?;
         #[cfg(target_os = "windows")]
         if let Err(code) = win_acl::restrict_file_to_current_user(&file) {
-            // Non-NTFS volumes (e.g. FAT32/exFAT) do not support DACLs; keep saves working.
-            tracing::debug!(
+            tracing::warn!(
                 "could not tighten Windows ACL for {} (code={code})",
                 path.display()
             );
         }
         file.write_all(data)?;
         file.sync_all()?;
+        // Release the handle before renaming so Windows AV/indexers do not hit sharing violations.
+        drop(file);
         std::fs::rename(&tmp, path)?;
         Ok(())
     })();
@@ -396,6 +645,39 @@ pub(crate) fn epoch_secs() -> u64 {
         .as_secs()
 }
 
+/// Computes lowercase hex-encoded HMAC-SHA256 (RFC 2104) using `sha2::Sha256`.
+pub fn hmac_sha256_hex(key: &[u8], data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    use zeroize::Zeroize;
+    const BLOCK_SIZE: usize = 64;
+    let mut key_block = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let digest = Sha256::digest(key);
+        key_block[..digest.len()].copy_from_slice(&digest);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; BLOCK_SIZE];
+    let mut opad = [0x5cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(data);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    let out = hex::encode(outer.finalize());
+    key_block.zeroize();
+    ipad.zeroize();
+    opad.zeroize();
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -420,6 +702,9 @@ mod tests {
         let file = dir.join("secret.pem");
         write_private_file_sync(&file, b"top-secret").unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"top-secret");
+        // Verify atomic replacement over an existing file succeeds without sharing violations.
+        write_private_file_sync(&file, b"updated-secret").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"updated-secret");
         if let Some(sddl) = win_acl::read_file_sddl(&file) {
             assert!(
                 sddl.starts_with("D:P"),
@@ -430,6 +715,47 @@ mod tests {
                 "expected SYSTEM ACE in SDDL: {sddl}"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hmac_sha256_hex_matches_rfc4231_vectors() {
+        // RFC 4231 Test Case 1
+        assert_eq!(
+            hmac_sha256_hex(&[0x0bu8; 20], b"Hi There"),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        // RFC 4231 Test Case 2
+        assert_eq!(
+            hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?"),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        // RFC 4231 Test Case 6 (key > 64-byte block size)
+        assert_eq!(
+            hmac_sha256_hex(
+                &[0xaau8; 131],
+                b"Test Using Larger Than Block-Size Key - Hash Key First"
+            ),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+    }
+
+    #[test]
+    fn open_private_append_file_exposes_metadata_len() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("mhc-append-meta-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("daemon.log");
+        {
+            let mut f = open_private_append_file(&log).unwrap();
+            f.write_all(b"first-line\n").unwrap();
+            f.flush().unwrap();
+        }
+        let reopened = open_private_append_file(&log).unwrap();
+        let meta = reopened
+            .metadata()
+            .expect("open_private_append_file handle must support metadata() for log rotation");
+        assert_eq!(meta.len(), b"first-line\n".len() as u64);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

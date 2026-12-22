@@ -1,5 +1,39 @@
 # Changelog
 
+## v2.3.0 (2026-12-22)
+
+**全面安全与稳定性加固：会话抗畸形帧、剪贴板缓存/基线/敏感内容保护、IPC 双向挑战应答、MiShare 落盘与 MOTW 竞态消除、KCP C 层 OOM 防护**
+
+### 安全与协议加固
+- **KCP C 层与传输层防护（`ikcp.c`、`kcp.rs`、`lan.rs`、`net_bypass.rs`）**：
+  - `ikcp.c` 为 `ikcp_ack_push` 增加上限（`65536`）与位移溢出保护，OOM 时优雅丢弃多余 ACK 而非调用 `abort()` 崩溃进程；为 `ikcp_input` 中的 `ikcp_segment_new` 补充空指针判空返回错误；
+  - `kcp.rs` 在安全 Rust 入口逐段校验整个 UDP 数据报（防止多段畸形包触发部分状态污染）；
+  - `lan.rs` 关闭 Windows `SIO_UDP_CONNRESET` 并对瞬时 UDP 错误与发送队列字节上限分级处理；`net_bypass.rs` 将 `IP_UNICAST_IF` 绑定失败提升为 `warn` 日志以便诊断排查。
+- **会话与协议帧健壮性（`session/actor.rs`、`actor/data.rs`、`actor/sdk.rs`、`proto/src/messages/lyra/physical.rs`）**：
+  - 持久化 `deadline_tick` 消除持续流量下的心跳/超时饿死；`hardware-service` 回复改用非阻塞 `try_send` 消除 actor 死锁；
+  - 帧错误按主/次链路独立计数且忽略未认证畸形帧；新增 `PhysicalFrame::try_encode()` 避免超长帧静默截断；
+  - 媒体通道补充代际标识、`MAX_ACCEPTED_CHANNELS` 上限、发送字节预算与发送截止时间。
+- **IPC 双向 HMAC-SHA256 挑战应答与认证隔离（`ipc.rs`、`identity/account.rs`）**：
+  - IPC 握手升级为双向随机 nonce + HMAC-SHA256 挑战应答（token 不再明文上线），并增加写超时与 512 KiB 行上限；
+  - `account.rs` 统一使用禁重定向 HTTP 客户端，在写入 `cert2.pem`/`cert3.pem` 前先在内存中完成证书链签发者与签名校验，并为扫码登录临时目录 `.staging/<uuid>` 引入 RAII `StagingDirGuard` 自动清理。
+
+### 文件互传、剪贴板与日志可靠性
+- **MiShare 接收与落盘加固（`mishare/receive.rs`、`daemon.rs`）**：
+  - 修复单次 MiShare 控制通道关闭误杀整条 Lyra 会话与剪贴板的问题（仅在 `sess.is_closed()` 时结束会话）；
+  - 接收策略 `resolve_receive_policy` 改为逐 offer 动态读取自动接收开关；
+  - 磁盘空间检查移至用户确认后并加入并发预留与 `create_new` 复制回退空间校验，新增低速涓流超时、EOF 残包检测与残留 `.partial` 清理；
+  - **消除 MOTW 竞态**：在 `hard_link` 前对暂存文件写入 `:Zone.Identifier`，并在 `create_new` 复制回退创建空目标文件后、写入正文前即写入 `:Zone.Identifier`。
+- **剪贴板同步与缓存保护（`clipboard/mod.rs`、`fetch.rs`、`serve.rs`、`daemon.rs`）**：
+  - 缓存上限提升至 `256 MiB` 并加锁与活跃路径保护，避免 >32 MiB 文件刚拉取即被自删；发布失败时回滚本地历史记录；
+  - 入站剪贴板阻塞写入 `spawn_blocking` 内复查 `account_epoch` 与同步开关，防止登出/关闭同步后残留写入系统剪贴板；首次连接与重登录正确推进剪贴板序列号基线。
+- **日志轮转、配置回退与 UI/诊断修复（`common/mod.rs`、`logging.rs`、`config.rs`、`ui.rs`、`popup_win32.rs`、`diagnostics.rs`、`discovery.rs`、`p2p_win.rs`）**：
+  - Windows `open_private_append_file` 补充 `FILE_READ_ATTRIBUTES`（`0x0080`），修复 `file.metadata()` 读取长度失败导致日志轮转异常的问题，并支持轮转重开失败后的退避恢复；
+  - 配置损坏时自动备份原文件并回退至保守关闭默认值；
+  - 修复 `p2p_win.rs` 的 `saw_direct` 竞态、`SendFiles` 统一复用 `connect_with_p2p`、`discovery.rs` 失效 mDNS daemon 清理与 `NetworkChanged` 可靠投递、`ui.rs` 发送等待状态卡死/接收目录失焦保存/诊断整体超时、`popup_win32.rs` 鼠标捕获与动态倒计时，以及 `diagnostics.rs` 脱敏补全 `Authorization`/`Proxy-Authorization`/IPv6/点分 MAC。
+- **发布脚本加固（`scripts/package-release.ps1`）**：相对 `$PSScriptRoot` 解析仓库路径、默认执行构建并拦截过期产物、校验路径不含重解析点，同步升级版本至 `v2.3.0`。
+
+---
+
 ## v2.2.3 (2026-12-21)
 
 **紧急修复：托盘模式切换后双击与右键均失效 · Windows 双击模式不再弹右键菜单**

@@ -172,15 +172,31 @@ struct CastLease {
 
 struct ChannelInner {
     id: u32,
+    generation: u64,
     service: String,
     link_kind: LinkKind,
     local_ip: Ipv4Addr,
     peer_ip: Ipv4Addr,
     commands: mpsc::Sender<MediaCommand>,
+    stop_tx: tokio::sync::watch::Sender<bool>,
     control: mpsc::Sender<Command>,
     events: broadcast::Sender<ChannelEvent>,
     initial: Mutex<Option<broadcast::Receiver<ChannelEvent>>>,
     closed: AtomicBool,
+    pending_bytes: Arc<AtomicUsize>,
+    last_activity: Mutex<std::time::Instant>,
+}
+
+struct PendingBytesGuard {
+    counter: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl Drop for PendingBytesGuard {
+    fn drop(&mut self) {
+        self.counter
+            .fetch_sub(self.bytes, std::sync::atomic::Ordering::AcqRel);
+    }
 }
 
 pub(crate) struct UpgradePhysicalParams {
@@ -246,12 +262,20 @@ enum Command {
     Close(oneshot::Sender<Result<()>>),
 }
 enum MediaCommand {
-    Send(Vec<u8>, oneshot::Sender<Result<()>>),
+    Send(Vec<u8>, PendingBytesGuard, oneshot::Sender<Result<()>>),
     Stop,
 }
 enum MediaEvent {
-    Ready { full: u32, channel: Channel },
-    Failed { full: u32, reason: String },
+    Ready {
+        full: u32,
+        generation: u64,
+        channel: Channel,
+    },
+    Failed {
+        full: u32,
+        generation: u64,
+        reason: String,
+    },
 }
 
 fn random_id() -> u32 {

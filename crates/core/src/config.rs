@@ -60,30 +60,162 @@ impl Default for AppConfig {
     }
 }
 
+static CONFIG_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn backup_corrupt_config(path: &std::path::Path, raw: &[u8]) -> Option<PathBuf> {
+    let name = path.file_name()?.to_string_lossy();
+    let prefix = format!("{name}.corrupt.");
+    if let Some(parent) = path.parent()
+        && let Ok(entries) = std::fs::read_dir(parent)
+    {
+        let mut latest: Option<(String, PathBuf)> = None;
+        for entry in entries.flatten() {
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if fname.starts_with(&prefix) && latest.as_ref().is_none_or(|(best, _)| fname > *best) {
+                latest = Some((fname, entry.path()));
+            }
+        }
+        if let Some((_, latest_path)) = latest
+            && let Ok(existing) = std::fs::read(&latest_path)
+            && existing == raw
+        {
+            return Some(latest_path);
+        }
+    }
+    let ts = crate::common::epoch_secs();
+    for suffix in 0..100u32 {
+        let candidate_name = if suffix == 0 {
+            format!("{prefix}{ts}")
+        } else {
+            format!("{prefix}{ts}-{suffix}")
+        };
+        let backup = path.with_file_name(candidate_name);
+        if backup.exists() {
+            continue;
+        }
+        if write_private_file_sync(&backup, raw).is_ok() {
+            return Some(backup);
+        }
+        break;
+    }
+    None
+}
+
+fn backup_unreadable_config(path: &std::path::Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_string_lossy();
+    let ts = crate::common::epoch_secs();
+    let backup = path.with_file_name(format!("{name}.corrupt.{ts}"));
+    if !backup.exists() && std::fs::copy(path, &backup).is_ok() {
+        return Some(backup);
+    }
+    None
+}
+
+fn load_from_path(path: &std::path::Path) -> AppConfig {
+    match std::fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                let backup = backup_corrupt_config(path, &bytes);
+                tracing::warn!(
+                    "failed to parse config file {} (backup={:?}); falling back to safe disabled defaults: {err}",
+                    path.display(),
+                    backup
+                );
+                AppConfig::safe_fallback_defaults()
+            }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => AppConfig::default(),
+        Err(err) => {
+            tracing::warn!(
+                "failed to read config file {}; falling back to safe disabled defaults: {err}",
+                path.display()
+            );
+            AppConfig::safe_fallback_defaults()
+        }
+    }
+}
+
+fn save_to_path(path: &std::path::Path, cfg: &AppConfig) -> Result<()> {
+    match std::fs::read(path) {
+        Ok(existing) if serde_json::from_slice::<AppConfig>(&existing).is_err() => {
+            let backup = backup_corrupt_config(path, &existing);
+            tracing::warn!(
+                "backing up corrupt config file {} before save (backup={:?})",
+                path.display(),
+                backup
+            );
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            let backup = backup_unreadable_config(path);
+            tracing::warn!(
+                "existing config file {} could not be read before save (backup={:?}): {err}",
+                path.display(),
+                backup
+            );
+        }
+    }
+    let json = serde_json::to_vec_pretty(cfg)?;
+    write_private_file_sync(path, &json)
+}
+
 impl AppConfig {
-    pub fn load() -> Self {
-        let path = paths::config_file();
-        match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
-            Err(_) => Self::default(),
+    /// Conservative defaults used when an existing `config.json` cannot be read or parsed,
+    /// avoiding silently enabling autostart, clipboard sync, auto-accept, or shell integration.
+    pub fn safe_fallback_defaults() -> Self {
+        Self {
+            auto_start: false,
+            clipboard_sync_enabled: false,
+            show_clipboard_popup: false,
+            auto_accept_incoming: false,
+            show_shell_menu: false,
+            ..Self::default()
         }
     }
 
+    pub fn load() -> Self {
+        load_from_path(&paths::config_file())
+    }
+
     pub fn save(&self) -> Result<()> {
-        let json = serde_json::to_vec_pretty(self)?;
-        write_private_file_sync(&paths::config_file(), &json)
+        let _guard = crate::common::lock_or_recover(&CONFIG_WRITE_LOCK, "config.write");
+        save_to_path(&paths::config_file(), self)
     }
 
     /// Persist only one window's saved position without clobbering concurrent changes
     /// made by another GUI process (e.g. Settings vs SendFiles).
     pub fn save_window_pos(is_send: bool, pos: [f32; 2]) -> Result<()> {
-        let mut latest = Self::load();
+        let _guard = crate::common::lock_or_recover(&CONFIG_WRITE_LOCK, "config.write");
+        let path = paths::config_file();
+        let mut latest = match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<Self>(&bytes) {
+                Ok(cfg) => cfg,
+                Err(err) => {
+                    tracing::warn!(
+                        "refusing to overwrite corrupt config file {} while saving window position: {err}",
+                        path.display()
+                    );
+                    return Ok(());
+                }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(err) => {
+                tracing::warn!(
+                    "skipping window position save because config file {} could not be read: {err}",
+                    path.display()
+                );
+                return Ok(());
+            }
+        };
         if is_send {
             latest.send_window_pos = Some(pos);
         } else {
             latest.settings_window_pos = Some(pos);
         }
-        latest.save()
+        let json = serde_json::to_vec_pretty(&latest)?;
+        write_private_file_sync(&path, &json)
     }
 }
 
@@ -117,5 +249,42 @@ mod tests {
         assert_eq!(decoded.tray_open_mode, TrayOpenMode::RightClick);
         assert_eq!(decoded.settings_window_pos, Some([120.5, 80.0]));
         assert_eq!(decoded.send_window_pos, Some([300.0, 210.25]));
+    }
+
+    #[test]
+    fn corrupt_config_backs_up_and_returns_safe_defaults() {
+        let dir = std::env::temp_dir().join(format!("mhc-cfg-corrupt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+
+        // Fresh install (NotFound) preserves default spec (`auto_start: true`).
+        let fresh = load_from_path(&cfg_path);
+        assert!(fresh.auto_start);
+        assert!(fresh.clipboard_sync_enabled);
+
+        // Corrupt existing file triggers backup and safe disabled defaults without overwriting.
+        let bad_bytes = b"{not-valid-json";
+        std::fs::write(&cfg_path, bad_bytes).unwrap();
+        let recovered = load_from_path(&cfg_path);
+        assert!(!recovered.auto_start);
+        assert!(!recovered.clipboard_sync_enabled);
+        assert!(!recovered.show_clipboard_popup);
+        assert!(!recovered.auto_accept_incoming);
+        assert!(!recovered.show_shell_menu);
+        assert_eq!(std::fs::read(&cfg_path).unwrap(), bad_bytes);
+
+        let backups: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("config.json.corrupt.")
+            })
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(std::fs::read(backups[0].path()).unwrap(), bad_bytes);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -17,8 +17,6 @@ bytes.workspace = true
 der.workspace = true
 directories.workspace = true
 ecdsa.workspace = true
-flate2.workspace = true
-futures-util.workspace = true
 hex.workspace = true
 hkdf.workspace = true
 if-addrs.workspace = true
@@ -42,6 +40,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
 x509-cert.workspace = true
+zeroize.workspace = true
 
 [build-dependencies]
 cc = "1"

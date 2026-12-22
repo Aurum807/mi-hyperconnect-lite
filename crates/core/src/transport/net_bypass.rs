@@ -75,7 +75,13 @@ mod imp {
     /// Force outbound packets from `socket` onto the physical interface owning `local_ip`
     /// using `IP_UNICAST_IF` (network byte order), bypassing TUN/VPN default routes.
     pub fn apply_unicast_if<S: AsRawSocket>(socket: &S, local_ip: Ipv4Addr) {
+        if local_ip.is_unspecified() || local_ip.is_loopback() {
+            return;
+        }
         let Some(if_index) = interface_index_for_ipv4(local_ip) else {
+            tracing::warn!(
+                "IP_UNICAST_IF skipped: could not resolve Windows interface index for {local_ip}; traffic may follow default/proxy route"
+            );
             return;
         };
         let nbo = if_index.to_be_bytes();
@@ -95,7 +101,10 @@ mod imp {
                 "LAN socket pinned to physical if_index={if_index} ({local_ip}) via IP_UNICAST_IF"
             );
         } else {
-            tracing::debug!("IP_UNICAST_IF failed on if_index={if_index} ({local_ip}), rc={rc}");
+            let err = std::io::Error::last_os_error();
+            tracing::warn!(
+                "IP_UNICAST_IF failed on if_index={if_index} ({local_ip}), rc={rc}, err={err}; traffic may follow default/proxy route"
+            );
         }
     }
 

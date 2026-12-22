@@ -213,6 +213,7 @@ mod win_loop {
         initial_show: bool,
         initial_mode: TrayOpenMode,
         state_rx: mpsc::Receiver<(bool, TrayOpenMode)>,
+        shutdown_flag: Arc<std::sync::atomic::AtomicBool>,
         on_show_send: impl Fn() + Send + 'static,
         on_show_hub: impl Fn() + Send + 'static,
         on_quit: impl Fn() + Send + 'static,
@@ -275,6 +276,10 @@ mod win_loop {
 
         let mut msg = Msg::default();
         loop {
+            if shutdown_flag.load(Ordering::Acquire) {
+                tracing::info!("[tray] shutdown flag set; exiting daemon tray loop");
+                break;
+            }
             while let Ok((show, mode)) = state_rx.try_recv() {
                 if mode != cur_mode {
                     cur_mode = mode;
@@ -320,11 +325,15 @@ mod win_loop {
                 }
             }
             // Sleep in kernel waiting for OS window/tray messages (0.0% idle CPU).
+            if shutdown_flag.load(Ordering::Acquire) {
+                break;
+            }
             // SAFETY: `count == 0` with null handle array waits only on thread input queue / timeout.
             unsafe {
                 let _ = MsgWaitForMultipleObjectsEx(0, core::ptr::null(), 500, QS_ALLINPUT, 0);
             }
         }
+        TRAY_LOOP_TID.store(0, Ordering::Release);
     }
 }
 
@@ -339,6 +348,7 @@ pub fn run_daemon_tray_loop(
     initial_show: bool,
     initial_mode: TrayOpenMode,
     state_rx: mpsc::Receiver<(bool, TrayOpenMode)>,
+    shutdown_flag: Arc<std::sync::atomic::AtomicBool>,
     on_show_send: impl Fn() + Send + 'static,
     on_show_hub: impl Fn() + Send + 'static,
     on_quit: impl Fn() + Send + 'static,
@@ -351,6 +361,9 @@ pub fn run_daemon_tray_loop(
         t.set_visible(false);
     }
     loop {
+        if shutdown_flag.load(Ordering::Acquire) {
+            break;
+        }
         while let Ok((show, mode)) = state_rx.try_recv() {
             if mode != cur_mode {
                 cur_mode = mode;

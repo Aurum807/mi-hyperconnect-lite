@@ -33,7 +33,13 @@ impl PhysicalActor {
                     request_uptime_ms: Some(heartbeat.uptime_ms()),
                     request_field4: Some(0),
                 });
-                self.queue_on(physical_id, &reply.encode())?;
+                match reply
+                    .try_encode()
+                    .and_then(|bytes| self.queue_on(physical_id, &bytes))
+                {
+                    Ok(()) => {}
+                    Err(err) => self.log_heartbeat_queue_failure(physical_id, &err),
+                }
             }
             PhysicalBody::Close(_) => {
                 self.handle_physical_close(physical_id).await?;
@@ -93,7 +99,10 @@ impl PhysicalActor {
             encrypted: true,
             body,
         };
-        self.queue_on(physical_id, &envelope.encode())?;
+        self.queue_on(
+            physical_id,
+            &super::super::logical::try_encode_logical_envelope(&envelope)?,
+        )?;
         if let Some(upgrade) = self.upgrade.as_mut() {
             upgrade.introduced = true;
         }
@@ -130,7 +139,10 @@ impl PhysicalActor {
         self.phase(&format!(
             "phone requested Physical close: slot={physical_id} link={kind}"
         ));
-        self.queue_on(physical_id, &PhysicalFrame::close_ack(epoch_ms()).encode())?;
+        self.queue_on(
+            physical_id,
+            &PhysicalFrame::close_ack(epoch_ms()).try_encode()?,
+        )?;
         if physical_id == 0
             && self.closing.is_none()
             && self.physical_active(1)
@@ -143,6 +155,7 @@ impl PhysicalActor {
             if let Some(upgrade) = &self.upgrade {
                 let full = upgrade.full;
                 self.fail_upgrade(full, "phone closed pending secondary Physical".into());
+                self.fallback_quick_peer_port_to_lan(full).await;
                 return Ok(());
             }
             if self.closing.is_none() && self.transport.is_active() {

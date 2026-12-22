@@ -4,6 +4,40 @@
 //! zero alpha holes, razor-sharp on 100%-250% scaling), ~0.5 MB RAM, never steals focus.
 
 use crate::daemon::TransferSnapshot;
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone)]
+pub struct OfferResponder {
+    tx: Arc<Mutex<Option<tokio::sync::oneshot::Sender<bool>>>>,
+}
+
+impl OfferResponder {
+    pub fn new(tx: tokio::sync::oneshot::Sender<bool>) -> Self {
+        Self {
+            tx: Arc::new(Mutex::new(Some(tx))),
+        }
+    }
+
+    pub fn reply(&self, accept: bool) {
+        if let Some(tx) = self.tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = tx.send(accept);
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_none_or(|tx| tx.is_closed())
+    }
+}
+
+impl std::fmt::Debug for OfferResponder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OfferResponder")
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct ClipboardToastPayload {
@@ -18,19 +52,28 @@ pub struct ClipboardToastPayload {
 pub enum PopupUpdate {
     Transfer(Option<TransferSnapshot>),
     Clipboard(ClipboardToastPayload),
+    ConfirmOffer {
+        peer_label: String,
+        files_summary: String,
+        total_bytes: u64,
+        reply: OfferResponder,
+    },
 }
+
+const MAX_POPUP_CHANNEL: usize = 32;
 
 #[cfg(target_os = "windows")]
 mod imp {
-    use super::{ClipboardToastPayload, PopupUpdate};
+    use super::{ClipboardToastPayload, MAX_POPUP_CHANNEL, OfferResponder, PopupUpdate};
     use crate::daemon::TransferSnapshot;
     use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
     use std::{
+        collections::VecDeque,
         ffi::OsStr,
         os::windows::ffi::OsStrExt,
         sync::{
-            OnceLock,
-            atomic::{AtomicBool, Ordering},
+            Arc, Mutex,
+            atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
             mpsc,
         },
         time::{Duration, Instant},
@@ -46,7 +89,16 @@ mod imp {
     const SPI_GETWORKAREA: u32 = 0x0030;
     const PM_REMOVE: u32 = 0x0001;
     const WM_LBUTTONDOWN: u32 = 0x0201;
-    const WM_TIMER: u32 = 0x0113;
+    const WM_LBUTTONUP: u32 = 0x0202;
+    const WM_CAPTURECHANGED: u32 = 0x0215;
+    const WM_APP_POPUP: u32 = 0x8000 + 23;
+    const QS_ALLINPUT: u32 = 0x04FF;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+    const FONT_IDLE_UNLOAD: Duration = Duration::from_secs(30);
+    const CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
+    const CONFIRM_ARMED_DELAY: Duration = Duration::from_millis(500);
+    const MAX_CONFIRM_QUEUE: usize = 16;
+    const MAX_POPUP_DRAIN_PER_TICK: usize = 8;
     const ULW_ALPHA: u32 = 0x0000_0002;
     const AC_SRC_OVER: u8 = 0;
     const AC_SRC_ALPHA: u8 = 1;
@@ -70,12 +122,12 @@ mod imp {
     const MDT_EFFECTIVE_DPI: u32 = 0;
 
     #[repr(C)]
-    #[derive(Copy, Clone, Default)]
-    struct Rect {
-        left: i32,
-        top: i32,
-        right: i32,
-        bottom: i32,
+    #[derive(Copy, Clone, Debug, Default)]
+    pub(super) struct Rect {
+        pub(super) left: i32,
+        pub(super) top: i32,
+        pub(super) right: i32,
+        pub(super) bottom: i32,
     }
     #[repr(C)]
     #[derive(Copy, Clone, Default)]
@@ -171,6 +223,8 @@ mod imp {
             param: *mut core::ffi::c_void,
         ) -> isize;
         fn DefWindowProcW(hwnd: isize, msg: u32, wp: usize, lp: isize) -> isize;
+        fn SetCapture(hwnd: isize) -> isize;
+        fn ReleaseCapture() -> i32;
         fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
         fn DestroyWindow(hwnd: isize) -> i32;
         fn SystemParametersInfoW(
@@ -183,13 +237,14 @@ mod imp {
         fn PeekMessageW(msg: *mut Msg, hwnd: isize, min: u32, max: u32, remove: u32) -> i32;
         fn TranslateMessage(msg: *const Msg) -> i32;
         fn DispatchMessageW(msg: *const Msg) -> isize;
-        fn SetTimer(
-            hwnd: isize,
-            id: usize,
-            elapse_ms: u32,
-            func: *const core::ffi::c_void,
-        ) -> usize;
-        fn KillTimer(hwnd: isize, id: usize) -> i32;
+        fn PostThreadMessageW(id_thread: u32, msg: u32, wp: usize, lp: isize) -> i32;
+        fn MsgWaitForMultipleObjectsEx(
+            count: u32,
+            handles: *const isize,
+            ms: u32,
+            wake_mask: u32,
+            flags: u32,
+        ) -> u32;
         fn GetDC(hwnd: isize) -> isize;
         fn ReleaseDC(hwnd: isize, hdc: isize) -> i32;
         fn UpdateLayeredWindow(
@@ -246,20 +301,312 @@ mod imp {
     }
 
     static TR_HWND_ATOMIC: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+    static CF_HWND_ATOMIC: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
     static CB_HWND_ATOMIC: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+    static POPUP_TID_ATOMIC: AtomicU32 = AtomicU32::new(0);
     static TR_DISMISS: AtomicBool = AtomicBool::new(false);
     static CB_DISMISS: AtomicBool = AtomicBool::new(false);
+    static CONFIRM_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static CONFIRM_DECISION: AtomicU8 = AtomicU8::new(0); // 0=none, 1=accept, 2=decline
+    static CONFIRM_PRESSED_BTN: AtomicU8 = AtomicU8::new(0); // 0=none, 1=accept, 2=decline
+    static CONFIRM_HAS_CAPTURE: AtomicBool = AtomicBool::new(false);
+    static CONFIRM_RECTS: Mutex<Option<(Rect, Rect)>> = Mutex::new(None);
+    static CONFIRM_ARMED_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+    pub(super) fn clear_confirm_state() {
+        CONFIRM_ACTIVE.store(false, Ordering::Release);
+        CONFIRM_DECISION.store(0, Ordering::Release);
+        CONFIRM_PRESSED_BTN.store(0, Ordering::Release);
+        *CONFIRM_RECTS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *CONFIRM_ARMED_AT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub(super) fn hit_confirm_button(x: i32, y: i32, accept_rect: Rect, decline_rect: Rect) -> u8 {
+        if point_in_rect(x, y, accept_rect) {
+            1
+        } else if point_in_rect(x, y, decline_rect) {
+            2
+        } else {
+            0
+        }
+    }
+
+    pub(super) fn resolve_confirm_release(
+        pressed_btn: u8,
+        released_btn: u8,
+        now: Instant,
+        armed_at: Option<Instant>,
+    ) -> u8 {
+        if pressed_btn != 0 && pressed_btn == released_btn && armed_at.is_some_and(|t| now >= t) {
+            released_btn
+        } else {
+            0
+        }
+    }
+
+    pub(super) fn safe_card_width(
+        wa_w: i32,
+        desired_min: i32,
+        desired_max: i32,
+        scale: f32,
+    ) -> i32 {
+        let s = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        let wa_safe = wa_w.max(1);
+        let hard_min = 120.min(wa_safe);
+        let hi = desired_max.max(desired_min).max(1);
+        let max_w = (hi as f32 * s).round().clamp(1.0, i32::MAX as f32) as i32;
+        let avail = (wa_safe as f32 - 48.0 * s).round() as i32;
+        avail.max(hard_min).min(max_w.max(hard_min))
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct ConfirmLayout {
+        pub(super) card_w: f32,
+        pub(super) card_h: f32,
+        pub(super) margin_x: f32,
+        pub(super) stacked: bool,
+        pub(super) accept_rect: Rect,
+        pub(super) decline_rect: Rect,
+    }
+
+    pub(super) fn compute_confirm_layout(
+        wa_w: i32,
+        desired_content_w: f32,
+        scale: f32,
+        l: f32,
+        t: f32,
+    ) -> ConfirmLayout {
+        let s = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        let max_card_w = safe_card_width(wa_w, 404, 560, s) as f32;
+        let min_card_w = (404.0 * s).min(max_card_w);
+        let card_w = desired_content_w.clamp(min_card_w, max_card_w).round();
+        let margin_x = (16.0 * s).min((card_w * 0.1).max(4.0)).round();
+        let gap_x = (10.0 * s).min((card_w * 0.06).max(4.0)).round();
+        let inner_w = (card_w - margin_x * 2.0).max(16.0);
+        let btn_h = (32.0 * s).round();
+        let default_btn_w = (76.0 * s).round();
+
+        let use_stacked = wa_w < (260.0 * s).round() as i32
+            || card_w < 260.0 * s
+            || inner_w < default_btn_w * 2.0 + gap_x;
+        if use_stacked {
+            let card_h = (186.0 * s).round();
+            let btn_w = inner_w.floor().max(1.0);
+            let btn_x = (l + margin_x).round();
+            let accept_y = (t + card_h - 14.0 * s - btn_h).round();
+            let decline_y = (accept_y - 8.0 * s - btn_h).round();
+            ConfirmLayout {
+                card_w,
+                card_h,
+                margin_x,
+                stacked: true,
+                accept_rect: Rect {
+                    left: btn_x as i32,
+                    top: accept_y as i32,
+                    right: (btn_x + btn_w) as i32,
+                    bottom: (accept_y + btn_h) as i32,
+                },
+                decline_rect: Rect {
+                    left: btn_x as i32,
+                    top: decline_y as i32,
+                    right: (btn_x + btn_w) as i32,
+                    bottom: (decline_y + btn_h) as i32,
+                },
+            }
+        } else {
+            let card_h = (132.0 * s).round();
+            let btn_w = default_btn_w;
+            let btn_y = (t + card_h - 14.0 * s - btn_h).round();
+            let accept_x = (l + card_w - margin_x - btn_w).round();
+            let decline_x = (accept_x - gap_x - btn_w).round();
+            ConfirmLayout {
+                card_w,
+                card_h,
+                margin_x,
+                stacked: false,
+                accept_rect: Rect {
+                    left: accept_x as i32,
+                    top: btn_y as i32,
+                    right: (accept_x + btn_w) as i32,
+                    bottom: (btn_y + btn_h) as i32,
+                },
+                decline_rect: Rect {
+                    left: decline_x as i32,
+                    top: btn_y as i32,
+                    right: (decline_x + btn_w) as i32,
+                    bottom: (btn_y + btn_h) as i32,
+                },
+            }
+        }
+    }
+
+    pub(super) fn confirm_remaining_secs(expires_at: Instant, now: Instant) -> u64 {
+        let rem = expires_at.saturating_duration_since(now);
+        if rem.is_zero() {
+            0
+        } else {
+            rem.as_secs() + u64::from(rem.subsec_nanos() > 0)
+        }
+    }
+
+    pub(super) fn confirm_stack_offset(tr_visible: bool, scale: f32) -> i32 {
+        if tr_visible {
+            (128.0 * scale).round() as i32
+        } else {
+            0
+        }
+    }
+
+    pub(super) fn clipboard_stack_offset(tr_visible: bool, cf_visible: bool, scale: f32) -> i32 {
+        let mut offset = 0i32;
+        if tr_visible {
+            offset += (128.0 * scale).round() as i32;
+        }
+        if cf_visible {
+            offset += (144.0 * scale).round() as i32;
+        }
+        offset
+    }
+
+    struct PendingConfirm {
+        peer_label: String,
+        files_summary: String,
+        total_bytes: u64,
+        reply: OfferResponder,
+        expires_at: Instant,
+        armed_at: Option<Instant>,
+    }
+
+    fn wake_popup_thread() {
+        let tid = POPUP_TID_ATOMIC.load(Ordering::Acquire);
+        if tid != 0 {
+            // SAFETY: Posting a `WM_APP_*` message to a live thread ID has no pointer aliasing.
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_APP_POPUP, 0, 0);
+            }
+        }
+    }
+
+    pub(super) fn point_in_rect(x: i32, y: i32, r: Rect) -> bool {
+        x >= r.left && x < r.right && y >= r.top && y < r.bottom
+    }
+
+    pub struct PopupSender {
+        tx: mpsc::SyncSender<PopupUpdate>,
+        _wake_on_drop: Arc<WakeOnDrop>,
+    }
+
+    struct WakeOnDrop(Arc<AtomicU32>);
+
+    impl Drop for WakeOnDrop {
+        fn drop(&mut self) {
+            let tid = self.0.load(Ordering::Acquire);
+            if tid != 0 {
+                // SAFETY: Posting a `WM_APP_*` wake message notifies the popup loop of channel close.
+                unsafe {
+                    let _ = PostThreadMessageW(tid, WM_APP_POPUP, 0, 0);
+                }
+            }
+        }
+    }
+
+    impl Clone for PopupSender {
+        fn clone(&self) -> Self {
+            Self {
+                tx: self.tx.clone(),
+                _wake_on_drop: self._wake_on_drop.clone(),
+            }
+        }
+    }
+
+    impl PopupSender {
+        pub fn send(&self, msg: PopupUpdate) -> Result<(), mpsc::SendError<PopupUpdate>> {
+            match self.tx.try_send(msg) {
+                Ok(()) => {
+                    wake_popup_thread();
+                    Ok(())
+                }
+                Err(mpsc::TrySendError::Full(m)) => {
+                    tracing::warn!("popup channel full (max {MAX_POPUP_CHANNEL}); dropping update");
+                    Err(mpsc::SendError(m))
+                }
+                Err(mpsc::TrySendError::Disconnected(m)) => Err(mpsc::SendError(m)),
+            }
+        }
+    }
 
     unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) -> isize {
         if msg == WM_LBUTTONDOWN {
-            if hwnd == TR_HWND_ATOMIC.load(Ordering::Acquire) {
+            if hwnd == CF_HWND_ATOMIC.load(Ordering::Acquire) {
+                let mut pressed = 0u8;
+                if CONFIRM_ACTIVE.load(Ordering::Acquire) {
+                    let armed_at = *CONFIRM_ARMED_AT.lock().unwrap_or_else(|e| e.into_inner());
+                    if armed_at.is_some_and(|t| Instant::now() >= t) {
+                        let x = (lp as usize & 0xFFFF) as u16 as i16 as i32;
+                        let y = ((lp as usize >> 16) & 0xFFFF) as u16 as i16 as i32;
+                        if let Some((accept_rect, decline_rect)) =
+                            *CONFIRM_RECTS.lock().unwrap_or_else(|e| e.into_inner())
+                        {
+                            pressed = hit_confirm_button(x, y, accept_rect, decline_rect);
+                        }
+                    }
+                }
+                CONFIRM_PRESSED_BTN.store(pressed, Ordering::Release);
+                if pressed != 0 {
+                    CONFIRM_HAS_CAPTURE.store(true, Ordering::Release);
+                    // SAFETY: `hwnd` is a valid popup HWND created on this thread.
+                    unsafe {
+                        let _ = SetCapture(hwnd);
+                    }
+                }
+                return 0;
+            } else if hwnd == TR_HWND_ATOMIC.load(Ordering::Acquire) {
                 TR_DISMISS.store(true, Ordering::Release);
+                wake_popup_thread();
             } else if hwnd == CB_HWND_ATOMIC.load(Ordering::Acquire) {
                 CB_DISMISS.store(true, Ordering::Release);
+                wake_popup_thread();
             }
             return 0;
         }
-        if msg == WM_TIMER {
+        if msg == WM_LBUTTONUP && hwnd == CF_HWND_ATOMIC.load(Ordering::Acquire) {
+            let pressed = CONFIRM_PRESSED_BTN.swap(0, Ordering::AcqRel);
+            if CONFIRM_HAS_CAPTURE.swap(false, Ordering::AcqRel) {
+                // SAFETY: Balances `SetCapture(hwnd)` acquired on mouse-down on this thread.
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+            }
+            if CONFIRM_ACTIVE.load(Ordering::Acquire) {
+                let armed_at = *CONFIRM_ARMED_AT.lock().unwrap_or_else(|e| e.into_inner());
+                let x = (lp as usize & 0xFFFF) as u16 as i16 as i32;
+                let y = ((lp as usize >> 16) & 0xFFFF) as u16 as i16 as i32;
+                let released = CONFIRM_RECTS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .map(|(accept_rect, decline_rect)| {
+                        hit_confirm_button(x, y, accept_rect, decline_rect)
+                    })
+                    .unwrap_or(0);
+                let decision = resolve_confirm_release(pressed, released, Instant::now(), armed_at);
+                if decision != 0 {
+                    CONFIRM_DECISION.store(decision, Ordering::Release);
+                    wake_popup_thread();
+                }
+            }
+            return 0;
+        }
+        if msg == WM_CAPTURECHANGED && hwnd == CF_HWND_ATOMIC.load(Ordering::Acquire) {
+            CONFIRM_HAS_CAPTURE.store(false, Ordering::Release);
+            CONFIRM_PRESSED_BTN.store(0, Ordering::Release);
             return 0;
         }
         // SAFETY: Forwards unhandled window messages with the original OS arguments.
@@ -499,13 +846,14 @@ mod imp {
             radius: f32,
             border_w: f32,
         ) -> bool {
-            let Ok(meta) = std::fs::metadata(path) else {
+            let img_path = std::path::Path::new(path);
+            let Ok(meta) = std::fs::metadata(img_path) else {
                 return false;
             };
             if meta.len() > 20 * 1024 * 1024 {
                 return false;
             }
-            let Ok(img) = image::open(path) else {
+            let Ok(img) = mi_core::common::open_image_limited(img_path) else {
                 return false;
             };
             let s = size.max(16) as u32;
@@ -553,6 +901,7 @@ mod imp {
         #[allow(clippy::too_many_arguments)]
         fn draw_text(
             &mut self,
+            font: Option<&FontArc>,
             text: &str,
             rect: Rect,
             px_size: i32,
@@ -560,7 +909,7 @@ mod imp {
             color: (u8, u8, u8),
             flags: u32,
         ) {
-            if let Some(font) = popup_font() {
+            if let Some(font) = font {
                 let px = (px_size.max(9)) as f32;
                 let max_w = (rect.right - rect.left).max(1) as f32;
                 let single_line = (flags & DT_SINGLELINE) != 0;
@@ -730,34 +1079,64 @@ mod imp {
         }
     }
 
-    fn popup_font() -> Option<&'static FontArc> {
-        static FONT: OnceLock<Option<FontArc>> = OnceLock::new();
-        FONT.get_or_init(|| {
-            let mut candidates = vec![
-                r"C:\Windows\Fonts\MiSans-Regular.otf".to_string(),
-                r"C:\Windows\Fonts\MiSans-Normal.otf".to_string(),
-                r"C:\Windows\Fonts\MiSans-Regular.ttf".to_string(),
-            ];
-            if let Ok(local) = std::env::var("LOCALAPPDATA") {
-                candidates.push(format!(
-                    r"{local}\Microsoft\Windows\Fonts\MiSans-Regular.otf"
-                ));
-                candidates.push(format!(
-                    r"{local}\Microsoft\Windows\Fonts\MiSans-Regular.ttf"
-                ));
-            }
-            candidates.push(r"C:\Windows\Fonts\msyh.ttc".to_string());
-            candidates.push(r"C:\Windows\Fonts\simhei.ttf".to_string());
-            for path in candidates {
-                if let Ok(bytes) = std::fs::read(&path) {
-                    if let Ok(f) = ab_glyph::FontVec::try_from_vec_and_index(bytes, 0) {
-                        return Some(FontArc::new(f));
-                    }
+    #[derive(Default)]
+    pub(super) struct FontState {
+        font: Option<FontArc>,
+        load_failed: bool,
+        last_used: Option<Instant>,
+    }
+
+    impl FontState {
+        pub(super) fn get_or_load(&mut self) -> Option<&FontArc> {
+            self.last_used = Some(Instant::now());
+            if self.font.is_none() && !self.load_failed {
+                self.font = load_popup_font();
+                if self.font.is_none() {
+                    self.load_failed = true;
                 }
             }
-            None
-        })
-        .as_ref()
+            self.font.as_ref()
+        }
+
+        pub(super) fn unload_deadline(&self) -> Option<Instant> {
+            if self.font.is_some() {
+                self.last_used.map(|t| t + FONT_IDLE_UNLOAD)
+            } else {
+                None
+            }
+        }
+
+        pub(super) fn unload(&mut self) {
+            if self.font.take().is_some() {
+                tracing::debug!("[popup] released cached popup font after idle timeout");
+            }
+        }
+    }
+
+    fn load_popup_font() -> Option<FontArc> {
+        let mut candidates = vec![
+            r"C:\Windows\Fonts\MiSans-Regular.otf".to_string(),
+            r"C:\Windows\Fonts\MiSans-Normal.otf".to_string(),
+            r"C:\Windows\Fonts\MiSans-Regular.ttf".to_string(),
+        ];
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            candidates.push(format!(
+                r"{local}\Microsoft\Windows\Fonts\MiSans-Regular.otf"
+            ));
+            candidates.push(format!(
+                r"{local}\Microsoft\Windows\Fonts\MiSans-Regular.ttf"
+            ));
+        }
+        candidates.push(r"C:\Windows\Fonts\msyh.ttc".to_string());
+        candidates.push(r"C:\Windows\Fonts\simhei.ttf".to_string());
+        for path in candidates {
+            if let Ok(bytes) = std::fs::read(&path)
+                && let Ok(f) = ab_glyph::FontVec::try_from_vec_and_index(bytes, 0)
+            {
+                return Some(FontArc::new(f));
+            }
+        }
+        None
     }
 
     fn glyph_advance<F: Font>(font: &impl ScaleFont<F>, ch: char, prev: Option<char>) -> f32 {
@@ -922,8 +1301,14 @@ mod imp {
         }
     }
 
-    fn measure_wrapped_height(screen_dc: isize, text: &str, max_w: i32, px_size: i32) -> i32 {
-        if let Some(font) = popup_font() {
+    fn measure_wrapped_height(
+        font: Option<&FontArc>,
+        screen_dc: isize,
+        text: &str,
+        max_w: i32,
+        px_size: i32,
+    ) -> i32 {
+        if let Some(font) = font {
             let px = (px_size.max(9)) as f32;
             let lines = layout_lines(font, text, px, max_w.max(40) as f32, false, 4, true);
             let sf = font.as_scaled(PxScale::from(px));
@@ -1015,8 +1400,8 @@ mod imp {
         }
     }
 
-    fn text_width_est(text: &str, px_size: f32) -> f32 {
-        if let Some(font) = popup_font() {
+    fn text_width_est(font: Option<&FontArc>, text: &str, px_size: f32) -> f32 {
+        if let Some(font) = font {
             measure_text_w(font, text, px_size)
         } else {
             text.chars()
@@ -1031,18 +1416,221 @@ mod imp {
         }
     }
 
-    fn render_transfer(hwnd: isize, tr: &TransferSnapshot, bottom_offset: i32) {
+    pub(super) fn format_confirm_meta(
+        total_bytes: u64,
+        timeout_secs: u64,
+        queued_after: usize,
+    ) -> String {
+        let base = format!(
+            "共 {} · {timeout_secs} 秒后自动拒绝",
+            crate::daemon::format_bytes(total_bytes)
+        );
+        if queued_after > 0 {
+            format!("{base} · 另有 {queued_after} 个待确认")
+        } else {
+            base
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_confirm_offer(
+        hwnd: isize,
+        font: Option<&FontArc>,
+        peer_label: &str,
+        files_summary: &str,
+        total_bytes: u64,
+        queued_after: usize,
+        remaining_secs: u64,
+        armed_at: Instant,
+        bottom_offset: i32,
+    ) {
         let (wa, s) = work_area_and_scale();
         let pad = (12.0 * s).round() as i32;
-        let max_card_w = ((wa.right - wa.left) as f32 - 48.0 * s).clamp(380.0 * s, 560.0 * s);
+        let l = pad as f32;
+        let t = pad as f32;
+        let badge_label = "来文件";
+        let peer_text = format!("← {}", peer_label.trim());
+        let badge_px = 13.5 * s;
+        let peer_px = 15.5 * s;
+        let badge_w = (text_width_est(font, badge_label, badge_px) + 20.0 * s).max(58.0 * s);
+        let peer_w = text_width_est(font, &peer_text, peer_px);
+        let desired_content_w = 16.0 * s + badge_w + 10.0 * s + peer_w + 32.0 * s;
+        let layout = compute_confirm_layout(wa.right - wa.left, desired_content_w, s, l, t);
+        let card_w = layout.card_w;
+        let card_h = layout.card_h;
+        let w = card_w as i32 + pad * 2;
+        let h = card_h as i32 + pad * 2;
+        let radius = 12.0 * s;
+
+        // SAFETY: `GetDC(0)` acquires the desktop DC, balanced with `ReleaseDC(0, screen)` below.
+        let screen = unsafe { GetDC(0) };
+        let Some(mut cv) = Canvas::new(screen, w, h) else {
+            // SAFETY: Releases the desktop DC acquired above.
+            unsafe {
+                let _ = ReleaseDC(0, screen);
+            }
+            return;
+        };
+        // SAFETY: Releases the desktop DC acquired above.
+        unsafe {
+            let _ = ReleaseDC(0, screen);
+        }
+
+        let mx = layout.margin_x;
+        cv.draw_card(l, t, card_w, card_h, radius, (1.0 * s).max(1.0));
+
+        cv.fill_round_rect(
+            l + mx,
+            t + 14.0 * s,
+            badge_w.min((card_w - mx * 2.0).max(1.0)),
+            25.0 * s,
+            12.5 * s,
+            (239, 246, 255),
+        );
+        cv.draw_text(
+            font,
+            badge_label,
+            Rect {
+                left: (l + mx) as i32,
+                top: (t + 14.0 * s) as i32,
+                right: (l + mx + badge_w.min((card_w - mx * 2.0).max(1.0))) as i32,
+                bottom: (t + 39.0 * s) as i32,
+            },
+            badge_px.round() as i32,
+            true,
+            (24, 119, 242),
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+        cv.draw_text(
+            font,
+            &peer_text,
+            Rect {
+                left: (l + mx + badge_w + 10.0 * s) as i32,
+                top: (t + 14.0 * s) as i32,
+                right: (l + card_w - mx) as i32,
+                bottom: (t + 39.0 * s) as i32,
+            },
+            peer_px.round() as i32,
+            true,
+            (15, 23, 42),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+
+        cv.draw_text(
+            font,
+            files_summary,
+            Rect {
+                left: (l + mx) as i32,
+                top: (t + 47.0 * s) as i32,
+                right: (l + card_w - mx) as i32,
+                bottom: (t + 72.0 * s) as i32,
+            },
+            (15.5 * s).round() as i32,
+            true,
+            (30, 41, 59),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+
+        let size_note = format_confirm_meta(total_bytes, remaining_secs, queued_after);
+        let meta_rect = if layout.stacked {
+            Rect {
+                left: (l + mx) as i32,
+                top: (t + 74.0 * s) as i32,
+                right: (l + card_w - mx) as i32,
+                bottom: (t + 96.0 * s) as i32,
+            }
+        } else {
+            Rect {
+                left: (l + mx) as i32,
+                top: (t + 84.0 * s) as i32,
+                right: ((layout.decline_rect.left as f32 - 8.0 * s) as i32).max((l + mx) as i32),
+                bottom: (t + 116.0 * s) as i32,
+            }
+        };
+        cv.draw_text(
+            font,
+            &size_note,
+            meta_rect,
+            (13.0 * s).round() as i32,
+            false,
+            (100, 116, 139),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+
+        let decline_rect = layout.decline_rect;
+        let accept_rect = layout.accept_rect;
+        cv.fill_round_rect_bordered(
+            decline_rect.left as f32,
+            decline_rect.top as f32,
+            (decline_rect.right - decline_rect.left) as f32,
+            (decline_rect.bottom - decline_rect.top) as f32,
+            8.0 * s,
+            (241, 245, 249),
+            Some((203, 213, 225)),
+            (1.0 * s).max(1.0),
+        );
+        cv.draw_text(
+            font,
+            "拒绝",
+            decline_rect,
+            (14.0 * s).round() as i32,
+            true,
+            (51, 65, 85),
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+
+        cv.fill_round_rect(
+            accept_rect.left as f32,
+            accept_rect.top as f32,
+            (accept_rect.right - accept_rect.left) as f32,
+            (accept_rect.bottom - accept_rect.top) as f32,
+            8.0 * s,
+            (24, 119, 242),
+        );
+        cv.draw_text(
+            font,
+            "接收",
+            accept_rect,
+            (14.0 * s).round() as i32,
+            true,
+            (255, 255, 255),
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+
+        *CONFIRM_RECTS.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((accept_rect, decline_rect));
+        *CONFIRM_ARMED_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(armed_at);
+        // Preserve `CONFIRM_PRESSED_BTN` across pure redraws (countdown / reposition / queue update).
+        CONFIRM_ACTIVE.store(true, Ordering::Release);
+
+        let margin = (14.0 * s).round() as i32;
+        let x = (wa.right - w - margin + pad).max(wa.left + 8);
+        let y = (wa.bottom - h - margin + pad - bottom_offset).max(wa.top + 8);
+        cv.present(hwnd, x, y);
+        // SAFETY: `hwnd` is a valid popup HWND created on this thread.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+
+    fn render_transfer(
+        hwnd: isize,
+        font: Option<&FontArc>,
+        tr: &TransferSnapshot,
+        bottom_offset: i32,
+    ) {
+        let (wa, s) = work_area_and_scale();
+        let pad = (12.0 * s).round() as i32;
+        let max_card_w = safe_card_width(wa.right - wa.left, 396, 560, s) as f32;
+        let min_card_w = (396.0 * s).min(max_card_w);
         let (badge_label, peer_label) = split_transfer_direction(&tr.direction);
         let badge_px = 13.5 * s;
         let peer_px = 15.5 * s;
-        let badge_w = (text_width_est(badge_label, badge_px) + 20.0 * s).max(50.0 * s);
-        let peer_w = text_width_est(&peer_label, peer_px);
+        let badge_w = (text_width_est(font, badge_label, badge_px) + 20.0 * s).max(50.0 * s);
+        let peer_w = text_width_est(font, &peer_label, peer_px);
         // Reserve full room for pill + full bold device model name + close button so nothing clips.
         let card_w = (16.0 * s + badge_w + 10.0 * s + peer_w + 56.0 * s)
-            .clamp(396.0 * s, max_card_w)
+            .clamp(min_card_w, max_card_w)
             .round();
         let card_h = (116.0 * s).round();
         let w = card_w as i32 + pad * 2;
@@ -1092,6 +1680,7 @@ mod imp {
             badge_bg,
         );
         cv.draw_text(
+            font,
             badge_label,
             Rect {
                 left: (l + 16.0 * s) as i32,
@@ -1108,6 +1697,7 @@ mod imp {
         // Full peer device name right of pill across the entire header row.
         let peer_left = (l + 16.0 * s + badge_w + 10.0 * s) as i32;
         cv.draw_text(
+            font,
             &peer_label,
             Rect {
                 left: peer_left,
@@ -1123,6 +1713,7 @@ mod imp {
 
         // Close hint ×
         cv.draw_text(
+            font,
             "×",
             Rect {
                 left: (l + card_w - 36.0 * s) as i32,
@@ -1145,12 +1736,13 @@ mod imp {
             format!("{} · {}%", tr.status, (ratio * 100.0).round() as i32)
         };
         let right_px = 14.0 * s;
-        let right_w = text_width_est(&right_label, right_px)
+        let right_w = text_width_est(font, &right_label, right_px)
             .min(card_w * 0.56)
             .max(54.0 * s);
 
         // Filename (left) + status/pct (right)
         cv.draw_text(
+            font,
             &tr.filename,
             Rect {
                 left: (l + 16.0 * s) as i32,
@@ -1169,6 +1761,7 @@ mod imp {
         );
 
         cv.draw_text(
+            font,
             &right_label,
             Rect {
                 left: (l + card_w - 16.0 * s - right_w) as i32,
@@ -1209,10 +1802,16 @@ mod imp {
         }
     }
 
-    fn render_clipboard(hwnd: isize, payload: &ClipboardToastPayload, bottom_offset: i32) {
+    fn render_clipboard(
+        hwnd: isize,
+        font: Option<&FontArc>,
+        payload: &ClipboardToastPayload,
+        bottom_offset: i32,
+    ) {
         let (wa, s) = work_area_and_scale();
         let pad = (12.0 * s).round() as i32;
-        let max_card_w = ((wa.right - wa.left) as f32 - 48.0 * s).clamp(396.0 * s, 580.0 * s);
+        let max_card_w = safe_card_width(wa.right - wa.left, 404, 580, s) as f32;
+        let min_card_w = (404.0 * s).min(max_card_w);
         let radius = 12.0 * s;
 
         let is_image = payload.kind == "image";
@@ -1225,11 +1824,11 @@ mod imp {
         let title_text = format!("剪贴板 · {}", payload.direction);
         let title_px = 15.5 * s;
         let pill_px = 13.0 * s;
-        let pill_w = (text_width_est(kind_label, pill_px) + 18.0 * s).max(48.0 * s);
-        let title_w = text_width_est(&title_text, title_px);
+        let pill_w = (text_width_est(font, kind_label, pill_px) + 18.0 * s).max(48.0 * s);
+        let title_w = text_width_est(font, &title_text, title_px);
         // Dynamically widen card so full bold phone/tablet model names never truncate or overflow!
         let card_w = (48.0 * s + title_w + 14.0 * s + pill_w + 52.0 * s)
-            .clamp(404.0 * s, max_card_w)
+            .clamp(min_card_w, max_card_w)
             .round();
         let accent = if is_outgoing {
             (24, 119, 242)
@@ -1250,12 +1849,12 @@ mod imp {
         // SAFETY: `GetDC(0)` acquires the desktop DC, balanced with `ReleaseDC(0, screen)` below.
         let screen = unsafe { GetDC(0) };
         let body_font_px = (16.0 * s).round() as i32;
-        let box_inner_w = (card_w - 52.0 * s).round() as i32;
+        let box_inner_w = (card_w - 52.0 * s).round().max(40.0) as i32;
         let max_text_h = (body_font_px as f32 * 4.4).round() as i32;
         let text_h = if is_image {
             (58.0 * s).round() as i32
         } else {
-            measure_wrapped_height(screen, preview_text, box_inner_w, body_font_px)
+            measure_wrapped_height(font, screen, preview_text, box_inner_w, body_font_px)
                 .clamp((26.0 * s).round() as i32, max_text_h)
         };
 
@@ -1290,6 +1889,7 @@ mod imp {
             badge_bg,
         );
         cv.draw_text(
+            font,
             if is_outgoing { "↑" } else { "↓" },
             Rect {
                 left: (l + 15.0 * s) as i32,
@@ -1305,6 +1905,7 @@ mod imp {
 
         // Title
         cv.draw_text(
+            font,
             &title_text,
             Rect {
                 left: (l + 48.0 * s) as i32,
@@ -1322,6 +1923,7 @@ mod imp {
         let pill_l = l + card_w - 40.0 * s - pill_w;
         cv.fill_round_rect(pill_l, t + 13.0 * s, pill_w, 24.0 * s, 12.0 * s, badge_bg);
         cv.draw_text(
+            font,
             kind_label,
             Rect {
                 left: pill_l as i32,
@@ -1337,6 +1939,7 @@ mod imp {
 
         // Close ×
         cv.draw_text(
+            font,
             "×",
             Rect {
                 left: (l + card_w - 36.0 * s) as i32,
@@ -1383,6 +1986,7 @@ mod imp {
                 (box_l + 12.0 * s) as i32
             };
             cv.draw_text(
+                font,
                 preview_text,
                 Rect {
                     left: text_left,
@@ -1401,6 +2005,7 @@ mod imp {
                 &payload.meta
             };
             cv.draw_text(
+                font,
                 sub,
                 Rect {
                     left: text_left,
@@ -1415,6 +2020,7 @@ mod imp {
             );
         } else {
             cv.draw_text(
+                font,
                 preview_text,
                 Rect {
                     left: (box_l + 11.0 * s) as i32,
@@ -1436,6 +2042,7 @@ mod imp {
             format!("{} · 点击可立即关闭", payload.meta)
         };
         cv.draw_text(
+            font,
             &foot,
             Rect {
                 left: (l + 16.0 * s) as i32,
@@ -1459,11 +2066,17 @@ mod imp {
         }
     }
 
-    pub fn spawn_popup_thread() -> mpsc::Sender<PopupUpdate> {
-        let (tx, rx) = mpsc::channel::<PopupUpdate>();
+    pub fn spawn_popup_thread() -> PopupSender {
+        let (tx, rx) = mpsc::sync_channel::<PopupUpdate>(MAX_POPUP_CHANNEL);
+        let tid_arc = Arc::new(AtomicU32::new(0));
+        let tid_bg = tid_arc.clone();
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
         let _ = std::thread::Builder::new()
             .name("mi-native-popup".into())
             .spawn(move || {
+                unsafe extern "system" {
+                    fn GetCurrentThreadId() -> u32;
+                }
                 let class_name = wide("MiHyperConnectPopupWnd");
                 // SAFETY: `class_name` is NUL-terminated UTF-16 and lives for the thread lifetime.
                 unsafe {
@@ -1483,20 +2096,61 @@ mod imp {
                     let _ = RegisterClassW(&wc);
                 }
                 let tr_hwnd = create_popup_hwnd(&class_name);
+                let cf_hwnd = create_popup_hwnd(&class_name);
                 let cb_hwnd = create_popup_hwnd(&class_name);
                 TR_HWND_ATOMIC.store(tr_hwnd, Ordering::Release);
+                CF_HWND_ATOMIC.store(cf_hwnd, Ordering::Release);
                 CB_HWND_ATOMIC.store(cb_hwnd, Ordering::Release);
-                // SAFETY: `tr_hwnd` is owned by this thread; null timer callback posts `WM_TIMER`.
-                unsafe {
-                    let _ = SetTimer(tr_hwnd, 1, 100, core::ptr::null());
-                }
+                // SAFETY: `GetCurrentThreadId` has no preconditions.
+                let tid = unsafe { GetCurrentThreadId() };
+                POPUP_TID_ATOMIC.store(tid, Ordering::Release);
+                tid_bg.store(tid, Ordering::Release);
+                let _ = ready_tx.send(());
 
+                let mut font_state = FontState::default();
                 let mut active_transfer: Option<TransferSnapshot> = None;
                 let mut tr_hide_at: Option<Instant> = None;
+                let mut active_confirm: Option<PendingConfirm> = None;
+                let mut confirm_queue: VecDeque<PendingConfirm> = VecDeque::new();
+                let mut cf_last_offset: i32 = 0;
+                let mut cf_last_queued: usize = 0;
+                let mut cf_last_rem_secs: u64 = 0;
+                let mut cf_next_countdown_tick: Option<Instant> = None;
                 let mut cb_visible = false;
                 let mut cb_hide_at: Option<Instant> = None;
+                let mut cb_last_offset: i32 = 0;
+                let mut last_clipboard_payload: Option<ClipboardToastPayload> = None;
+
+                let show_confirm = |font_state: &mut FontState,
+                                    item: &PendingConfirm,
+                                    armed_at: Instant,
+                                    queued_after: usize,
+                                    remaining_secs: u64,
+                                    tr_visible: bool,
+                                    cf_last_offset: &mut i32,
+                                    cf_last_queued: &mut usize,
+                                    cf_last_rem_secs: &mut u64| {
+                    let (_, s) = work_area_and_scale();
+                    let offset = confirm_stack_offset(tr_visible, s);
+                    let font = font_state.get_or_load();
+                    render_confirm_offer(
+                        cf_hwnd,
+                        font,
+                        &item.peer_label,
+                        &item.files_summary,
+                        item.total_bytes,
+                        queued_after,
+                        remaining_secs,
+                        armed_at,
+                        offset,
+                    );
+                    *cf_last_offset = offset;
+                    *cf_last_queued = queued_after;
+                    *cf_last_rem_secs = remaining_secs;
+                };
 
                 let mut msg = Msg::default();
+                let mut disconnected = false;
                 loop {
                     // SAFETY: `msg` is valid writable stack storage pumped on the owning window thread.
                     unsafe {
@@ -1504,6 +2158,19 @@ mod imp {
                             TranslateMessage(&msg);
                             DispatchMessageW(&msg);
                         }
+                    }
+
+                    let prev_tr_visible = active_transfer.is_some();
+                    let prev_cf_visible = active_confirm.is_some();
+                    let mut confirm_changed = false;
+
+                    let decision = CONFIRM_DECISION.swap(0, Ordering::AcqRel);
+                    if decision != 0
+                        && let Some(cur) = active_confirm.take()
+                    {
+                        clear_confirm_state();
+                        cur.reply.reply(decision == 1);
+                        confirm_changed = true;
                     }
                     if TR_DISMISS.swap(false, Ordering::AcqRel) {
                         active_transfer = None;
@@ -1516,56 +2183,95 @@ mod imp {
                     if CB_DISMISS.swap(false, Ordering::AcqRel) {
                         cb_visible = false;
                         cb_hide_at = None;
+                        last_clipboard_payload = None;
                         // SAFETY: `cb_hwnd` is owned by this thread.
                         unsafe {
                             let _ = ShowWindow(cb_hwnd, SW_HIDE);
                         }
                     }
-                    let timeout = if tr_hide_at.is_some() || cb_hide_at.is_some() {
-                        Duration::from_millis(60)
-                    } else {
-                        Duration::from_millis(120)
-                    };
-                    match rx.recv_timeout(timeout) {
-                        Ok(PopupUpdate::Transfer(snap)) => {
-                            if let Some(tr) = snap {
-                                if tr.done {
-                                    tr_hide_at = Some(
-                                        Instant::now()
-                                            + if tr.failed {
-                                                Duration::from_millis(4500)
-                                            } else {
-                                                Duration::from_millis(2500)
-                                            },
-                                    );
+
+                    let mut drained = 0usize;
+                    while drained < MAX_POPUP_DRAIN_PER_TICK {
+                        match rx.try_recv() {
+                            Ok(PopupUpdate::Transfer(snap)) => {
+                                drained += 1;
+                                // Independent HWND: never cancel or overwrite pending `ConfirmOffer`.
+                                if let Some(tr) = snap {
+                                    if tr.done {
+                                        tr_hide_at = Some(
+                                            Instant::now()
+                                                + if tr.failed {
+                                                    Duration::from_millis(4500)
+                                                } else {
+                                                    Duration::from_millis(2500)
+                                                },
+                                        );
+                                    } else {
+                                        tr_hide_at = None;
+                                    }
+                                    let font = font_state.get_or_load();
+                                    render_transfer(tr_hwnd, font, &tr, 0);
+                                    active_transfer = Some(tr);
                                 } else {
+                                    active_transfer = None;
                                     tr_hide_at = None;
-                                }
-                                render_transfer(tr_hwnd, &tr, 0);
-                                active_transfer = Some(tr);
-                            } else {
-                                active_transfer = None;
-                                tr_hide_at = None;
-                                // SAFETY: `tr_hwnd` is owned by this thread.
-                                unsafe {
-                                    let _ = ShowWindow(tr_hwnd, SW_HIDE);
+                                    // SAFETY: `tr_hwnd` is owned by this thread.
+                                    unsafe {
+                                        let _ = ShowWindow(tr_hwnd, SW_HIDE);
+                                    }
                                 }
                             }
+                            Ok(PopupUpdate::Clipboard(payload)) => {
+                                drained += 1;
+                                let (_, s) = work_area_and_scale();
+                                let offset = clipboard_stack_offset(
+                                    active_transfer.is_some(),
+                                    active_confirm.is_some(),
+                                    s,
+                                );
+                                let font = font_state.get_or_load();
+                                render_clipboard(cb_hwnd, font, &payload, offset);
+                                cb_visible = true;
+                                cb_last_offset = offset;
+                                cb_hide_at = Some(Instant::now() + Duration::from_millis(3600));
+                                last_clipboard_payload = Some(payload);
+                            }
+                            Ok(PopupUpdate::ConfirmOffer {
+                                peer_label,
+                                files_summary,
+                                total_bytes,
+                                reply,
+                            }) => {
+                                drained += 1;
+                                if confirm_queue.len() >= MAX_CONFIRM_QUEUE {
+                                    tracing::warn!(
+                                        "confirm offer queue full (max {MAX_CONFIRM_QUEUE}); declining incoming offer from {peer_label}"
+                                    );
+                                    reply.reply(false);
+                                } else {
+                                    confirm_queue.push_back(PendingConfirm {
+                                        peer_label,
+                                        files_summary,
+                                        total_bytes,
+                                        reply,
+                                        expires_at: Instant::now() + CONFIRM_TIMEOUT,
+                                        armed_at: None,
+                                    });
+                                    confirm_changed = true;
+                                }
+                            }
+                            Err(mpsc::TryRecvError::Empty) => break,
+                            Err(mpsc::TryRecvError::Disconnected) => {
+                                disconnected = true;
+                                break;
+                            }
                         }
-                        Ok(PopupUpdate::Clipboard(payload)) => {
-                            let (_, s) = work_area_and_scale();
-                            let offset = if active_transfer.is_some() {
-                                (128.0 * s).round() as i32
-                            } else {
-                                0
-                            };
-                            render_clipboard(cb_hwnd, &payload, offset);
-                            cb_visible = true;
-                            cb_hide_at = Some(Instant::now() + Duration::from_millis(3600));
-                        }
-                        Err(mpsc::RecvTimeoutError::Timeout) => {}
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
+                    let hit_drain_cap = drained >= MAX_POPUP_DRAIN_PER_TICK;
+                    if disconnected {
+                        break;
+                    }
+
                     let now = Instant::now();
                     if tr_hide_at.is_some_and(|t| now >= t) {
                         active_transfer = None;
@@ -1578,37 +2284,292 @@ mod imp {
                     if cb_visible && cb_hide_at.is_some_and(|t| now >= t) {
                         cb_visible = false;
                         cb_hide_at = None;
+                        last_clipboard_payload = None;
                         // SAFETY: `cb_hwnd` is owned by this thread.
                         unsafe {
                             let _ = ShowWindow(cb_hwnd, SW_HIDE);
                         }
                     }
+
+                    // Prune expired or already-cancelled queued confirm requests.
+                    let mut kept = VecDeque::with_capacity(confirm_queue.len());
+                    while let Some(item) = confirm_queue.pop_front() {
+                        if now >= item.expires_at {
+                            item.reply.reply(false);
+                            confirm_changed = true;
+                        } else if item.reply.is_closed() {
+                            confirm_changed = true;
+                        } else {
+                            kept.push_back(item);
+                        }
+                    }
+                    confirm_queue = kept;
+
+                    if active_confirm
+                        .as_ref()
+                        .is_some_and(|item| now >= item.expires_at || item.reply.is_closed())
+                        && let Some(cur) = active_confirm.take()
+                    {
+                        clear_confirm_state();
+                        cur.reply.reply(false);
+                        confirm_changed = true;
+                    }
+
+                    if active_confirm.is_none() {
+                        if let Some(mut next) = confirm_queue.pop_front() {
+                            clear_confirm_state();
+                            let armed_at = Instant::now() + CONFIRM_ARMED_DELAY;
+                            next.armed_at = Some(armed_at);
+                            let rem_secs = confirm_remaining_secs(next.expires_at, now);
+                            show_confirm(
+                                &mut font_state,
+                                &next,
+                                armed_at,
+                                confirm_queue.len(),
+                                rem_secs,
+                                active_transfer.is_some(),
+                                &mut cf_last_offset,
+                                &mut cf_last_queued,
+                                &mut cf_last_rem_secs,
+                            );
+                            cf_next_countdown_tick = if rem_secs > 1 {
+                                next.expires_at
+                                    .checked_sub(Duration::from_secs(rem_secs - 1))
+                            } else {
+                                None
+                            };
+                            active_confirm = Some(next);
+                        } else {
+                            cf_next_countdown_tick = None;
+                            if confirm_changed {
+                                clear_confirm_state();
+                                // SAFETY: `cf_hwnd` is owned by this thread.
+                                unsafe {
+                                    let _ = ShowWindow(cf_hwnd, SW_HIDE);
+                                }
+                            }
+                        }
+                    } else if let Some(cur) = active_confirm.as_mut() {
+                        let (_, s) = work_area_and_scale();
+                        let desired_offset = confirm_stack_offset(active_transfer.is_some(), s);
+                        let rem_secs = confirm_remaining_secs(cur.expires_at, now);
+                        if confirm_changed
+                            || prev_tr_visible != active_transfer.is_some()
+                            || desired_offset != cf_last_offset
+                            || confirm_queue.len() != cf_last_queued
+                            || rem_secs != cf_last_rem_secs
+                        {
+                            let armed_at = *cur
+                                .armed_at
+                                .get_or_insert_with(|| Instant::now() + CONFIRM_ARMED_DELAY);
+                            // Preserve `armed_at` and `CONFIRM_PRESSED_BTN` across redraws.
+                            show_confirm(
+                                &mut font_state,
+                                cur,
+                                armed_at,
+                                confirm_queue.len(),
+                                rem_secs,
+                                active_transfer.is_some(),
+                                &mut cf_last_offset,
+                                &mut cf_last_queued,
+                                &mut cf_last_rem_secs,
+                            );
+                        }
+                        cf_next_countdown_tick = if rem_secs > 1 {
+                            cur.expires_at
+                                .checked_sub(Duration::from_secs(rem_secs - 1))
+                        } else {
+                            None
+                        };
+                    }
+
+                    if cb_visible
+                        && let Some(ref payload) = last_clipboard_payload
+                    {
+                        let (_, s) = work_area_and_scale();
+                        let desired_offset = clipboard_stack_offset(
+                            active_transfer.is_some(),
+                            active_confirm.is_some(),
+                            s,
+                        );
+                        if prev_tr_visible != active_transfer.is_some()
+                            || prev_cf_visible != active_confirm.is_some()
+                            || desired_offset != cb_last_offset
+                        {
+                            let font = font_state.get_or_load();
+                            render_clipboard(cb_hwnd, font, payload, desired_offset);
+                            cb_last_offset = desired_offset;
+                        }
+                    }
+
+                    let any_visible =
+                        active_transfer.is_some() || cb_visible || active_confirm.is_some();
+                    let font_unload_at = if !any_visible {
+                        let deadline = font_state.unload_deadline();
+                        if deadline.is_some_and(|t| now >= t) {
+                            font_state.unload();
+                            None
+                        } else {
+                            deadline
+                        }
+                    } else {
+                        None
+                    };
+
+                    // Sleep in kernel with 0 wakeups/sec when idle; only wake on deadlines or messages.
+                    let next_queued_exp = confirm_queue.iter().map(|i| i.expires_at).min();
+                    let next_deadline = [
+                        tr_hide_at,
+                        cb_hide_at,
+                        active_confirm.as_ref().map(|i| i.expires_at),
+                        cf_next_countdown_tick,
+                        next_queued_exp,
+                        font_unload_at,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .min();
+                    let wait_ms = if hit_drain_cap {
+                        0
+                    } else {
+                        match next_deadline {
+                            Some(deadline) => deadline
+                                .saturating_duration_since(Instant::now())
+                                .as_millis()
+                                .clamp(1, (INFINITE - 1) as u128)
+                                as u32,
+                            None => INFINITE,
+                        }
+                    };
+                    // SAFETY: `count == 0` with null handle array waits only on thread input queue / timeout.
+                    unsafe {
+                        let _ = MsgWaitForMultipleObjectsEx(
+                            0,
+                            core::ptr::null(),
+                            wait_ms,
+                            QS_ALLINPUT,
+                            0,
+                        );
+                    }
                 }
-                // SAFETY: Cleans up timer and both popup windows owned by this thread before exit.
+                if let Some(cur) = active_confirm.take() {
+                    cur.reply.reply(false);
+                }
+                while let Some(item) = confirm_queue.pop_front() {
+                    item.reply.reply(false);
+                }
+                clear_confirm_state();
+                POPUP_TID_ATOMIC.store(0, Ordering::Release);
+                tid_bg.store(0, Ordering::Release);
+                // SAFETY: Cleans up all three popup windows owned by this thread before exit.
                 unsafe {
-                    let _ = KillTimer(tr_hwnd, 1);
                     let _ = DestroyWindow(tr_hwnd);
+                    let _ = DestroyWindow(cf_hwnd);
                     let _ = DestroyWindow(cb_hwnd);
                 }
             });
-        tx
+        let _ = ready_rx.recv_timeout(Duration::from_secs(2));
+        PopupSender {
+            tx,
+            _wake_on_drop: Arc::new(WakeOnDrop(tid_arc)),
+        }
     }
 }
 
 #[cfg(target_os = "windows")]
-pub use imp::spawn_popup_thread;
+pub use imp::{PopupSender, spawn_popup_thread};
 
 #[cfg(not(target_os = "windows"))]
-pub fn spawn_popup_thread() -> std::sync::mpsc::Sender<PopupUpdate> {
-    let (tx, rx) = std::sync::mpsc::channel::<PopupUpdate>();
+#[derive(Clone)]
+pub struct PopupSender(std::sync::mpsc::SyncSender<PopupUpdate>);
+
+#[cfg(not(target_os = "windows"))]
+impl PopupSender {
+    pub fn send(&self, msg: PopupUpdate) -> Result<(), std::sync::mpsc::SendError<PopupUpdate>> {
+        match self.0.try_send(msg) {
+            Ok(()) => Ok(()),
+            Err(std::sync::mpsc::TrySendError::Full(m)) => {
+                tracing::warn!("popup channel full (max {MAX_POPUP_CHANNEL}); dropping update");
+                Err(std::sync::mpsc::SendError(m))
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(m)) => {
+                Err(std::sync::mpsc::SendError(m))
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn spawn_popup_thread() -> PopupSender {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<PopupUpdate>(MAX_POPUP_CHANNEL);
     let _ = std::thread::Builder::new()
         .name("mi-popup-stub".into())
         .spawn(move || {
             while let Ok(ev) = rx.recv() {
-                tracing::debug!("popup event: {ev:?}");
+                match ev {
+                    PopupUpdate::ConfirmOffer {
+                        peer_label, reply, ..
+                    } => {
+                        // Fail-closed when `auto_accept_incoming = false` and no interactive UI exists.
+                        tracing::warn!(
+                            "non-Windows interactive confirm popup unavailable; declining incoming offer from {peer_label} (enable auto_accept_incoming to accept automatically)"
+                        );
+                        reply.reply(false);
+                    }
+                    PopupUpdate::Clipboard(payload) => {
+                        tracing::debug!(
+                            "popup clipboard event: direction={} kind={}",
+                            payload.direction,
+                            payload.kind
+                        );
+                    }
+                    PopupUpdate::Transfer(snap) => {
+                        if let Some(s) = snap {
+                            tracing::debug!(
+                                "popup transfer event: direction={} done={} failed={}",
+                                s.direction,
+                                s.done,
+                                s.failed
+                            );
+                        } else {
+                            tracing::debug!("popup transfer event: cleared");
+                        }
+                    }
+                }
             }
         });
-    tx
+    PopupSender(tx)
+}
+
+/// Builds a shared `PeerConfirmOfferFn` that routes inbound file offers through the popup thread
+/// and fails closed (`false`) if the popup channel is unavailable or closed.
+pub fn make_confirm_offer_fn(popup: PopupSender) -> crate::daemon::PeerConfirmOfferFn {
+    Arc::new(move |peer_label, files| {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let total_bytes: u64 = files.iter().fold(0u64, |acc, f| acc.saturating_add(f.size));
+        let files_summary = if files.len() == 1 {
+            files[0].name.clone()
+        } else {
+            format!(
+                "{} 等 {} 个文件",
+                files.first().map(|f| f.name.as_str()).unwrap_or("文件"),
+                files.len()
+            )
+        };
+        let responder = OfferResponder::new(tx);
+        if popup
+            .send(PopupUpdate::ConfirmOffer {
+                peer_label,
+                files_summary,
+                total_bytes,
+                reply: responder.clone(),
+            })
+            .is_err()
+        {
+            responder.reply(false);
+        }
+        rx
+    })
 }
 
 #[cfg(all(test, target_os = "windows"))]
@@ -1626,5 +2587,189 @@ mod tests {
         let (b, p) = super::imp::split_transfer_direction("发送");
         assert_eq!(b, "发送");
         assert_eq!(p, "");
+    }
+
+    #[test]
+    fn confirm_button_hit_test_and_font_idle_deadline() {
+        let r = super::imp::Rect {
+            left: 10,
+            top: 20,
+            right: 90,
+            bottom: 52,
+        };
+        assert!(super::imp::point_in_rect(10, 20, r));
+        assert!(super::imp::point_in_rect(89, 51, r));
+        assert!(!super::imp::point_in_rect(90, 51, r));
+        assert!(!super::imp::point_in_rect(9, 20, r));
+
+        let mut fs = super::imp::FontState::default();
+        assert!(fs.unload_deadline().is_none());
+        let _ = fs.get_or_load();
+        assert!(fs.unload_deadline().is_some());
+        fs.unload();
+        assert!(fs.unload_deadline().is_none());
+    }
+
+    #[test]
+    fn confirm_stack_offsets_and_state_reset_and_meta() {
+        assert_eq!(super::imp::confirm_stack_offset(false, 1.0), 0);
+        assert_eq!(super::imp::confirm_stack_offset(true, 1.0), 128);
+        assert_eq!(super::imp::clipboard_stack_offset(false, false, 1.0), 0);
+        assert_eq!(super::imp::clipboard_stack_offset(true, false, 1.0), 128);
+        assert_eq!(super::imp::clipboard_stack_offset(false, true, 1.0), 144);
+        assert_eq!(super::imp::clipboard_stack_offset(true, true, 1.0), 272);
+
+        let note = super::imp::format_confirm_meta(2048, 45, 2);
+        assert!(note.contains("45 秒后自动拒绝"));
+        assert!(note.contains("另有 2 个待确认"));
+        assert!(!super::imp::format_confirm_meta(2048, 60, 0).contains("待确认"));
+
+        super::imp::clear_confirm_state();
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let r = super::OfferResponder::new(tx);
+        assert!(!r.is_closed());
+        r.reply(false);
+        assert!(r.is_closed());
+    }
+
+    #[test]
+    fn safe_card_width_handles_narrow_and_high_dpi_monitors() {
+        let narrow = super::imp::safe_card_width(300, 404, 560, 2.0);
+        assert!(narrow > 0 && narrow <= 300, "unexpected width {narrow}");
+        assert_eq!(narrow, 204);
+        assert!((404.0 * 2.0_f32).min(narrow as f32) <= narrow as f32);
+
+        let tiny = super::imp::safe_card_width(100, 404, 560, 2.0);
+        assert_eq!(tiny, 100);
+
+        let zero = super::imp::safe_card_width(0, 404, 560, 2.0);
+        assert_eq!(zero, 1);
+
+        assert_eq!(super::imp::safe_card_width(1920, 404, 560, 1.0), 560);
+        assert_eq!(super::imp::safe_card_width(1920, 404, 560, 2.0), 1120);
+        assert_eq!(super::imp::safe_card_width(800, 404, 560, f32::NAN), 560);
+    }
+
+    #[test]
+    fn confirm_click_requires_armed_delay_and_matching_release() {
+        use std::time::{Duration, Instant};
+
+        let accept = super::imp::Rect {
+            left: 100,
+            top: 20,
+            right: 176,
+            bottom: 52,
+        };
+        let decline = super::imp::Rect {
+            left: 14,
+            top: 20,
+            right: 90,
+            bottom: 52,
+        };
+        assert_eq!(super::imp::hit_confirm_button(120, 30, accept, decline), 1);
+        assert_eq!(super::imp::hit_confirm_button(50, 30, accept, decline), 2);
+        assert_eq!(super::imp::hit_confirm_button(95, 30, accept, decline), 0);
+
+        let t0 = Instant::now();
+        let armed = Some(t0 + Duration::from_millis(500));
+        assert_eq!(
+            super::imp::resolve_confirm_release(1, 1, t0 + Duration::from_millis(100), armed),
+            0
+        );
+        assert_eq!(
+            super::imp::resolve_confirm_release(1, 2, t0 + Duration::from_millis(600), armed),
+            0
+        );
+        assert_eq!(
+            super::imp::resolve_confirm_release(0, 1, t0 + Duration::from_millis(600), armed),
+            0
+        );
+        assert_eq!(
+            super::imp::resolve_confirm_release(1, 1, t0 + Duration::from_millis(500), armed),
+            1
+        );
+        assert_eq!(
+            super::imp::resolve_confirm_release(2, 2, t0 + Duration::from_millis(750), armed),
+            2
+        );
+        assert_eq!(
+            super::imp::resolve_confirm_release(1, 1, t0 + Duration::from_millis(750), None),
+            0
+        );
+    }
+
+    #[test]
+    fn confirm_layout_keeps_buttons_inside_card_on_narrow_and_high_dpi() {
+        for (wa_w, scale, expect_stacked) in [
+            (180, 1.0_f32, true),
+            (300, 2.0_f32, true),
+            (100, 2.0_f32, true),
+            (1920, 1.0_f32, false),
+        ] {
+            let pad = (12.0 * scale).round() as i32;
+            let layout = super::imp::compute_confirm_layout(
+                wa_w,
+                404.0 * scale,
+                scale,
+                pad as f32,
+                pad as f32,
+            );
+            assert_eq!(layout.stacked, expect_stacked, "wa_w={wa_w} scale={scale}");
+            assert!(
+                layout.card_w > 0.0 && layout.card_w <= wa_w as f32,
+                "card_w={} exceeds wa_w={wa_w}",
+                layout.card_w
+            );
+            let card_right = pad + layout.card_w as i32;
+            let card_bottom = pad + layout.card_h as i32;
+            for (name, r) in [
+                ("accept", layout.accept_rect),
+                ("decline", layout.decline_rect),
+            ] {
+                assert!(r.right > r.left && r.bottom > r.top, "{name} empty: {r:?}");
+                assert!(
+                    r.left >= pad
+                        && r.right <= card_right
+                        && r.top >= pad
+                        && r.bottom <= card_bottom,
+                    "{name} rect out of card bounds for wa_w={wa_w} scale={scale}: rect=({},{},{},{}) card=({pad},{pad},{card_right},{card_bottom})",
+                    r.left,
+                    r.top,
+                    r.right,
+                    r.bottom
+                );
+            }
+            let a = layout.accept_rect;
+            let d = layout.decline_rect;
+            let overlaps =
+                a.left < d.right && a.right > d.left && a.top < d.bottom && a.bottom > d.top;
+            assert!(!overlaps, "buttons overlap for wa_w={wa_w} scale={scale}");
+        }
+    }
+
+    #[test]
+    fn confirm_remaining_secs_rounds_up_and_clamps_to_zero() {
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        let exp = t0 + Duration::from_secs(60);
+        assert_eq!(super::imp::confirm_remaining_secs(exp, t0), 60);
+        assert_eq!(
+            super::imp::confirm_remaining_secs(exp, t0 + Duration::from_millis(1)),
+            60
+        );
+        assert_eq!(
+            super::imp::confirm_remaining_secs(exp, t0 + Duration::from_secs(1)),
+            59
+        );
+        assert_eq!(
+            super::imp::confirm_remaining_secs(exp, t0 + Duration::from_millis(59_500)),
+            1
+        );
+        assert_eq!(super::imp::confirm_remaining_secs(exp, exp), 0);
+        assert_eq!(
+            super::imp::confirm_remaining_secs(exp, exp + Duration::from_secs(5)),
+            0
+        );
     }
 }

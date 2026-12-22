@@ -20,8 +20,8 @@ use uuid::Uuid;
 
 use super::express::{Control, REPLY_TIMEOUT, Reply, SETUP_TIMEOUT};
 use super::{
-    FileInfo, MiShare, PC_TRANSFER_SERVICE, TRANSFER_SERVICE, TaskContext, TransferEvent,
-    TransferSummary, TransferredFile, safe_name, task_directory,
+    FileInfo, MiShare, PC_TRANSFER_SERVICE, ReceivePolicy, TRANSFER_SERVICE, TaskContext,
+    TransferEvent, TransferSummary, TransferredFile, safe_name, task_directory,
 };
 use crate::{
     LinkKind, Result,
@@ -36,6 +36,88 @@ use prost::Message as _;
 const LANES: u8 = 8;
 const MAX_TCP_BODY: usize = 16 * 1024 * 1024;
 const DISK_SPACE_RESERVE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_MISHARE_FILES: usize = 2000;
+const MAX_MISHARE_SINGLE_FILE_BYTES: u64 = 100 * 1024 * 1024 * 1024;
+const MAX_MISHARE_TOTAL_BYTES: u64 = 200 * 1024 * 1024 * 1024;
+const TRICKLE_WINDOW: Duration = Duration::from_secs(30);
+const MIN_TRANSFER_BYTES_PER_SEC: u64 = 16 * 1024;
+const MIN_BYTES_PER_WINDOW: u64 = TRICKLE_WINDOW.as_secs() * MIN_TRANSFER_BYTES_PER_SEC;
+
+static RESERVED_DISK_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+struct DiskReservation<'a> {
+    counter: &'a std::sync::atomic::AtomicU64,
+    bytes: u64,
+}
+
+impl<'a> DiskReservation<'a> {
+    fn try_reserve_in(
+        counter: &'a std::sync::atomic::AtomicU64,
+        needed: u64,
+        available: u64,
+        reserve: u64,
+    ) -> Result<Self> {
+        let mut cur = counter.load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            let Some(next) = cur.checked_add(needed) else {
+                tracing::warn!(
+                    "[mishare receive] disk reservation overflow: cur={cur} needed={needed}"
+                );
+                bail!("磁盘可用空间不足，无法接收当前文件");
+            };
+            check_disk_space_against(next, available, reserve)?;
+            match counter.compare_exchange_weak(
+                cur,
+                next,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Ok(Self {
+                        counter,
+                        bytes: needed,
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for DiskReservation<'_> {
+    fn drop(&mut self) {
+        self.counter
+            .fetch_sub(self.bytes, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+fn validate_manifest_limits(offer_files: &[FileInfo]) -> Result<u64> {
+    let count = offer_files.len();
+    ensure!(
+        count != 0,
+        "phone did not send a regular file transfer task"
+    );
+    ensure!(
+        count <= MAX_MISHARE_FILES,
+        "file manifest exceeds maximum file count ({count} > {MAX_MISHARE_FILES})"
+    );
+    let mut total = 0u64;
+    for file in offer_files {
+        ensure!(
+            file.size <= MAX_MISHARE_SINGLE_FILE_BYTES,
+            "file exceeds maximum single file size ({} bytes)",
+            file.size
+        );
+        total = total
+            .checked_add(file.size)
+            .context("file manifest total size overflow")?;
+    }
+    ensure!(
+        total <= MAX_MISHARE_TOTAL_BYTES,
+        "file manifest total size exceeds limit ({total} bytes > {MAX_MISHARE_TOTAL_BYTES})"
+    );
+    Ok(total)
+}
 
 fn is_uuid_partial_name(name: &str) -> bool {
     name.strip_prefix('.')
@@ -108,17 +190,15 @@ pub fn cleanup_stale_partial_files(receive_dir: &Path, max_age: Duration) -> usi
 }
 
 fn check_disk_space_against(total: u64, available: u64, reserve: u64) -> Result<()> {
-    if total == 0 {
-        return Ok(());
-    }
     let required = total.saturating_add(reserve);
     if available < required {
         let need_mb = total as f64 / (1024.0 * 1024.0);
         let free_mb = available as f64 / (1024.0 * 1024.0);
         let res_mb = reserve as f64 / (1024.0 * 1024.0);
-        bail!(
-            "磁盘可用空间不足：待接收 {need_mb:.1} MB（需额外预留 {res_mb:.0} MB），当前仅剩 {free_mb:.1} MB"
+        tracing::warn!(
+            "[mishare receive] insufficient disk space: need={need_mb:.1}MB reserve={res_mb:.0}MB free={free_mb:.1}MB"
         );
+        bail!("磁盘可用空间不足，无法接收当前文件");
     }
     Ok(())
 }
@@ -163,6 +243,7 @@ impl MiShare {
         &self,
         destination: PathBuf,
         flat: bool,
+        policy: ReceivePolicy,
         context: &TaskContext,
     ) -> Result<TransferSummary> {
         context.emit(TransferEvent::WaitingForIncoming);
@@ -179,7 +260,7 @@ impl MiShare {
             channel.id()
         );
         let result = if matches!(channel.link_kind(), LinkKind::Lan | LinkKind::Direct) {
-            self.receive_express(channel.clone(), destination, flat, context)
+            self.receive_express(channel.clone(), destination, flat, policy, context)
                 .await
         } else {
             Err(anyhow::anyhow!(
@@ -196,6 +277,7 @@ impl MiShare {
         channel: Channel,
         destination: PathBuf,
         flat: bool,
+        policy: ReceivePolicy,
         context: &TaskContext,
     ) -> Result<TransferSummary> {
         let mut control = Control::new(channel.clone());
@@ -218,11 +300,13 @@ impl MiShare {
                 }
             }
         }
+        let (active_tx, active_rx) = tokio::sync::watch::channel(false);
         let mut lanes = ReceiveLanes::start(
             &channel,
             channel.local_ip(),
             &allowed_peers,
             &local_proxies,
+            active_rx,
             context,
         )
         .await?;
@@ -241,6 +325,8 @@ impl MiShare {
             flat,
             request_id,
             &files,
+            policy,
+            &active_tx,
             context,
         )
         .await;
@@ -291,6 +377,32 @@ async fn apply_mark_of_the_web(path: &Path) {
     let _ = path;
 }
 
+/// Verifies enough destination space exists for the `create_new` copy fallback (fail-closed
+/// on metadata error, Windows `available_disk_space == None`, or join error).
+async fn ensure_copy_fallback_space(directory: &Path, temporary: &Path) -> io::Result<()> {
+    let src_meta = fs::metadata(temporary).await?;
+    let dir_check = directory.to_path_buf();
+    let free_opt = tokio::task::spawn_blocking(move || available_disk_space(&dir_check))
+        .await
+        .map_err(io::Error::other)?;
+    #[cfg(target_os = "windows")]
+    let free = free_opt
+        .ok_or_else(|| io::Error::other("destination disk space check failed for copy fallback"))?;
+    #[cfg(not(target_os = "windows"))]
+    let Some(free) = free_opt else {
+        return Ok(());
+    };
+    let required = src_meta.len().saturating_add(DISK_SPACE_RESERVE_BYTES);
+    if free < required {
+        tracing::warn!(
+            "[mishare receive] insufficient disk space for copy fallback: need={} free={free}",
+            src_meta.len()
+        );
+        return Err(io::Error::other("磁盘可用空间不足，无法完成文件落盘"));
+    }
+    Ok(())
+}
+
 /// Atomically claims `candidate` using `create_new(true)` when `hard_link` is unsupported
 /// (e.g. FAT/exFAT/network shares), avoiding the TOCTOU overwrite window of `rename`.
 async fn finalize_with_create_new(temporary: &Path, candidate: &Path) -> io::Result<bool> {
@@ -304,10 +416,13 @@ async fn finalize_with_create_new(temporary: &Path, candidate: &Path) -> io::Res
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
         Err(err) => return Err(err),
     };
+    // Tag the newly created destination with Mark-of-the-Web before writing payload bytes
+    // so there is no window where untrusted content is visible without Zone.Identifier.
+    apply_mark_of_the_web(candidate).await;
     let copy_res: io::Result<()> = async {
         let mut src = File::open(temporary).await?;
         tokio::io::copy(&mut src, &mut dest).await?;
-        dest.flush().await?;
+        dest.sync_all().await?;
         Ok(())
     }
     .await;
@@ -330,6 +445,11 @@ async fn finalize_received_file(
     temporary: &Path,
     filename: &str,
 ) -> Result<PathBuf> {
+    // Apply Mark-of-the-Web to the staging file BEFORE linking it into the destination
+    // directory: on NTFS, hard links share the same MFT record and alternate data streams,
+    // eliminating the race window where `candidate` exists without `:Zone.Identifier`.
+    apply_mark_of_the_web(temporary).await;
+    let mut checked_copy_space = false;
     for index in 0..10_000u32 {
         let candidate = directory.join(numbered_filename(filename, index));
         match fs::hard_link(temporary, &candidate).await {
@@ -340,18 +460,22 @@ async fn finalize_received_file(
                         temporary.display()
                     );
                 }
-                apply_mark_of_the_web(&candidate).await;
                 return Ok(candidate);
             }
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(err)
                 if matches!(
                     err.kind(),
-                    io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied
-                ) =>
+                    io::ErrorKind::Unsupported
+                        | io::ErrorKind::PermissionDenied
+                        | io::ErrorKind::CrossesDevices
+                ) || matches!(err.raw_os_error(), Some(1 | 50 | 87)) =>
             {
+                if !checked_copy_space {
+                    ensure_copy_fallback_space(directory, temporary).await?;
+                    checked_copy_space = true;
+                }
                 if finalize_with_create_new(temporary, &candidate).await? {
-                    apply_mark_of_the_web(&candidate).await;
                     return Ok(candidate);
                 }
                 continue;
@@ -362,6 +486,7 @@ async fn finalize_received_file(
     bail!("too many duplicate files named `{filename}` in destination directory")
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn receive_express_task(
     control: &mut Control,
     lanes: &mut ReceiveLanes,
@@ -369,17 +494,12 @@ async fn receive_express_task(
     flat: bool,
     request_id: i32,
     offer_files: &[FileInfo],
+    policy: ReceivePolicy,
+    transfer_active_tx: &tokio::sync::watch::Sender<bool>,
     context: &TaskContext,
 ) -> Result<TransferSummary> {
     let count = offer_files.len();
-    ensure!(
-        count != 0,
-        "phone did not send a regular file transfer task"
-    );
-    let total = offer_files
-        .iter()
-        .try_fold(0u64, |total, file| total.checked_add(file.size))
-        .context("file manifest total size overflow")?;
+    let total = validate_manifest_limits(offer_files)?;
     let mut remaining: BTreeMap<_, _> = offer_files
         .iter()
         .map(|info| (info.id.as_str(), info))
@@ -388,10 +508,43 @@ async fn receive_express_task(
         remaining.len() == count,
         "phone file manifest contains duplicate file IDs"
     );
-    fs::create_dir_all(destination).await?;
-    if let Some(available) = available_disk_space(destination) {
-        check_disk_space_against(total, available, DISK_SPACE_RESERVE_BYTES)?;
+    context.emit(TransferEvent::Offer(offer_files.to_vec()));
+    if let ReceivePolicy::Confirm(confirm_fn) = policy {
+        let rx = confirm_fn(offer_files);
+        let accepted = tokio::select! {
+            res = tokio::time::timeout(Duration::from_secs(60), rx) => {
+                matches!(res, Ok(Ok(true)))
+            }
+            _ = context.cancelled() => false,
+        };
+        if !accepted {
+            let cancel = mishare::cancel_request(request_id);
+            let _ = timeout(Duration::from_secs(1), control.send_bytes(&cancel)).await;
+            bail!("incoming transfer declined by user or timed out");
+        }
     }
+    fs::create_dir_all(destination).await?;
+    let largest_file = offer_files.iter().map(|f| f.size).max().unwrap_or(0);
+    // Reserve full single-file headroom for the `create_new` copy fallback when hard_link fails,
+    // acquired strictly after user confirmation so unaccepted offers never block other transfers.
+    let effective_reserve = DISK_SPACE_RESERVE_BYTES.saturating_add(largest_file);
+    let dest_for_space = destination.to_path_buf();
+    let space_check = tokio::task::spawn_blocking(move || available_disk_space(&dest_for_space))
+        .await
+        .context("failed to run destination disk space check")?;
+    #[cfg(target_os = "windows")]
+    let available = Some(space_check.context("destination disk space check failed")?);
+    #[cfg(not(target_os = "windows"))]
+    let available = space_check;
+    let _disk_reservation = match available {
+        Some(free) => Some(DiskReservation::try_reserve_in(
+            &RESERVED_DISK_BYTES,
+            total,
+            free,
+            effective_reserve,
+        )?),
+        None => None,
+    };
     let directory = if flat {
         destination.to_path_buf()
     } else {
@@ -399,10 +552,10 @@ async fn receive_express_task(
         fs::create_dir(&dir).await?;
         dir
     };
-    context.emit(TransferEvent::Offer(offer_files.to_vec()));
     control
         .send_bytes(&mishare::request_response(request_id))
         .await?;
+    transfer_active_tx.send_replace(true);
     let mut transferred = 0;
     let mut files = Vec::with_capacity(count);
     let stream_start = Instant::now();
@@ -447,9 +600,24 @@ async fn receive_express_task(
         let result = async {
             control.begin_receive(id).await?;
             let mut last_progress = Instant::now();
+            let mut rate_window_start = Instant::now();
+            let mut rate_window_bytes: u64 = 0;
             while !receiver.complete() {
+                let window_deadline = rate_window_start + TRICKLE_WINDOW;
                 let chunk = tokio::select! {
-                    chunk = lanes.chunks.recv() => chunk.context("MiExpress TCP receiver ended")??,
+                    chunk = timeout(REPLY_TIMEOUT, lanes.chunks.recv()) => {
+                        chunk.context("timed out waiting for MiExpress file data")?
+                            .context("MiExpress TCP receiver ended")??
+                    }
+                    _ = tokio::time::sleep_until(window_deadline), if receiver.written < receiver.size => {
+                        ensure!(
+                            rate_window_bytes >= MIN_BYTES_PER_WINDOW,
+                            "MiExpress transfer stalled (transfer rate too low)"
+                        );
+                        rate_window_start = Instant::now();
+                        rate_window_bytes = 0;
+                        continue;
+                    }
                     event = control.next(context, Instant::now() + REPLY_TIMEOUT) => {
                         let _ = event?;
                         bail!("unexpected MiExpress control message received during file transfer");
@@ -457,6 +625,17 @@ async fn receive_express_task(
                 };
                 let written = receiver.write_chunk(chunk).await?;
                 transferred += written;
+                rate_window_bytes = rate_window_bytes.saturating_add(written);
+                if rate_window_start.elapsed() >= TRICKLE_WINDOW
+                    && receiver.written < receiver.size
+                {
+                    ensure!(
+                        rate_window_bytes >= MIN_BYTES_PER_WINDOW,
+                        "MiExpress transfer stalled (transfer rate too low)"
+                    );
+                    rate_window_start = Instant::now();
+                    rate_window_bytes = 0;
+                }
                 if last_progress.elapsed() >= Duration::from_millis(80) || receiver.complete() {
                     context.emit(TransferEvent::Progress {
                         filename: info.name.clone(),
@@ -468,7 +647,7 @@ async fn receive_express_task(
                     last_progress = Instant::now();
                 }
             }
-            receiver.file.flush().await?;
+            receiver.file.sync_all().await?;
             drop(receiver);
             let path = finalize_received_file(&directory, &temporary, &filename).await?;
             control.end_receive(id).await?;
@@ -488,6 +667,20 @@ async fn receive_express_task(
         };
         context.emit(TransferEvent::FileComplete(file.clone()));
         files.push(file);
+    }
+    while let Ok(leftover) = lanes.chunks.try_recv() {
+        match leftover {
+            Ok(chunk) if !chunk.data.is_empty() => {
+                for saved in &files {
+                    let _ = fs::remove_file(&saved.path).await;
+                }
+                bail!("unexpected trailing MiExpress file data after transfer EOF");
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::debug!("[mishare receive] trailing lane error after EOF: {err:#}");
+            }
+        }
     }
     control.wait_message(TAG_COMPLETE, context).await?;
     control
@@ -586,6 +779,7 @@ impl ReceiveLanes {
         local: Ipv4Addr,
         allowed_peers: &[Ipv4Addr],
         local_proxies: &[Ipv4Addr],
+        transfer_active: tokio::sync::watch::Receiver<bool>,
         context: &TaskContext,
     ) -> Result<Self> {
         ensure!(!channel.is_closed(), "MiExpress control channel closed");
@@ -602,7 +796,7 @@ impl ReceiveLanes {
             "[mishare receive] MiExpress TCP handshake sent: local={local}:{port} peers={allowed_peers:?} link={} lanes={LANES}",
             channel.link_kind()
         );
-        let (tx, chunks) = mpsc::channel(64);
+        let (tx, chunks) = mpsc::channel(16);
         let mut readers = JoinSet::new();
         let setup = async {
             while readers.len() < LANES.into() {
@@ -636,8 +830,9 @@ impl ReceiveLanes {
                 let _ = stream.set_nodelay(true);
                 crate::transport::net_bypass::tune_tcp_stream_buffers(&stream, 4 * 1024 * 1024);
                 let tx = tx.clone();
+                let active_rx = transfer_active.clone();
                 readers.spawn(async move {
-                    if let Err(error) = read_lane(stream, &key, &tx).await {
+                    if let Err(error) = read_lane(stream, &key, &tx, active_rx).await {
                         let _ = tx.send(Err(error)).await;
                     }
                 });
@@ -675,22 +870,41 @@ async fn read_lane(
     mut stream: TcpStream,
     key: &[u8; 16],
     tx: &mpsc::Sender<Result<FileChunk>>,
+    mut transfer_active: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
+    // Wait until the user confirms and `TAG_REQUEST` is accepted before starting the 60s
+    // per-read idle timeout so a slow confirmation dialog never kills connected TCP lanes.
+    if !*transfer_active.borrow() {
+        match timeout(Duration::from_secs(75), transfer_active.changed()).await {
+            Ok(Ok(())) if *transfer_active.borrow() => {}
+            _ => return Ok(()),
+        }
+    }
     let cipher = express::new_cipher(key)?;
     let mut header = [0u8; 10];
     let mut nonce_tag = [0u8; 28];
-    while stream.read(&mut header[..1]).await? != 0 {
-        stream.read_exact(&mut header[1..]).await?;
+    while timeout(REPLY_TIMEOUT, stream.read(&mut header[..1]))
+        .await
+        .context("timed out reading MiExpress TCP lane header")??
+        != 0
+    {
+        timeout(REPLY_TIMEOUT, stream.read_exact(&mut header[1..]))
+            .await
+            .context("timed out reading MiExpress TCP lane header")??;
         let length = u32::from_be_bytes(header[6..].try_into()?) as usize;
         ensure!(
             (30..=MAX_TCP_BODY).contains(&length),
             "invalid MiExpress TCP packet length"
         );
-        stream.read_exact(&mut nonce_tag).await?;
+        timeout(REPLY_TIMEOUT, stream.read_exact(&mut nonce_tag))
+            .await
+            .context("timed out reading MiExpress TCP lane auth tag")??;
         let nonce: [u8; 12] = nonce_tag[..12].try_into()?;
         let tag: [u8; 16] = nonce_tag[12..28].try_into()?;
         let mut body = vec![0u8; length - 28];
-        stream.read_exact(&mut body).await?;
+        timeout(REPLY_TIMEOUT, stream.read_exact(&mut body))
+            .await
+            .context("timed out reading MiExpress TCP lane payload")??;
         let chunk = express::decode_tcp_in_place(&cipher, &nonce, &tag, body)?;
         if tx.send(Ok(chunk)).await.is_err() {
             break;
@@ -840,10 +1054,69 @@ mod tests {
     #[test]
     fn check_disk_space_against_boundaries() {
         let r = 64 * 1024 * 1024;
-        assert!(check_disk_space_against(0, 0, r).is_ok());
+        assert!(check_disk_space_against(0, r, r).is_ok());
+        assert!(check_disk_space_against(0, r - 1, r).is_err());
         assert!(check_disk_space_against(100, 100 + r, r).is_ok());
         assert!(check_disk_space_against(100, 99 + r, r).is_err());
         assert!(check_disk_space_against(u64::MAX, 1024, r).is_err());
+        // Error returned to callers/peers must not leak exact free space numbers.
+        let err = check_disk_space_against(50 * 1024 * 1024, 12_345_678, r)
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("MB"));
+        assert!(!err.contains("12"));
+        assert!(!err.contains("11.8"));
+    }
+
+    #[test]
+    fn disk_reservation_tracks_concurrent_transfers_and_releases_on_drop() {
+        let counter = std::sync::atomic::AtomicU64::new(0);
+        let r = 64 * 1024 * 1024;
+        let available = 200 * 1024 * 1024;
+        let g1 = DiskReservation::try_reserve_in(&counter, 80 * 1024 * 1024, available, r).unwrap();
+        assert_eq!(
+            counter.load(std::sync::atomic::Ordering::Acquire),
+            80 * 1024 * 1024
+        );
+        // Second 80 MiB transfer would leave only 40 MiB < 64 MiB reserve.
+        assert!(DiskReservation::try_reserve_in(&counter, 80 * 1024 * 1024, available, r).is_err());
+        assert_eq!(
+            counter.load(std::sync::atomic::Ordering::Acquire),
+            80 * 1024 * 1024
+        );
+        drop(g1);
+        assert_eq!(counter.load(std::sync::atomic::Ordering::Acquire), 0);
+        let g2 = DiskReservation::try_reserve_in(&counter, 80 * 1024 * 1024, available, r).unwrap();
+        drop(g2);
+        assert_eq!(counter.load(std::sync::atomic::Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn validate_manifest_limits_rejects_empty_excess_count_and_size() {
+        assert!(validate_manifest_limits(&[]).is_err());
+        let ok_file = FileInfo {
+            name: "a.bin".into(),
+            size: 1024,
+            id: "1".into(),
+            hash: String::new(),
+            mime_type: "application/octet-stream".into(),
+        };
+        assert_eq!(
+            validate_manifest_limits(std::slice::from_ref(&ok_file)).unwrap(),
+            1024
+        );
+        let too_many: Vec<FileInfo> = (0..=MAX_MISHARE_FILES)
+            .map(|i| FileInfo {
+                id: i.to_string(),
+                ..ok_file.clone()
+            })
+            .collect();
+        assert!(validate_manifest_limits(&too_many).is_err());
+        let huge = FileInfo {
+            size: MAX_MISHARE_SINGLE_FILE_BYTES + 1,
+            ..ok_file
+        };
+        assert!(validate_manifest_limits(&[huge]).is_err());
     }
 
     #[cfg(target_os = "windows")]

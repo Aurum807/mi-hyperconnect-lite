@@ -2775,7 +2775,7 @@ dependencies = [
 
 [[package]]
 name = "mi-core"
-version = "2.2.3"
+version = "2.3.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -2785,8 +2785,6 @@ dependencies = [
  "der",
  "directories",
  "ecdsa",
- "flate2",
- "futures-util",
  "hex",
  "hkdf",
  "if-addrs",
@@ -2811,11 +2809,12 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "x509-cert",
+ "zeroize",
 ]
 
 [[package]]
 name = "mi-hyperconnect"
-version = "2.2.3"
+version = "2.3.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -2843,7 +2842,7 @@ dependencies = [
 
 [[package]]
 name = "mi-proto"
-version = "2.2.3"
+version = "2.3.0"
 dependencies = [
  "aes-gcm",
  "anyhow",

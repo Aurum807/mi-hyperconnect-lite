@@ -1,6 +1,6 @@
 //! Commands sent to the physical actor.
 use super::super::device::physical_sync;
-use super::super::{Command, MediaCommand, SdkPlatform};
+use super::super::{Command, SdkPlatform};
 use super::logical::network_transport;
 use super::{PendingPhysical, PhysicalActor, UpgradeState};
 use crate::Result;
@@ -10,11 +10,7 @@ use crate::protocol::messages::{
 };
 use crate::transport::link::Link;
 use anyhow::{Context, ensure};
-use std::{
-    collections::VecDeque,
-    sync::atomic::Ordering,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 impl PhysicalActor {
     pub(super) async fn command(&mut self, command: Command) -> Result<()> {
@@ -144,7 +140,10 @@ impl PhysicalActor {
             query.len(),
         );
         if let Some(c) = self.connections.get_mut(&full) {
-            c.upgrade = UpgradeState::Client { query };
+            c.upgrade = UpgradeState::Client {
+                query,
+                deadline: Instant::now() + super::UPGRADE_CLIENT_DEADLINE,
+            };
         }
         self.phase(&format!(
             "opened Logical for link upgrade query full={full} carrier={} timeout_ms={}",
@@ -156,29 +155,41 @@ impl PhysicalActor {
 
     async fn cancel_link_upgrade(&mut self, full: u32) -> Result<()> {
         let primary_networking = full == self.network_full;
-        let result = if primary_networking {
+        // Call `fail_upgrade` first while the connection is still present so
+        // `keep_inbound_lan` can preserve an active inbound LAN carrier.
+        self.fail_upgrade(full, "link upgrade cancelled".into());
+        if primary_networking {
             if let Some(connection) = self.connections.get_mut(&full) {
                 connection.upgrade = UpgradeState::None;
             }
-            Ok(())
-        } else if let Some(connection) = self.connections.remove(&full) {
-            if let Some(channel) = &connection.channel {
-                channel.notify_closed("link upgrade cancelled".into());
-                let _ = channel.inner.commands.send(MediaCommand::Stop).await;
+            return Ok(());
+        }
+        let keep_inbound_lan = self
+            .connections
+            .get(&full)
+            .is_some_and(|c| !c.outgoing && c.physical == 0 && self.transport.is_active());
+        if keep_inbound_lan {
+            if let Some(connection) = self.connections.get_mut(&full) {
+                connection.upgrade = UpgradeState::None;
             }
+            self.fallback_quick_peer_port_to_lan(full).await;
+            return Ok(());
+        }
+        if let Some(mut connection) = self.connections.remove(&full) {
+            if let Some(channel) = connection.channel.take() {
+                channel.notify_closed("link upgrade cancelled".into());
+            }
+            connection.channel_generation = None;
+            connection.channel_ready = false;
+            connection.sdk_port = None;
             if self.physical_active(connection.physical) {
-                self.queue_on(
+                return self.queue_on(
                     connection.physical,
                     &close_frame(connection.local, connection.remote, full),
-                )
-            } else {
-                Ok(())
+                );
             }
-        } else {
-            Ok(())
-        };
-        self.fail_upgrade(full, "link upgrade cancelled".into());
-        result
+        }
+        Ok(())
     }
 
     async fn cancel_active_link_upgrade(&mut self) -> Result<()> {
@@ -247,7 +258,7 @@ impl PhysicalActor {
                 medium,
                 self.session.inner.options.wifi_capabilities.as_ref(),
             )
-            .encode(),
+            .try_encode()?,
         )?;
         let reply = reply.take().context("missing upgrade reply channel")?;
         self.session
@@ -286,13 +297,14 @@ impl PhysicalActor {
             return;
         }
         if service == crate::session::CAST_SERVICE
-            && let Some(channel) = self
-                .accepted
-                .get_mut(&service)
-                .and_then(VecDeque::pop_front)
+            && let Some(queue) = self.accepted.get_mut(&service)
         {
-            let _ = reply.send(Ok(channel));
-            return;
+            while let Some(channel) = queue.pop_front() {
+                if !channel.is_closed() {
+                    let _ = reply.send(Ok(channel));
+                    return;
+                }
+            }
         }
         if let Err(error) = self.start_logical(
             &service,
@@ -381,9 +393,8 @@ impl PhysicalActor {
                 .remove(crate::protocol::service::CLIPBOARD_LOCAL)
                 .unwrap_or_default()
             {
-                tokio::spawn(async move {
-                    let _ = channel.close().await;
-                });
+                channel.notify_closed("clipboard paused".into());
+                self.force_close_channel_by_id(channel.id(), "clipboard paused");
             }
         }
         self.phase(&format!(
@@ -407,21 +418,22 @@ impl PhysicalActor {
             if !force && !connection.closing {
                 connection.closing = true;
                 if let Some(channel) = &connection.channel {
-                    channel.inner.closed.store(true, Ordering::Release);
-                    let _ = channel.inner.commands.send(MediaCommand::Stop).await;
+                    channel.notify_closed("channel closing".into());
                 }
                 (
                     connection.physical,
                     close_frame(connection.local, connection.remote, connection.full),
                 )
             } else {
-                let Some(connection) = self.connections.remove(&full) else {
+                let Some(mut connection) = self.connections.remove(&full) else {
                     return Ok(());
                 };
-                if let Some(channel) = &connection.channel {
+                if let Some(channel) = connection.channel.take() {
                     channel.notify_closed("channel closed".into());
-                    let _ = channel.inner.commands.send(MediaCommand::Stop).await;
                 }
+                connection.channel_generation = None;
+                connection.channel_ready = false;
+                connection.sdk_port = None;
                 (
                     connection.physical,
                     close_frame(connection.local, connection.remote, connection.full),
@@ -442,12 +454,17 @@ impl PhysicalActor {
                 ));
             }
             if let Some(channel) = &connection.channel {
-                channel.inner.closed.store(true, Ordering::Release);
-                let _ = channel.inner.commands.send(MediaCommand::Stop).await;
+                channel.notify_closed("local close requested".into());
             }
         }
         for (physical, packet) in closing {
-            self.queue_on(physical, &packet)?;
+            if let Err(err) = self.queue_on(physical, &packet) {
+                tracing::debug!(
+                    target: "session",
+                    "[session] session={} failed to queue Logical close on physical={physical}: {err:#}",
+                    self.session.log_id()
+                );
+            }
         }
         self.session
             .lifecycle()

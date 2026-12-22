@@ -1,5 +1,5 @@
 //! Physical link lifecycle, link upgrade and close negotiation.
-use super::super::{MediaCommand, SessionEvent};
+use super::super::SessionEvent;
 use super::PhysicalActor;
 use crate::transport::link::ClosedLink;
 use crate::{
@@ -30,6 +30,7 @@ impl PhysicalActor {
             if let Some(upgrade) = &self.upgrade {
                 let full = upgrade.full;
                 self.fail_upgrade(full, format!("P2P Physical send failed: {error}"));
+                self.fallback_quick_peer_port_to_lan(full).await;
             } else if self.transport.is_active() {
                 tracing::warn!(
                     target: "session",
@@ -46,6 +47,15 @@ impl PhysicalActor {
         Ok(())
     }
     pub(super) fn queue_on(&mut self, physical: u8, message: &[u8]) -> Result<()> {
+        let clamp_count = crate::protocol::wire::mesh_clamp_count();
+        if clamp_count != self.last_mesh_clamp_count {
+            self.last_mesh_clamp_count = clamp_count;
+            tracing::warn!(
+                target: "session",
+                "[session] session={} wire::mesh clamped an oversized frame (total={clamp_count})",
+                self.session.log_id()
+            );
+        }
         if physical == 0 {
             self.transport.queue(message)
         } else {
@@ -53,6 +63,41 @@ impl PhysicalActor {
                 .as_mut()
                 .context("P2P Physical is not connected")?
                 .queue(message)
+        }
+    }
+    pub(super) fn force_close_channel_by_id(&mut self, id: u32, reason: &str) {
+        let Some(full) = self.connections.iter().find_map(|(full, c)| {
+            (c.sdk_id == id || c.channel.as_ref().is_some_and(|ch| ch.id() == id)).then_some(*full)
+        }) else {
+            return;
+        };
+        let Some(mut connection) = self.connections.remove(&full) else {
+            return;
+        };
+        if self.network_full == full {
+            self.reelect_network_full();
+        }
+        if let Some(reply) = connection.reply.take() {
+            let _ = reply.send(Err(anyhow::anyhow!(reason.to_owned())));
+        }
+        if let Some(channel) = connection.channel.take() {
+            channel.notify_closed(reason.to_owned());
+        }
+        connection.channel_generation = None;
+        connection.channel_ready = false;
+        connection.sdk_port = None;
+        if connection.remote != 0 && self.physical_active(connection.physical) {
+            let close = LogicalFrame {
+                local: connection.local,
+                remote: connection.remote,
+                full,
+                encrypted: false,
+                body: LogicalBody::Close(LogicalClose {
+                    reason: Some(15001),
+                }),
+            }
+            .encode();
+            let _ = self.queue_on(connection.physical, &close);
         }
     }
     pub(super) fn physical_active(&self, physical: u8) -> bool {
@@ -80,6 +125,7 @@ impl PhysicalActor {
             );
         }
         self.physical_ready = false;
+        self.error_tracker.reset(0);
         let kind = self
             .secondary
             .as_ref()
@@ -107,7 +153,6 @@ impl PhysicalActor {
             }
             if let Some(channel) = &connection.channel {
                 channel.notify_closed(reason.clone());
-                let _ = channel.inner.commands.send(MediaCommand::Stop).await;
             }
         }
         for channels in self.accepted.values_mut() {
@@ -146,6 +191,7 @@ impl PhysicalActor {
             .unwrap_or(crate::session::LinkKind::Direct);
         self.secondary_ready = false;
         self.secondary_route = None;
+        self.error_tracker.reset(1);
         if let Some(secondary) = self.secondary.take() {
             let _ = secondary.flush().await;
             let _ = secondary.close().await;
@@ -168,7 +214,6 @@ impl PhysicalActor {
             }
             if let Some(channel) = &connection.channel {
                 channel.notify_closed(reason.to_owned());
-                let _ = channel.inner.commands.send(MediaCommand::Stop).await;
             }
         }
         for channels in self.accepted.values_mut() {
@@ -215,10 +260,16 @@ impl PhysicalActor {
                 let lan_kcp = a.config.as_ref().and_then(|c| c.lan_kcp.as_ref());
                 tracing::info!(
                     target: "session",
-                    "[session] LinkUpgrade ServerAvailable full={full} type={kind} medium={med:?} ssid={:?} ch={:?} has_pw={} client_ip={:?} server_mac={:?} kcp={:?} lan_kcp={:?}",
-                    wifi.and_then(|w| w.ssid.as_deref()),
+                    "[session] LinkUpgrade ServerAvailable full={full} type={kind} medium={med:?} ch={:?} has_pw={} has_wifi={} has_lan_kcp={}",
                     wifi.and_then(|w| w.channel),
                     wifi.and_then(|w| w.password.as_deref()).is_some_and(|p| !p.is_empty()),
+                    wifi.is_some(),
+                    lan_kcp.is_some(),
+                );
+                tracing::debug!(
+                    target: "session",
+                    "[session] LinkUpgrade ServerAvailable details full={full} ssid={:?} client_ip={:?} server_mac={:?} kcp={:?} lan_kcp={:?}",
+                    wifi.and_then(|w| w.ssid.as_deref()),
                     wifi.and_then(|w| w.client_ip.as_deref()),
                     wifi.and_then(|w| w.server_mac.as_deref()),
                     wifi.and_then(|w| w.kcp.as_ref()).map(|k| (k.ip.as_deref(), k.port)),
@@ -275,12 +326,16 @@ impl PhysicalActor {
                 connection.upgrade = super::UpgradeState::None;
             }
             let primary_networking = full == self.network_full;
-            if !primary_networking && let Some(connection) = self.connections.remove(&full) {
+            let keep_inbound_lan = self
+                .connections
+                .get(&full)
+                .is_some_and(|c| !c.outgoing && c.physical == 0 && self.transport.is_active());
+            if !primary_networking
+                && !keep_inbound_lan
+                && let Some(connection) = self.connections.remove(&full)
+            {
                 if let Some(channel) = connection.channel {
                     channel.notify_closed(reason);
-                    tokio::spawn(async move {
-                        let _ = channel.inner.commands.send(MediaCommand::Stop).await;
-                    });
                 }
                 let close = LogicalFrame {
                     local: connection.local,

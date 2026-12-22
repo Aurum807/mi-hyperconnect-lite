@@ -534,18 +534,26 @@ impl Session {
     pub async fn close(&self) -> Result<()> {
         let _closing = self.inner.close.lock().await;
         let (reply, wait) = oneshot::channel();
-        let result = if self
-            .inner
-            .commands
-            .send(Command::Close(reply))
-            .await
-            .is_err()
-        {
-            Ok(())
-        } else {
+        let result = match tokio::time::timeout(Duration::from_secs(3), async {
+            if self
+                .inner
+                .commands
+                .send(Command::Close(reply))
+                .await
+                .is_err()
+            {
+                return Ok(());
+            }
             wait.await
                 .context("session close acknowledgement interrupted")
                 .and_then(|result| result)
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(anyhow::anyhow!(
+                "timed out waiting for session close acknowledgement"
+            )),
         };
         let link = crate::common::lock_or_recover(&self.inner.p2p_link, "session.p2p_link").take();
         let released = if let Some(link) = link {

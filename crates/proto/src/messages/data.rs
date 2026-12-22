@@ -28,6 +28,27 @@ pub struct DataFrame {
 }
 
 impl DataFrame {
+    pub fn try_encode(&self) -> Result<Vec<u8>> {
+        let header_len = if self.kind == DataKind::Sdk { 2 } else { 1 };
+        let body_len = self
+            .payload
+            .len()
+            .checked_add(header_len)
+            .ok_or_else(|| anyhow::anyhow!("data frame size overflow"))?;
+        ensure!(
+            body_len.saturating_add(4) <= usize::from(u16::MAX),
+            "data frame exceeds 16-bit mesh limit ({} bytes)",
+            self.payload.len()
+        );
+        let mut body = Vec::with_capacity(body_len);
+        body.push(self.slot);
+        if self.kind == DataKind::Sdk {
+            body.push(u8::from(self.encrypted));
+        }
+        body.extend_from_slice(&self.payload);
+        wire::try_mesh(self.kind.mesh_kind(), &body)
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut body = vec![self.slot];
         if self.kind == DataKind::Sdk {

@@ -13,6 +13,32 @@ use std::{
 };
 
 static P2P_ACTIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(target_os = "windows")]
+static JOIN_IN_PROGRESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(any(target_os = "windows", test))]
+const P2P_SETTLE_GRACE: Duration = Duration::from_secs(9);
+
+/// Decides whether the post-join P2P watcher should exit, clean up the temporary WLAN profile,
+/// and release `JOIN_IN_PROGRESS`. Waits up to `grace` when `Direct` has not been observed yet
+/// so a phone cancelling before the watcher's first poll still triggers cleanup instead of leaking.
+#[cfg(any(target_os = "windows", test))]
+fn should_exit_p2p_watch(
+    is_closed: bool,
+    current_kind: Option<crate::session::LinkKind>,
+    observed_direct: &mut bool,
+    elapsed: Duration,
+    grace: Duration,
+) -> bool {
+    if is_closed {
+        return true;
+    }
+    if current_kind == Some(crate::session::LinkKind::Direct) {
+        *observed_direct = true;
+        return false;
+    }
+    *observed_direct || elapsed >= grace
+}
 
 /// Returns `true` while an inbound P2P SoftAP join, active direct transfer, or
 /// WLAN profile restore is in progress so network-change handlers do not tear down sessions.
@@ -84,17 +110,80 @@ mod imp {
         iface: String,
         #[serde(default)]
         owner_pid: u32,
+        #[serde(default)]
+        owner_start_time: u64,
     }
 
     pub(super) fn should_skip_restore_cleanup(
         owner_pid: Option<u32>,
+        owner_start_time: Option<u64>,
         self_pid: u32,
-        is_alive: impl Fn(u32) -> bool,
+        is_alive: impl Fn(u32, Option<u64>) -> bool,
     ) -> bool {
-        matches!(owner_pid, Some(pid) if pid != 0 && pid != self_pid && is_alive(pid))
+        matches!(
+            owner_pid,
+            Some(pid) if pid != 0 && pid != self_pid && is_alive(pid, owner_start_time)
+        )
     }
 
-    pub(super) fn is_process_alive(pid: u32) -> bool {
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    impl FileTime {
+        fn as_u64(self) -> u64 {
+            (u64::from(self.high) << 32) | u64::from(self.low)
+        }
+    }
+
+    fn query_handle_creation_time(handle: isize) -> Option<u64> {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetProcessTimes(
+                process: isize,
+                creation_time: *mut FileTime,
+                exit_time: *mut FileTime,
+                kernel_time: *mut FileTime,
+                user_time: *mut FileTime,
+            ) -> i32;
+        }
+        let mut creation = FileTime::default();
+        let mut exit = FileTime::default();
+        let mut kernel = FileTime::default();
+        let mut user = FileTime::default();
+        // SAFETY: `handle` is an open process handle and all out-pointers are valid stack locals.
+        let ok =
+            unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) };
+        (ok != 0).then_some(creation.as_u64())
+    }
+
+    pub(super) fn process_creation_time(pid: u32) -> Option<u64> {
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> isize;
+            fn CloseHandle(h_object: isize) -> i32;
+        }
+        if pid == 0 {
+            return None;
+        }
+        // SAFETY: `OpenProcess` takes plain scalars; any returned handle is closed below.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle == 0 {
+            return None;
+        }
+        let created = query_handle_creation_time(handle);
+        // SAFETY: `handle` was acquired above and is closed once.
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        created
+    }
+
+    pub(super) fn is_process_alive(pid: u32, expected_start_time: Option<u64>) -> bool {
         const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
         const STILL_ACTIVE: u32 = 259;
         const ERROR_ACCESS_DENIED: u32 = 5;
@@ -120,11 +209,22 @@ mod imp {
         let mut exit_code: u32 = 0;
         // SAFETY: `handle` is open and `exit_code` points to valid writable stack storage.
         let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+        let actual_start = query_handle_creation_time(handle);
         // SAFETY: `handle` was acquired above and is closed once.
         unsafe {
             let _ = CloseHandle(handle);
         }
-        ok != 0 && exit_code == STILL_ACTIVE
+        if ok == 0 || exit_code != STILL_ACTIVE {
+            return false;
+        }
+        // Reject reused PIDs when the saved creation timestamp does not match the live process.
+        if let (Some(expected), Some(actual)) = (expected_start_time, actual_start)
+            && expected != 0
+            && actual != expected
+        {
+            return false;
+        }
+        true
     }
 
     fn restore_state_path() -> PathBuf {
@@ -477,21 +577,112 @@ mod imp {
         assert_eq!(core::mem::size_of::<WlanConnectionParameters>(), 40);
     }
 
-    fn hidden_cmd(program: &str) -> Command {
+    fn system32_exe(name: &str) -> PathBuf {
+        let root = std::env::var_os("SystemRoot")
+            .or_else(|| std::env::var_os("WINDIR"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        root.join("System32").join(name)
+    }
+
+    fn hidden_cmd(program: &std::path::Path) -> Command {
         let mut cmd = Command::new(program);
         cmd.creation_flags(CREATE_NO_WINDOW);
         cmd
     }
 
+    const MAX_SUBPROCESS_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+
+    fn spawn_pipe_reader(
+        mut pipe: impl std::io::Read + Send + 'static,
+    ) -> std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut retained = Vec::new();
+            let mut scratch = [0u8; 8192];
+            let res = loop {
+                match std::io::Read::read(&mut pipe, &mut scratch) {
+                    Ok(0) => break Ok(retained),
+                    Ok(n) => {
+                        let room = MAX_SUBPROCESS_OUTPUT_BYTES.saturating_sub(retained.len());
+                        if room > 0 {
+                            retained.extend_from_slice(&scratch[..n.min(room)]);
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(err) => break Err(err),
+                }
+            };
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
+    fn output_with_timeout(
+        mut cmd: Command,
+        timeout: Duration,
+    ) -> std::io::Result<std::process::Output> {
+        cmd.stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .stdin(std::process::Stdio::null());
+        let mut child = cmd.spawn()?;
+        let stdout_rx = child.stdout.take().map(spawn_pipe_reader);
+        let stderr_rx = child.stderr.take().map(spawn_pipe_reader);
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait()? {
+                Some(status) => break status,
+                None if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "subprocess timed out",
+                    ));
+                }
+                None => std::thread::sleep(Duration::from_millis(25)),
+            }
+        };
+        let collect = |rx: Option<std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>>,
+                       label: &str|
+         -> std::io::Result<Vec<u8>> {
+            let Some(rx) = rx else {
+                return Ok(Vec::new());
+            };
+            match rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(res) => res,
+                Err(_) => Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("timed out draining subprocess {label}"),
+                )),
+            }
+        };
+        let stdout = collect(stdout_rx, "stdout")?;
+        let stderr = collect(stderr_rx, "stderr")?;
+        Ok(std::process::Output {
+            status,
+            stdout,
+            stderr,
+        })
+    }
+
     fn run_netsh(args: &[&str]) -> std::io::Result<std::process::Output> {
-        hidden_cmd("netsh").args(args).output()
+        let mut cmd = hidden_cmd(&system32_exe("netsh.exe"));
+        cmd.args(args);
+        output_with_timeout(cmd, Duration::from_secs(10))
     }
 
     fn read_interfaces_utf8() -> Option<String> {
-        let out = hidden_cmd("cmd")
-            .args(["/c", "chcp 65001 >nul && netsh wlan show interfaces"])
-            .output()
-            .ok()?;
+        let netsh = system32_exe("netsh.exe");
+        let netsh_str = netsh.to_str()?;
+        if netsh_str.contains(['"', '\r', '\n', '%']) {
+            return None;
+        }
+        let mut cmd = hidden_cmd(&system32_exe("cmd.exe"));
+        cmd.raw_arg(format!(
+            "/d /s /c \"chcp 65001 >nul && \"{netsh_str}\" wlan show interfaces\""
+        ));
+        let out = output_with_timeout(cmd, Duration::from_secs(8)).ok()?;
         Some(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
@@ -637,6 +828,7 @@ mod imp {
             .and_then(|bytes| serde_json::from_slice::<P2pRestoreState>(&bytes).ok());
         if should_skip_restore_cleanup(
             restore.as_ref().map(|r| r.owner_pid),
+            restore.as_ref().map(|r| r.owner_start_time),
             std::process::id(),
             is_process_alive,
         ) {
@@ -769,28 +961,104 @@ mod imp {
         }
     }
 
-    fn find_p2p_local_ip(kcp_ip: Ipv4Addr, client_ip: Option<Ipv4Addr>) -> Option<Ipv4Addr> {
+    fn is_virtual_p2p_adapter_name(name: &str) -> bool {
+        let lower = name.to_ascii_lowercase();
+        lower.contains("wi-fi direct")
+            || lower.contains("wifi direct")
+            || lower
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|tok| matches!(tok, "p2p" | "wfd"))
+    }
+
+    fn is_non_p2p_adapter_name(name: &str) -> bool {
+        let lower = name.to_ascii_lowercase();
+        lower.contains("ethernet")
+            || lower.contains("vethernet")
+            || lower.contains("docker")
+            || lower.contains("vmware")
+            || lower.contains("virtualbox")
+            || lower.contains("wintun")
+            || lower.contains("tailscale")
+            || lower.contains("wireguard")
+            || lower.contains("tun")
+            || lower.contains("tap")
+            || lower.contains("vpn")
+    }
+
+    fn find_p2p_local_ip(
+        iface: &str,
+        kcp_ip: Ipv4Addr,
+        client_ip: Option<Ipv4Addr>,
+    ) -> Option<Ipv4Addr> {
         let ifaces = if_addrs::get_if_addrs().ok()?;
-        let prefix = kcp_ip.octets();
+        let is_p2p_subnet = kcp_ip.octets()[..3] == [192, 168, 49];
         if let Some(exact) = client_ip {
-            for i in &ifaces {
-                if let std::net::IpAddr::V4(v4) = i.ip()
-                    && v4 == exact
-                {
-                    return Some(v4);
+            let exact_is_p2p_subnet = exact.octets()[..3] == [192, 168, 49];
+            if exact_is_p2p_subnet {
+                for i in &ifaces {
+                    if let std::net::IpAddr::V4(v4) = i.ip()
+                        && v4 == exact
+                        && !v4.is_loopback()
+                        && !v4.is_unspecified()
+                        && !is_non_p2p_adapter_name(&i.name)
+                    {
+                        return Some(v4);
+                    }
+                }
+            } else if exact.octets()[..3] == kcp_ip.octets()[..3] {
+                // Outside 192.168.49.0/24, only accept `exact` on the joined Wi-Fi interface or a
+                // Wi-Fi Direct virtual adapter so crafted offers cannot match wired Ethernet/VPN.
+                for i in &ifaces {
+                    if let std::net::IpAddr::V4(v4) = i.ip()
+                        && v4 == exact
+                        && !v4.is_loopback()
+                        && !v4.is_unspecified()
+                        && (i.name.eq_ignore_ascii_case(iface)
+                            || is_virtual_p2p_adapter_name(&i.name))
+                        && !is_non_p2p_adapter_name(&i.name)
+                    {
+                        return Some(v4);
+                    }
                 }
             }
         }
+        // Only fall back to subnet matching inside the standard Wi-Fi Direct SoftAP /24
+        // so a forged offer cannot trick us into treating an existing LAN adapter as joined.
+        if !is_p2p_subnet {
+            return None;
+        }
+        let prefix = kcp_ip.octets();
         for i in &ifaces {
             if let std::net::IpAddr::V4(v4) = i.ip()
                 && !v4.is_loopback()
                 && !v4.is_unspecified()
+                && !is_non_p2p_adapter_name(&i.name)
                 && v4.octets()[..3] == prefix[..3]
             {
                 return Some(v4);
             }
         }
         None
+    }
+
+    fn validate_p2p_offer(offer: &UpgradeOffer) -> Result<()> {
+        ensure!(
+            !offer.wifi.ssid.is_empty()
+                && offer.wifi.ssid.len() <= 32
+                && !offer.wifi.ssid.chars().any(char::is_control),
+            "invalid P2P offer SSID"
+        );
+        ensure!(!offer.wifi.password.is_empty(), "empty P2P passphrase");
+        ensure!(
+            offer.wifi.kcp_port != 0
+                && !offer.wifi.kcp_ip.is_unspecified()
+                && !offer.wifi.kcp_ip.is_loopback()
+                && !offer.wifi.kcp_ip.is_multicast(),
+            "invalid P2P KCP endpoint {}:{}",
+            offer.wifi.kcp_ip,
+            offer.wifi.kcp_port
+        );
+        Ok(())
     }
 
     fn join_softap_blocking(
@@ -820,6 +1088,7 @@ mod imp {
                 prev_profile_name: prev_ssid.clone(),
                 iface: iface.to_string(),
                 owner_pid: std::process::id(),
+                owner_start_time: process_creation_time(std::process::id()).unwrap_or(0),
             });
             match wlan.set_profile(&xml) {
                 Ok(()) => {
@@ -831,8 +1100,11 @@ mod imp {
                     };
                     let mut connected_issued = false;
                     let mut last_connect_try = Instant::now() - Duration::from_secs(5);
+                    let is_standard_p2p = kcp_ip.octets()[..3] == [192, 168, 49];
                     while Instant::now() < deadline {
-                        if let Some(local_ip) = find_p2p_local_ip(kcp_ip, client_ip) {
+                        if (is_standard_p2p || connected_issued)
+                            && let Some(local_ip) = find_p2p_local_ip(iface, kcp_ip, client_ip)
+                        {
                             tracing::info!(
                                 "[p2p] joined phone GO subnet via wlanapi interface={iface} local_ip={local_ip} peer_kcp={kcp_ip}"
                             );
@@ -905,6 +1177,7 @@ mod imp {
             prev_profile_name: prev_ssid.clone(),
             iface: iface.to_string(),
             owner_pid: std::process::id(),
+            owner_start_time: process_creation_time(std::process::id()).unwrap_or(0),
         });
 
         let mut guard = P2pProfileGuard {
@@ -916,8 +1189,11 @@ mod imp {
 
         let mut connected_issued = false;
         let mut last_connect_try = Instant::now() - Duration::from_secs(5);
+        let is_standard_p2p = kcp_ip.octets()[..3] == [192, 168, 49];
         while Instant::now() < deadline {
-            if let Some(local_ip) = find_p2p_local_ip(kcp_ip, client_ip) {
+            if (is_standard_p2p || connected_issued)
+                && let Some(local_ip) = find_p2p_local_ip(iface, kcp_ip, client_ip)
+            {
                 tracing::info!(
                     "[p2p] joined phone GO subnet on interface={iface} local_ip={local_ip} peer_kcp={kcp_ip}"
                 );
@@ -960,6 +1236,30 @@ mod imp {
         if !offer.medium.is_p2p() {
             return Ok(());
         }
+        validate_p2p_offer(&offer)?;
+        if super::JOIN_IN_PROGRESS
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_err()
+        {
+            bail!("another P2P SoftAP join is already in progress");
+        }
+        struct JoinSlotGuard;
+        impl Drop for JoinSlotGuard {
+            fn drop(&mut self) {
+                super::JOIN_IN_PROGRESS.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        struct P2pJoinLease {
+            guard: P2pProfileGuard,
+            _busy: super::P2pBusyGuard,
+            _slot: JoinSlotGuard,
+        }
+        let join_slot = JoinSlotGuard;
         let busy_guard = super::P2pBusyGuard::enter();
         let deadline = Instant::now() + timeout;
         let ssid = offer.wifi.ssid.clone();
@@ -970,12 +1270,25 @@ mod imp {
         let server_id = offer.server_id.clone();
 
         tracing::info!(
-            "[p2p] joining phone GO ssid={ssid} ch={} kcp={kcp_ip}:{kcp_port} via interface={iface}",
+            "[p2p] joining phone GO ch={} via interface={iface}",
             offer.wifi.channel
         );
+        tracing::debug!("[p2p] joining phone GO details ssid={ssid} kcp={kcp_ip}:{kcp_port}");
 
-        let (local_ip, mut guard) = tokio::task::spawn_blocking(move || {
-            join_softap_blocking(&iface, &ssid, &password, kcp_ip, client_ip, deadline)
+        // Move `busy_guard` and `join_slot` into the blocking task so cancelling `handle_offer`
+        // cannot release `JOIN_IN_PROGRESS` while `join_softap_blocking` is still executing.
+        let (local_ip, mut lease) = tokio::task::spawn_blocking(move || {
+            let res = join_softap_blocking(&iface, &ssid, &password, kcp_ip, client_ip, deadline);
+            res.map(|(ip, guard)| {
+                (
+                    ip,
+                    P2pJoinLease {
+                        guard,
+                        _busy: busy_guard,
+                        _slot: join_slot,
+                    },
+                )
+            })
         })
         .await
         .context("P2P join worker panicked")??;
@@ -983,7 +1296,11 @@ mod imp {
         let socket = match net_bypass::bind_udp_to_local(local_ip).await {
             Ok(sock) => Arc::new(sock),
             Err(e) => {
-                guard.cleanup();
+                let _ = tokio::task::spawn_blocking(move || {
+                    lease.guard.cleanup();
+                    drop(lease);
+                })
+                .await;
                 return Err(anyhow::Error::from(e).context("bind secondary P2P UDP socket"));
             }
         };
@@ -1016,39 +1333,53 @@ mod imp {
             .await
         {
             let _ = session.cancel_link_upgrade(full).await;
-            guard.cleanup();
+            let _ = tokio::task::spawn_blocking(move || {
+                lease.guard.cleanup();
+                drop(lease);
+            })
+            .await;
             return Err(e.context("attach secondary P2P physical link"));
         }
 
         tracing::info!(
-            "[p2p] session={} secondary P2P link active: {local_ip} -> {kcp_ip}:{kcp_port}",
+            "[p2p] session={} secondary P2P link active",
+            session.log_id()
+        );
+        tracing::debug!(
+            "[p2p] session={} secondary P2P link endpoints: {local_ip} -> {kcp_ip}:{kcp_port}",
             session.log_id()
         );
 
         // Keep temporary WLAN association alive while secondary Direct link is active;
-        // clean up and restore previous Wi-Fi once the phone tears down P2P or session closes.
+        // clean up and restore previous Wi-Fi once the phone tears down P2P, session closes,
+        // or the settling grace expires without ever observing `LinkKind::Direct`.
         let sess_watch = session.clone();
         let mut events = session.events();
         tokio::spawn(async move {
-            let mut saw_direct = sess_watch.link_kind() == Some(LinkKind::Direct);
+            let watch_started = Instant::now();
+            let mut observed_direct = sess_watch.link_kind() == Some(LinkKind::Direct);
             loop {
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(2)) => {
-                        if sess_watch.is_closed() {
-                            break;
-                        }
-                        let kind = sess_watch.link_kind();
-                        if kind == Some(LinkKind::Direct) {
-                            saw_direct = true;
-                        } else if saw_direct {
+                        if super::should_exit_p2p_watch(
+                            sess_watch.is_closed(),
+                            sess_watch.link_kind(),
+                            &mut observed_direct,
+                            watch_started.elapsed(),
+                            super::P2P_SETTLE_GRACE,
+                        ) {
                             break;
                         }
                     }
                     ev = events.recv() => match ev {
                         Ok(SessionEvent::State(SessionState::Active { kind })) => {
-                            if kind == LinkKind::Direct {
-                                saw_direct = true;
-                            } else if saw_direct {
+                            if super::should_exit_p2p_watch(
+                                false,
+                                Some(kind),
+                                &mut observed_direct,
+                                watch_started.elapsed(),
+                                super::P2P_SETTLE_GRACE,
+                            ) {
                                 break;
                             }
                         }
@@ -1059,8 +1390,11 @@ mod imp {
                     }
                 }
             }
-            let _ = tokio::task::spawn_blocking(move || guard.cleanup()).await;
-            drop(busy_guard);
+            let _ = tokio::task::spawn_blocking(move || {
+                lease.guard.cleanup();
+                drop(lease);
+            })
+            .await;
         });
 
         Ok(())
@@ -1142,6 +1476,62 @@ pub use imp::{cleanup_stale_p2p_state, detect_windows_wlan, spawn_inbound_p2p_ha
 /// Helper for tests and diagnostics.
 pub const DEFAULT_P2P_JOIN_TIMEOUT: Duration = Duration::from_secs(14);
 
+#[cfg(test)]
+mod watch_tests {
+    use super::*;
+    use crate::session::LinkKind;
+
+    #[test]
+    fn p2p_watch_grace_exits_on_cancel_before_first_poll_and_after_direct_drop() {
+        let mut observed = false;
+        // Within settling grace before Direct is observed: keep waiting.
+        assert!(!should_exit_p2p_watch(
+            false,
+            Some(LinkKind::Lan),
+            &mut observed,
+            Duration::from_secs(1),
+            P2P_SETTLE_GRACE,
+        ));
+        assert!(!observed);
+
+        // Phone cancelled before watcher ever saw Direct: exit once grace elapses.
+        assert!(should_exit_p2p_watch(
+            false,
+            Some(LinkKind::Lan),
+            &mut observed,
+            P2P_SETTLE_GRACE,
+            P2P_SETTLE_GRACE,
+        ));
+
+        // Direct observed: stay alive while Direct, exit immediately once reverted to Lan.
+        assert!(!should_exit_p2p_watch(
+            false,
+            Some(LinkKind::Direct),
+            &mut observed,
+            Duration::from_secs(1),
+            P2P_SETTLE_GRACE,
+        ));
+        assert!(observed);
+        assert!(should_exit_p2p_watch(
+            false,
+            Some(LinkKind::Lan),
+            &mut observed,
+            Duration::from_secs(2),
+            P2P_SETTLE_GRACE,
+        ));
+
+        // Closed session always exits immediately.
+        let mut fresh = false;
+        assert!(should_exit_p2p_watch(
+            true,
+            Some(LinkKind::Direct),
+            &mut fresh,
+            Duration::ZERO,
+            P2P_SETTLE_GRACE,
+        ));
+    }
+}
+
 #[cfg(all(test, target_os = "windows"))]
 mod tests {
     use super::imp::parse_wlan_interfaces;
@@ -1196,29 +1586,45 @@ There is 1 interface on the system:
     }
 
     #[test]
-    fn skip_restore_cleanup_respects_live_owner_pid() {
+    fn skip_restore_cleanup_respects_live_owner_pid_and_start_time() {
         let me = std::process::id();
-        assert!(!super::imp::should_skip_restore_cleanup(None, me, |_| true));
+        let my_start = super::imp::process_creation_time(me);
+        assert!(my_start.is_some_and(|t| t != 0));
+        assert!(!super::imp::should_skip_restore_cleanup(
+            None,
+            None,
+            me,
+            |_, _| true
+        ));
         assert!(!super::imp::should_skip_restore_cleanup(
             Some(0),
+            Some(1),
             me,
-            |_| true
+            |_, _| true
         ));
         assert!(!super::imp::should_skip_restore_cleanup(
             Some(me),
+            my_start,
             me,
-            |_| true
+            |_, _| true
         ));
         assert!(super::imp::should_skip_restore_cleanup(
             Some(me + 1),
+            Some(123),
             me,
-            |_| true
+            |_, _| true
         ));
         assert!(!super::imp::should_skip_restore_cleanup(
             Some(me + 1),
+            Some(123),
             me,
-            |_| false
+            |_, _| false
         ));
-        assert!(super::imp::is_process_alive(me));
+        assert!(super::imp::is_process_alive(me, my_start));
+        // Mismatched creation time simulates PID reuse by another process.
+        assert!(!super::imp::is_process_alive(
+            me,
+            my_start.map(|t| t.saturating_add(1))
+        ));
     }
 }

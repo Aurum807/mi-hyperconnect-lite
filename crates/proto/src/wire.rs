@@ -1,6 +1,14 @@
 //! Frozen `prost`-generated protobuf wire types and Lyra mesh framing.
 use crate::Result;
 use anyhow::ensure;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static MESH_CLAMP_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Number of times `wire::mesh` had to clamp an oversized payload in release builds.
+pub fn mesh_clamp_count() -> u64 {
+    MESH_CLAMP_COUNT.load(Ordering::Relaxed)
+}
 
 pub mod lyra {
     include!(concat!(env!("OUT_DIR"), "/hyperclix.proto.lyra.rs"));
@@ -18,12 +26,49 @@ pub mod features {
     include!(concat!(env!("OUT_DIR"), "/hyperclix.proto.features.rs"));
 }
 
-pub fn mesh(kind: u8, data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len() + 4);
+pub fn try_mesh(kind: u8, data: &[u8]) -> Result<Vec<u8>> {
+    let total = data
+        .len()
+        .checked_add(4)
+        .ok_or_else(|| anyhow::anyhow!("mesh payload size overflow"))?;
+    ensure!(
+        total <= usize::from(u16::MAX),
+        "mesh payload exceeds 16-bit frame limit ({} bytes)",
+        data.len()
+    );
+    let mut out = Vec::with_capacity(total);
     out.push((kind << 3) | 1);
     out.push(4);
-    out.extend_from_slice(&((data.len() + 4) as u16).to_be_bytes());
+    out.extend_from_slice(&(total as u16).to_be_bytes());
     out.extend_from_slice(data);
+    Ok(out)
+}
+
+pub fn mesh(kind: u8, data: &[u8]) -> Vec<u8> {
+    let total = data.len().saturating_add(4);
+    debug_assert!(
+        total <= usize::from(u16::MAX),
+        "mesh payload exceeds u16::MAX"
+    );
+    if total > usize::from(u16::MAX) {
+        let count = MESH_CLAMP_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+        // `mi-proto` has no `tracing` dependency; `PhysicalActor::queue_on` also mirrors
+        // `mesh_clamp_count()` deltas to `tracing::warn!` for daemon logs.
+        if count == 1 || count.is_multiple_of(100) {
+            eprintln!(
+                "[mi-proto] warning: wire::mesh clamped oversized kind={kind} payload ({} bytes > {}, count={count})",
+                data.len(),
+                usize::from(u16::MAX) - 4
+            );
+        }
+    }
+    let clamped_len = total.min(usize::from(u16::MAX));
+    let body_len = clamped_len - 4;
+    let mut out = Vec::with_capacity(clamped_len);
+    out.push((kind << 3) | 1);
+    out.push(4);
+    out.extend_from_slice(&(clamped_len as u16).to_be_bytes());
+    out.extend_from_slice(&data[..body_len]);
     out
 }
 

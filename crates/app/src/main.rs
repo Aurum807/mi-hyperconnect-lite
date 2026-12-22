@@ -58,10 +58,18 @@ fn main() -> Result<()> {
     win32_window::enable_dpi_awareness();
     let cli = Cli::parse();
     // Attach parent console ONLY for CLI commands in Windows Release builds (fixes AUDIT 3.3).
-    if cli.status || !cli.send.is_empty() {
+    let is_cli = cli.status || !cli.send.is_empty();
+    if is_cli {
         win32_window::attach_parent_console();
     }
-    mi_core::common::logging::init_logging("info");
+    let log_role = if is_cli {
+        "cli"
+    } else if cli.daemon {
+        "daemon"
+    } else {
+        "ui"
+    };
+    mi_core::common::logging::init_logging_for(log_role, "info");
     let config = AppConfig::load();
 
     if cli.status {
@@ -287,11 +295,15 @@ fn run_daemon_host(config: AppConfig) {
         std::sync::mpsc::channel::<(bool, mi_core::config::TrayOpenMode)>();
     let (ipc_bcast_tx, _) = tokio::sync::broadcast::channel::<DaemonEvent>(128);
     let snapshot = Arc::new(std::sync::Mutex::new(ipc::DaemonSnapshot::default()));
+    let shutdown_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     let bcast_ev = ipc_bcast_tx.clone();
     let snap_ev = snapshot.clone();
     let popup_ev = popup_tx.clone();
+    let popup_confirm = popup_tx.clone();
     let tray_state_ev = tray_state_tx.clone();
+
+    let confirm_fn = popup_win32::make_confirm_offer_fn(popup_confirm);
 
     // `run_startup_cleanup = true` is safe only because `acquire_daemon()` succeeded above.
     let handle = daemon::spawn_daemon_with_sink(
@@ -330,16 +342,18 @@ fn run_daemon_host(config: AppConfig) {
             }
         },
         None,
+        Some(confirm_fn),
     );
 
-    // Intercept UpdateConfig dynamically to toggle tray visibility when changed via IPC.
+    // Intercept UpdateConfig (for live tray updates) and Shutdown (to exit tray + IPC cleanly).
     let (proxy_cmd_tx, mut proxy_cmd_rx) = tokio::sync::mpsc::channel::<DaemonCommand>(64);
     let inner_tx = handle.tx.clone();
     let ipc_server_tx = proxy_cmd_tx.clone();
     let ipc_bcast_srv = ipc_bcast_tx.clone();
     let snap_srv = snapshot.clone();
+    let shutdown_flag_ipc = shutdown_flag.clone();
 
-    std::thread::Builder::new()
+    let ipc_host = std::thread::Builder::new()
         .name("daemon-ipc-host".into())
         .spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -347,13 +361,21 @@ fn run_daemon_host(config: AppConfig) {
                 .build()
                 .expect("ipc runtime");
             rt.block_on(async move {
+                let (ipc_stop_tx, ipc_stop_rx) = tokio::sync::watch::channel(false);
                 let fwd = tokio::spawn(async move {
                     while let Some(cmd) = proxy_cmd_rx.recv().await {
+                        let is_shutdown = matches!(cmd, DaemonCommand::Shutdown);
                         if let DaemonCommand::UpdateConfig(ref c) = cmd {
                             let _ = tray_state_ev.send((c.show_tray_icon, c.tray_open_mode));
                             tray::wake_daemon_tray_loop();
                         }
                         let _ = inner_tx.send(cmd).await;
+                        if is_shutdown {
+                            shutdown_flag_ipc.store(true, std::sync::atomic::Ordering::Release);
+                            let _ = ipc_stop_tx.send(true);
+                            tray::wake_daemon_tray_loop();
+                            break;
+                        }
                     }
                 });
                 mi_core::warn_on_err!(
@@ -361,11 +383,12 @@ fn run_daemon_host(config: AppConfig) {
                         ipc_server_tx,
                         ipc_bcast_srv,
                         snap_srv,
+                        ipc_stop_rx,
                         || {
                             ipc::spawn_settings_window();
                         },
                         |files| {
-                            ipc::spawn_send_window(files);
+                            ipc::focus_or_spawn_send_window(files);
                         },
                     )
                     .await,
@@ -384,12 +407,14 @@ fn run_daemon_host(config: AppConfig) {
     let _ = proxy_cmd_tx.blocking_send(DaemonCommand::StartService);
 
     let shutdown_tx = proxy_cmd_tx.clone();
+    let shutdown_flag_tray = shutdown_flag.clone();
     tray::run_daemon_tray_loop(
         initial_show_tray,
         initial_tray_mode,
         tray_state_rx,
+        shutdown_flag_tray,
         || {
-            ipc::spawn_send_window(&[]);
+            ipc::focus_or_spawn_send_window(&[]);
         },
         || {
             ipc::spawn_settings_window();
@@ -399,6 +424,19 @@ fn run_daemon_host(config: AppConfig) {
         },
     );
 
+    // Ensure shutdown is signaled if tray loop exited directly, then clean up IPC and popup threads.
+    shutdown_flag.store(true, std::sync::atomic::Ordering::Release);
+    let _ = proxy_cmd_tx.try_send(DaemonCommand::Shutdown);
     ipc::remove_endpoint();
+    drop(popup_tx);
+    let _ = ipc_host.join();
+    ipc::remove_endpoint();
+    let wait_deadline = std::time::Instant::now() + Duration::from_secs(4);
+    while std::time::Instant::now() < wait_deadline {
+        match handle.rx.recv_timeout(Duration::from_millis(80)) {
+            Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
     drop(handle.rx);
 }

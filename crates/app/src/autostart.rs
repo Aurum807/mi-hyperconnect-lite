@@ -1,43 +1,99 @@
 //! Cross-platform auto-start helper (Windows HKCU Run / Linux XDG autostart `.desktop`).
 use anyhow::Result;
 
+#[cfg(target_os = "windows")]
+fn system_reg_exe() -> std::path::PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
+    std::path::PathBuf::from(root)
+        .join("System32")
+        .join("reg.exe")
+}
+
+#[cfg(target_os = "windows")]
+fn run_reg(args: &[&str]) -> Result<(std::process::ExitStatus, String)> {
+    use std::{
+        io::Read,
+        os::windows::process::CommandExt,
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    const MAX_STDERR_BYTES: usize = 64 * 1024;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let mut child = Command::new(system_reg_exe())
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()?;
+
+    let stderr_reader = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut out = Vec::new();
+            let mut chunk = [0u8; 2048];
+            while let Ok(n) = pipe.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                if out.len() < MAX_STDERR_BYTES {
+                    let keep = (MAX_STDERR_BYTES - out.len()).min(n);
+                    out.extend_from_slice(&chunk[..keep]);
+                }
+            }
+            out
+        })
+    });
+
+    let deadline = Instant::now() + TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    anyhow::bail!("reg.exe timed out after {}s", TIMEOUT.as_secs());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err.into());
+            }
+        }
+    };
+
+    let stderr = stderr_reader
+        .and_then(|h| h.join().ok())
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default();
+    Ok((status, stderr))
+}
+
 pub fn set_enabled(enabled: bool) -> Result<()> {
     let exe = std::env::current_exe()?;
     #[cfg(target_os = "windows")]
     {
-        use std::process::Command;
         let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
         let name = "MiHyperConnectLite";
         if enabled {
             let cmd = format!("\"{}\" --daemon", exe.display());
-            let mut c = Command::new("reg");
-            c.args(["add", key, "/v", name, "/t", "REG_SZ", "/d", &cmd, "/f"]);
-            {
-                use std::os::windows::process::CommandExt;
-                c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-            }
-            let out = c.output()?;
-            if !out.status.success() {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                anyhow::bail!(
-                    "reg add autostart failed ({}): {}",
-                    out.status,
-                    stderr.trim()
-                );
+            let (status, stderr) =
+                run_reg(&["add", key, "/v", name, "/t", "REG_SZ", "/d", &cmd, "/f"])?;
+            if !status.success() {
+                anyhow::bail!("reg add autostart failed ({}): {}", status, stderr.trim());
             }
         } else {
-            let mut c = Command::new("reg");
-            c.args(["delete", key, "/v", name, "/f"]);
-            {
-                use std::os::windows::process::CommandExt;
-                c.creation_flags(0x0800_0000);
-            }
-            let out = c.output()?;
-            if !out.status.success() {
-                let stderr = String::from_utf8_lossy(&out.stderr);
+            let (status, stderr) = run_reg(&["delete", key, "/v", name, "/f"])?;
+            if !status.success() {
                 tracing::debug!(
                     "reg delete autostart exited {} (may already be absent): {}",
-                    out.status,
+                    status,
                     stderr.trim()
                 );
             }
