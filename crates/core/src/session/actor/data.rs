@@ -20,6 +20,35 @@ pub(super) fn should_accept_data_frame(frame_encrypted: bool, auth_complete: boo
     frame_encrypted && auth_complete
 }
 
+/// HyperOS sends the one-shot `PeerPortResponse` `ChannelControl` frame for an
+/// outbound SDK channel (e.g. `miLyraShareTransfer`) with header `encrypted=false`
+/// and a plaintext protobuf body. Allow that exact control frame ONLY when the
+/// logical channel is already account-authenticated, outgoing, awaiting association,
+/// and `request_id` matches the local `sdk_id`.
+pub(super) fn is_valid_plaintext_peer_port_response(
+    frame: &DataFrame,
+    auth_complete: bool,
+    outgoing: bool,
+    awaiting_channel: bool,
+    service: &str,
+    expected_sdk_id: u32,
+) -> bool {
+    !frame.encrypted
+        && frame.kind == DataKind::Sdk
+        && auth_complete
+        && outgoing
+        && awaiting_channel
+        && service != NETWORKING
+        && service != crate::protocol::service::CAMERA_METADATA
+        && matches!(
+            ChannelControl::decode(frame.payload.as_slice()),
+            Ok(ChannelControl {
+                body: ChannelBody::PeerPortResponse { request_id, .. },
+                ..
+            }) if request_id == expected_sdk_id as u64
+        )
+}
+
 impl PhysicalActor {
     pub(super) async fn receive_data(&mut self, frame: DataFrame, physical_id: u8) -> Result<()> {
         tracing::debug!(
@@ -71,7 +100,38 @@ impl PhysicalActor {
             if candidate.physical != physical_id {
                 continue;
             }
-            if !should_accept_data_frame(frame.encrypted, candidate.auth.complete()) {
+            let clear = if should_accept_data_frame(frame.encrypted, candidate.auth.complete()) {
+                match candidate.auth.decrypt(&frame.payload) {
+                    Ok(clear) => clear,
+                    Err(error) => {
+                        tracing::debug!(
+                            target: "session",
+                            "[session] data frame slot {} candidate full={} service={} decrypt failed: {error:#}",
+                            frame.slot,
+                            full,
+                            candidate.service
+                        );
+                        continue;
+                    }
+                }
+            } else if is_valid_plaintext_peer_port_response(
+                &frame,
+                candidate.auth.complete(),
+                candidate.outgoing,
+                candidate.channel.is_none(),
+                &candidate.service,
+                candidate.sdk_id,
+            ) {
+                tracing::debug!(
+                    target: "session",
+                    "[session] accepted plaintext PeerPortResponse slot={} full={} service={} sdk_id={}",
+                    frame.slot,
+                    full,
+                    candidate.service,
+                    candidate.sdk_id
+                );
+                frame.payload.clone()
+            } else {
                 tracing::warn!(
                     target: "session",
                     "[session] rejected unencrypted or pre-auth data frame slot={} kind={:?} full={} service={} encrypted={} auth_complete={}",
@@ -83,19 +143,6 @@ impl PhysicalActor {
                     candidate.auth.complete()
                 );
                 continue;
-            }
-            let clear = match candidate.auth.decrypt(&frame.payload) {
-                Ok(clear) => clear,
-                Err(error) => {
-                    tracing::debug!(
-                        target: "session",
-                        "[session] data frame slot {} candidate full={} service={} decrypt failed: {error:#}",
-                        frame.slot,
-                        full,
-                        candidate.service
-                    );
-                    continue;
-                }
             };
             chosen = Some((full, clear));
             break;
@@ -422,7 +469,20 @@ impl PhysicalActor {
 
 #[cfg(test)]
 mod tests {
-    use super::should_accept_data_frame;
+    use super::{is_valid_plaintext_peer_port_response, should_accept_data_frame};
+    use crate::protocol::messages::{
+        data::{DataFrame, DataKind},
+        sdk::ChannelControl,
+    };
+
+    fn sdk_frame(encrypted: bool, kind: DataKind, payload: Vec<u8>) -> DataFrame {
+        DataFrame {
+            slot: 2,
+            kind,
+            encrypted,
+            payload,
+        }
+    }
 
     #[test]
     fn rejects_plaintext_or_preauth_sdk_data_frames() {
@@ -430,5 +490,80 @@ mod tests {
         assert!(!should_accept_data_frame(true, false));
         assert!(!should_accept_data_frame(false, false));
         assert!(should_accept_data_frame(true, true));
+    }
+
+    #[test]
+    fn allows_only_matching_plaintext_peer_port_response_after_auth() {
+        let ok_payload = ChannelControl::peer_port_response(1234, 5678, 59593).encode();
+        let req_payload = ChannelControl::peer_port_request(1234, 999, vec![1; 32]).encode();
+        let ok_frame = sdk_frame(false, DataKind::Sdk, ok_payload.clone());
+        let net_frame = sdk_frame(false, DataKind::Networking, ok_payload.clone());
+        let req_frame = sdk_frame(false, DataKind::Sdk, req_payload);
+        assert!(is_valid_plaintext_peer_port_response(
+            &ok_frame,
+            true,
+            true,
+            true,
+            "com.miui.mishare.connectivity:miLyraShareTransfer",
+            1234,
+        ));
+        // Wrong request_id
+        assert!(!is_valid_plaintext_peer_port_response(
+            &ok_frame,
+            true,
+            true,
+            true,
+            "com.miui.mishare.connectivity:miLyraShareTransfer",
+            9999,
+        ));
+        // Pre-auth, inbound, already associated, wrong kind, wrong service, or non-response body
+        assert!(!is_valid_plaintext_peer_port_response(
+            &ok_frame,
+            false,
+            true,
+            true,
+            "com.miui.mishare.connectivity:miLyraShareTransfer",
+            1234,
+        ));
+        assert!(!is_valid_plaintext_peer_port_response(
+            &ok_frame,
+            true,
+            false,
+            true,
+            "com.miui.mishare.connectivity:miLyraShareTransfer",
+            1234,
+        ));
+        assert!(!is_valid_plaintext_peer_port_response(
+            &ok_frame,
+            true,
+            true,
+            false,
+            "com.miui.mishare.connectivity:miLyraShareTransfer",
+            1234,
+        ));
+        assert!(!is_valid_plaintext_peer_port_response(
+            &net_frame,
+            true,
+            true,
+            true,
+            "com.miui.mishare.connectivity:miLyraShareTransfer",
+            1234,
+        ));
+        assert!(!is_valid_plaintext_peer_port_response(
+            &ok_frame,
+            true,
+            true,
+            true,
+            super::NETWORKING,
+            1234,
+        ));
+        assert!(!is_valid_plaintext_peer_port_response(
+            &req_frame,
+            true,
+            true,
+            true,
+            "com.miui.mishare.connectivity:miLyraShareTransfer",
+            1234,
+        ));
     }
 }

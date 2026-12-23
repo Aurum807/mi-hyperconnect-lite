@@ -1061,11 +1061,65 @@ mod imp {
         Ok(())
     }
 
+    pub(super) fn is_addr_not_ready(err: &std::io::Error) -> bool {
+        err.kind() == std::io::ErrorKind::AddrNotAvailable
+            || matches!(err.raw_os_error(), Some(10049 | 10051))
+    }
+
+    fn probe_p2p_udp_ready(local_ip: Ipv4Addr, peer: SocketAddr) -> std::io::Result<()> {
+        if crate::transport::net_bypass::interface_index_for_ipv4(local_ip).is_none() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                "interface index not yet registered in IP table",
+            ));
+        }
+        let sock = std::net::UdpSocket::bind((local_ip, 0))?;
+        sock.connect(peer)?;
+        Ok(())
+    }
+
+    async fn bind_and_connect_p2p_socket(
+        local_ip: Ipv4Addr,
+        peer: SocketAddr,
+        deadline: Instant,
+    ) -> Result<Arc<tokio::net::UdpSocket>> {
+        let retry_deadline = deadline.min(Instant::now() + Duration::from_secs(3));
+        let mut logged_retry = false;
+        loop {
+            let err = if net_bypass::interface_index_for_ipv4(local_ip).is_none() {
+                std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    "interface index not yet registered in IP table",
+                )
+            } else {
+                match net_bypass::bind_udp_to_local(local_ip).await {
+                    Ok(sock) => match sock.connect(peer).await {
+                        Ok(()) => return Ok(Arc::new(sock)),
+                        Err(e) => e,
+                    },
+                    Err(e) => e,
+                }
+            };
+            if is_addr_not_ready(&err) && Instant::now() < retry_deadline {
+                if !logged_retry {
+                    tracing::debug!(
+                        "[p2p] local IP {local_ip} not yet bindable/routable ({err}); retrying"
+                    );
+                    logged_retry = true;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+            return Err(anyhow::Error::from(err).context("bind secondary P2P UDP socket"));
+        }
+    }
+
     fn join_softap_blocking(
         iface: &str,
         ssid: &str,
         password: &str,
         kcp_ip: Ipv4Addr,
+        kcp_port: u16,
         client_ip: Option<Ipv4Addr>,
         deadline: Instant,
     ) -> Result<(Ipv4Addr, P2pProfileGuard)> {
@@ -1075,6 +1129,7 @@ mod imp {
         );
         ensure!(!password.is_empty(), "empty P2P passphrase");
 
+        let peer_kcp = SocketAddr::from((kcp_ip, kcp_port));
         let profile_name = p2p_profile_name(ssid);
         let xml = build_wpa2_profile_xml(&profile_name, ssid, password);
 
@@ -1100,15 +1155,38 @@ mod imp {
                     };
                     let mut connected_issued = false;
                     let mut last_connect_try = Instant::now() - Duration::from_secs(5);
+                    let mut logged_settle = false;
                     let is_standard_p2p = kcp_ip.octets()[..3] == [192, 168, 49];
                     while Instant::now() < deadline {
-                        if (is_standard_p2p || connected_issued)
-                            && let Some(local_ip) = find_p2p_local_ip(iface, kcp_ip, client_ip)
-                        {
-                            tracing::info!(
-                                "[p2p] joined phone GO subnet via wlanapi interface={iface} local_ip={local_ip} peer_kcp={kcp_ip}"
-                            );
-                            return Ok((local_ip, guard));
+                        let candidate_ip = if is_standard_p2p || connected_issued {
+                            find_p2p_local_ip(iface, kcp_ip, client_ip)
+                        } else {
+                            None
+                        };
+                        if let Some(local_ip) = candidate_ip {
+                            match probe_p2p_udp_ready(local_ip, peer_kcp) {
+                                Ok(()) => {
+                                    tracing::info!(
+                                        "[p2p] joined phone GO subnet via wlanapi interface={iface} local_ip={local_ip} peer_kcp={kcp_ip}"
+                                    );
+                                    return Ok((local_ip, guard));
+                                }
+                                Err(err) if is_addr_not_ready(&err) => {
+                                    if !logged_settle {
+                                        tracing::debug!(
+                                            "[p2p] waiting for P2P local IP {local_ip} on {iface} to settle: {err}"
+                                        );
+                                        logged_settle = true;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(30));
+                                    continue;
+                                }
+                                Err(err) => {
+                                    tracing::debug!(
+                                        "[p2p] probe UDP on {local_ip} failed unexpectedly: {err}"
+                                    );
+                                }
+                            }
                         }
                         let retry_after = if connected_issued {
                             Duration::from_millis(2500)
@@ -1189,15 +1267,36 @@ mod imp {
 
         let mut connected_issued = false;
         let mut last_connect_try = Instant::now() - Duration::from_secs(5);
+        let mut logged_settle = false;
         let is_standard_p2p = kcp_ip.octets()[..3] == [192, 168, 49];
         while Instant::now() < deadline {
-            if (is_standard_p2p || connected_issued)
-                && let Some(local_ip) = find_p2p_local_ip(iface, kcp_ip, client_ip)
-            {
-                tracing::info!(
-                    "[p2p] joined phone GO subnet on interface={iface} local_ip={local_ip} peer_kcp={kcp_ip}"
-                );
-                return Ok((local_ip, guard));
+            let candidate_ip = if is_standard_p2p || connected_issued {
+                find_p2p_local_ip(iface, kcp_ip, client_ip)
+            } else {
+                None
+            };
+            if let Some(local_ip) = candidate_ip {
+                match probe_p2p_udp_ready(local_ip, peer_kcp) {
+                    Ok(()) => {
+                        tracing::info!(
+                            "[p2p] joined phone GO subnet on interface={iface} local_ip={local_ip} peer_kcp={kcp_ip}"
+                        );
+                        return Ok((local_ip, guard));
+                    }
+                    Err(err) if is_addr_not_ready(&err) => {
+                        if !logged_settle {
+                            tracing::debug!(
+                                "[p2p] waiting for P2P local IP {local_ip} on {iface} to settle: {err}"
+                            );
+                            logged_settle = true;
+                        }
+                        std::thread::sleep(Duration::from_millis(40));
+                        continue;
+                    }
+                    Err(err) => {
+                        tracing::debug!("[p2p] probe UDP on {local_ip} failed unexpectedly: {err}");
+                    }
+                }
             }
             let retry_after = if connected_issued {
                 Duration::from_millis(2500)
@@ -1278,7 +1377,9 @@ mod imp {
         // Move `busy_guard` and `join_slot` into the blocking task so cancelling `handle_offer`
         // cannot release `JOIN_IN_PROGRESS` while `join_softap_blocking` is still executing.
         let (local_ip, mut lease) = tokio::task::spawn_blocking(move || {
-            let res = join_softap_blocking(&iface, &ssid, &password, kcp_ip, client_ip, deadline);
+            let res = join_softap_blocking(
+                &iface, &ssid, &password, kcp_ip, kcp_port, client_ip, deadline,
+            );
             res.map(|(ip, guard)| {
                 (
                     ip,
@@ -1293,15 +1394,16 @@ mod imp {
         .await
         .context("P2P join worker panicked")??;
 
-        let socket = match net_bypass::bind_udp_to_local(local_ip).await {
-            Ok(sock) => Arc::new(sock),
+        let peer_addr = SocketAddr::from((kcp_ip, kcp_port));
+        let socket = match bind_and_connect_p2p_socket(local_ip, peer_addr, deadline).await {
+            Ok(sock) => sock,
             Err(e) => {
                 let _ = tokio::task::spawn_blocking(move || {
                     lease.guard.cleanup();
                     drop(lease);
                 })
                 .await;
-                return Err(anyhow::Error::from(e).context("bind secondary P2P UDP socket"));
+                return Err(e);
             }
         };
         let tunnel_port = socket.local_addr().ok().map(|a| a.port());
@@ -1535,6 +1637,24 @@ mod watch_tests {
 #[cfg(all(test, target_os = "windows"))]
 mod tests {
     use super::imp::parse_wlan_interfaces;
+
+    #[test]
+    fn addr_not_ready_matches_windows_dad_and_unreachable_errors() {
+        assert!(super::imp::is_addr_not_ready(&std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            "not ready",
+        )));
+        assert!(super::imp::is_addr_not_ready(
+            &std::io::Error::from_raw_os_error(10049)
+        ));
+        assert!(super::imp::is_addr_not_ready(
+            &std::io::Error::from_raw_os_error(10051)
+        ));
+        assert!(!super::imp::is_addr_not_ready(&std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "denied",
+        )));
+    }
 
     #[test]
     fn parses_english_and_disconnected_wlan() {

@@ -1,5 +1,21 @@
 # Changelog
 
+## v2.3.2 (2026-12-23)
+
+**修复 PC → 手机发送文件卡在“等待对端确认接收”回归 · 修复 Windows Wi-Fi Direct P2P 连接瞬态 `10049` 竞态**
+
+### 协议与连接修复
+- **修复 `v2.3.0` 安全加固导致的 MiShare 发送超时回归（`crates/core/src/session/actor/data.rs`）**：
+  - HyperOS 在 `com.miui.mishare.connectivity:miLyraShareTransfer` 完成账号认证后，会以 `encrypted=false` 头发送明文 `ChannelBody::PeerPortResponse` 控制帧（后续 MiExpress TCP 数据仍使用 32 字节临时密钥做 AES-128-GCM）。`v2.3.0` 一刀切拒绝了所有明文 `Sdk` 帧，导致发送端卡在 `WaitingForPhone`（“等待对端确认接收…”）30 秒后超时。
+  - 新增严格白名单校验 `is_valid_plaintext_peer_port_response()`：**仅**在账号认证已完成、出站通道尚未关联、`frame.kind == DataKind::Sdk`、且明文严格解码为 `PeerPortResponse` 且 `request_id == expected_sdk_id` 时放行；`Networking`、`CAMERA_METADATA` 及其他一切明文帧保持拒绝。
+  - 实测（Xiaomi 17 Pro / 局域网）：同账号免确认直连，**97.8 MB 文件 0.93s（~105 MB/s）、4.70 GB 文件 41.3s（~114 MB/s）** 一次完成。
+- **修复 Windows Wi-Fi Direct P2P 升级时的 `WSAEADDRNOTAVAIL (10049)` 竞态（`crates/core/src/transport/p2p_win.rs`）**：
+  - Windows `wlanapi` 关联完成后，`if_addrs` 可能抢在 Event `8001` 与 IP 表/DAD 注册就绪前返回 `192.168.49.x`，导致立刻 `bind`/`connect` 报错 `10049` 并误拆刚连上的 P2P 配置文件。
+  - `join_softap_blocking` 新增 `interface_index_for_ipv4` 与 UDP `bind`/`connect` 就绪探测（遇瞬态 `AddrNotAvailable`/`10049`/`10051` 继续等待 DAD 完成且不重复触发 `WlanConnect`）；`handle_offer` 新增 `bind_and_connect_p2p_socket` 瞬态重试（最长 3 秒且受 `deadline` 约束）。
+- **测试补充**：新增 `allows_only_matching_plaintext_peer_port_response_after_auth` 与 `addr_not_ready_matches_windows_dad_and_unreachable_errors` 单元测试。
+
+---
+
 ## v2.3.1 (2026-12-22)
 
 **安全依赖升级与 CI 审计修复：清零 `cargo-audit` 全部高危漏洞与 unsound 警告 · 修复 dsh 审查 3 项残留问题**
