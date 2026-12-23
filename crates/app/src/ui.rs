@@ -131,6 +131,10 @@ pub struct MiApp {
     dir_check_due_at: Option<std::time::Instant>,
     dir_check_started_at: Option<std::time::Instant>,
     rounded_applied: bool,
+    #[cfg(not(target_os = "windows"))]
+    last_synced_ppp: Option<f32>,
+    #[cfg(not(target_os = "windows"))]
+    size_sync_retries: u8,
     window_visible: Arc<AtomicBool>,
 }
 
@@ -321,8 +325,23 @@ impl MiApp {
             dir_check_due_at: None,
             dir_check_started_at,
             rounded_applied: false,
+            #[cfg(not(target_os = "windows"))]
+            last_synced_ppp: None,
+            #[cfg(not(target_os = "windows"))]
+            size_sync_retries: 4,
             window_visible,
         }
+    }
+
+    fn apply_window_size(&self, ctx: &egui::Context, h: f32) {
+        let target = Vec2::new(WIN_W, h);
+        #[cfg(not(target_os = "windows"))]
+        {
+            // Wayland 下 winit 建窗时按初始 scale=1 锁定 min/max_size，需在拿到真实缩放比或切换页面高度时同步更新约束
+            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(target));
+            ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(target));
+        }
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(target));
     }
 
     fn navigate(&mut self, ctx: &egui::Context, next: Screen, hub_mode: bool) {
@@ -337,14 +356,22 @@ impl MiApp {
         };
         if (self.last_window_h - h).abs() > 1.0 {
             self.last_window_h = h;
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(WIN_W, h)));
+            #[cfg(not(target_os = "windows"))]
+            {
+                self.size_sync_retries = 4;
+            }
+            self.apply_window_size(ctx, h);
         }
     }
 
     fn sync_window_height(&mut self, ctx: &egui::Context, h: f32) {
         if (self.last_window_h - h).abs() > 1.0 {
             self.last_window_h = h;
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(WIN_W, h)));
+            #[cfg(not(target_os = "windows"))]
+            {
+                self.size_sync_retries = 4;
+            }
+            self.apply_window_size(ctx, h);
         }
     }
 
@@ -2603,6 +2630,25 @@ impl eframe::App for MiApp {
             win32_window::apply_rounded_corners(frame);
             self.rounded_applied = true;
         }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let ppp = ctx.pixels_per_point();
+            let ppp_changed = self
+                .last_synced_ppp
+                .is_none_or(|prev| (prev - ppp).abs() > 0.001);
+            if ppp_changed {
+                self.last_synced_ppp = Some(ppp);
+                self.size_sync_retries = 4;
+                self.apply_window_size(ctx, self.last_window_h);
+            } else if self.size_sync_retries > 0
+                && let Some(rect) = ctx.input(|i| i.viewport().inner_rect)
+                && ((rect.width() - WIN_W).abs() > 2.0
+                    || (rect.height() - self.last_window_h).abs() > 2.0)
+            {
+                self.size_sync_retries -= 1;
+                self.apply_window_size(ctx, self.last_window_h);
+            }
+        }
         self.drain_events(ctx);
         if self.send_awaiting_result {
             let now = std::time::Instant::now();
@@ -3172,6 +3218,77 @@ fn draw_demo_qr(ui: &mut egui::Ui, size: f32) {
     }
 }
 
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn is_supported_font_path(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            let ext = ext.to_ascii_lowercase();
+            matches!(ext.as_str(), "ttf" | "otf" | "ttc" | "otc")
+        })
+}
+
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn parse_fc_match_output(output: &str) -> Vec<(String, u32)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for line in output.lines() {
+        let Some((raw_path, raw_index)) = line.split_once('\t') else {
+            continue;
+        };
+        let path = raw_path.trim();
+        if path.is_empty() || !is_supported_font_path(path) {
+            continue;
+        }
+        let Ok(index) = raw_index.trim().parse::<u32>() else {
+            continue;
+        };
+        let key = (path.to_owned(), index);
+        if seen.insert(key.clone()) {
+            out.push(key);
+        }
+    }
+    out
+}
+
+#[cfg(not(target_os = "windows"))]
+fn query_fontconfig_cjk_candidates() -> Vec<(String, u32)> {
+    let Ok(output) = std::process::Command::new("fc-match")
+        .args(["-s", "-f", "%{file}\t%{index}\n", "sans-serif:lang=zh-cn"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    parse_fc_match_output(&text)
+}
+
+fn try_load_cjk_font_bytes(bytes: Vec<u8>, index: u32) -> Option<FontData> {
+    use ab_glyph::{Font as _, GlyphId};
+    let font = ab_glyph::FontRef::try_from_slice_and_index(&bytes, index).ok()?;
+    let gid_zh = font.glyph_id('中');
+    let gid_she = font.glyph_id('设');
+    if gid_zh == GlyphId(0) || gid_she == GlyphId(0) {
+        return None;
+    }
+    // 校验字形可被 ab_glyph 真正栅格化，避免选到空轮廓或仅位图字体
+    font.outline_glyph(gid_zh.with_scale(16.0))?;
+    let mut data = FontData::from_owned(bytes);
+    data.index = index;
+    Some(data)
+}
+
+fn try_load_cjk_font(path: &str, index: u32) -> Option<FontData> {
+    let bytes = std::fs::read(path).ok()?;
+    try_load_cjk_font_bytes(bytes, index)
+}
+
 fn install_light_theme_and_fonts(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::light();
     visuals.window_fill = WIN_BG;
@@ -3188,34 +3305,67 @@ fn install_light_theme_and_fonts(ctx: &egui::Context) {
         s.animation_time = 0.08;
     });
 
-    let mut candidates = vec![
-        r"C:\Windows\Fonts\MiSans-Regular.otf".to_string(),
-        r"C:\Windows\Fonts\MiSans-Normal.otf".to_string(),
-        r"C:\Windows\Fonts\MiSans-Regular.ttf".to_string(),
-    ];
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        candidates.push(format!(
-            r"{local}\Microsoft\Windows\Fonts\MiSans-Regular.otf"
-        ));
-        candidates.push(format!(
-            r"{local}\Microsoft\Windows\Fonts\MiSans-Regular.ttf"
-        ));
-    }
-    candidates.extend([
-        "/usr/share/fonts/opentype/misans/MiSans-Regular.otf".to_string(),
-        "/usr/share/fonts/truetype/misans/MiSans-Regular.ttf".to_string(),
-        r"C:\Windows\Fonts\msyh.ttc".to_string(),
-        r"C:\Windows\Fonts\simhei.ttf".to_string(),
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc".to_string(),
-        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc".to_string(),
-        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc".to_string(),
-    ]);
+    #[cfg(target_os = "windows")]
+    let candidates: Vec<(String, u32)> = {
+        let mut list = vec![
+            (r"C:\Windows\Fonts\MiSans-Regular.otf".to_string(), 0),
+            (r"C:\Windows\Fonts\MiSans-Normal.otf".to_string(), 0),
+            (r"C:\Windows\Fonts\MiSans-Regular.ttf".to_string(), 0),
+        ];
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            list.push((
+                format!(r"{local}\Microsoft\Windows\Fonts\MiSans-Regular.otf"),
+                0,
+            ));
+            list.push((
+                format!(r"{local}\Microsoft\Windows\Fonts\MiSans-Regular.ttf"),
+                0,
+            ));
+        }
+        list.push((r"C:\Windows\Fonts\msyh.ttc".to_string(), 0));
+        list.push((r"C:\Windows\Fonts\simhei.ttf".to_string(), 0));
+        list
+    };
+    #[cfg(not(target_os = "windows"))]
+    let candidates: Vec<(String, u32)> = {
+        let mut list = vec![
+            (
+                "/usr/share/fonts/opentype/misans/MiSans-Regular.otf".to_string(),
+                0,
+            ),
+            (
+                "/usr/share/fonts/truetype/misans/MiSans-Regular.ttf".to_string(),
+                0,
+            ),
+            ("/usr/share/fonts/misans/MiSans-Regular.otf".to_string(), 0),
+            ("/usr/share/fonts/misans/MiSans-Regular.ttf".to_string(), 0),
+        ];
+        list.extend(query_fontconfig_cjk_candidates());
+        for path in [
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/google-noto-sans-cjk-ttc/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/adobe-source-han-sans/SourceHanSansCN-Regular.otf",
+            "/usr/share/fonts/adobe-source-han-sans/SourceHanSans.ttc",
+            "/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttc",
+            "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+            "/System/Library/Fonts/PingFang.ttc",
+        ] {
+            list.push((path.to_string(), 0));
+        }
+        list
+    };
+
     let mut fonts = FontDefinitions::default();
-    for path in &candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert("cjk".into(), Arc::new(FontData::from_owned(bytes)));
+    let mut loaded = false;
+    for (path, index) in &candidates {
+        if let Some(data) = try_load_cjk_font(path, *index) {
+            tracing::info!("loaded CJK font: {path} (index={index})");
+            fonts.font_data.insert("cjk".into(), Arc::new(data));
             fonts
                 .families
                 .entry(FontFamily::Proportional)
@@ -3226,8 +3376,12 @@ fn install_light_theme_and_fonts(ctx: &egui::Context) {
                 .entry(FontFamily::Monospace)
                 .or_default()
                 .push("cjk".into());
+            loaded = true;
             break;
         }
+    }
+    if !loaded {
+        tracing::warn!("no usable CJK font found; Chinese text may render as tofu");
     }
     ctx.set_fonts(fonts);
 }
@@ -3488,5 +3642,37 @@ mod tests {
         assert_eq!(read_file_capped(&path, 10).unwrap(), b"0123456789");
         assert!(read_file_capped(&path, 9).is_err());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn parse_fc_match_output_filters_invalid_and_deduplicates() {
+        let raw = "\
+/usr/share/fonts/SF-Pro/SF-Pro-Text-Regular.otf\t0
+/usr/share/fonts/wenquanyi/wenquanyi_11pt.pcf\t0
+/usr/share/fonts/wenquanyi/wenquanyi_11pt.pcf.gz\t0
+malformed-line
+/usr/share/fonts/PingFang/PingFang.ttc\tnotanumber
+/usr/share/fonts/PingFang/PingFang.ttc\t2
+/usr/share/fonts/PingFang/PingFang.ttc\t2
+/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.TTC\t1
+";
+        let parsed = parse_fc_match_output(raw);
+        assert_eq!(
+            parsed,
+            vec![
+                ("/usr/share/fonts/SF-Pro/SF-Pro-Text-Regular.otf".into(), 0),
+                ("/usr/share/fonts/PingFang/PingFang.ttc".into(), 2),
+                (
+                    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.TTC".into(),
+                    1
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn try_load_cjk_font_bytes_rejects_invalid_data() {
+        assert!(try_load_cjk_font_bytes(Vec::new(), 0).is_none());
+        assert!(try_load_cjk_font_bytes(b"not a font".to_vec(), 0).is_none());
     }
 }
