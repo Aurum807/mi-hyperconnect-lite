@@ -368,7 +368,7 @@ impl PhysicalActor {
         }
     }
 
-    pub(super) async fn run(mut self) -> Result<()> {
+    async fn begin_handshake(&mut self) -> Result<()> {
         self.phase("Physical device handshake");
         self.transport.queue(
             &physical_sync(
@@ -380,8 +380,10 @@ impl PhysicalActor {
             )
             .try_encode()?,
         )?;
-        self.flush().await?;
-        let mut last_heartbeat = Instant::now();
+        self.flush().await
+    }
+
+    pub(super) async fn run(mut self) -> Result<()> {
         // Persistent interval so continuous frame traffic can never starve
         // heartbeat, reap, closing, idle, or upgrade deadlines (DA-1).
         let mut deadline_tick = tokio::time::interval_at(
@@ -390,6 +392,16 @@ impl PhysicalActor {
         );
         deadline_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let outcome: Result<()> = async {
+            // First-packet errors must also reach the readiness channel and
+            // normal close path. A dropped sender hides the OS failure.
+            self.begin_handshake().await.map_err(|error| {
+                let code = error.downcast_ref::<std::io::Error>().and_then(|e| e.raw_os_error());
+                match code {
+                    Some(code) => error.context(format!("initial handshake send failed (os error {code})")),
+                    None => error.context("initial handshake send failed"),
+                }
+            })?;
+            let mut last_heartbeat = Instant::now();
             loop {
                 let flush_delay = if self.closing.is_some() || self.upgrade.is_some() {
                     Duration::from_millis(25)

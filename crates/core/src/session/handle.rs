@@ -45,12 +45,34 @@ impl Session {
             _ = wait_cancelled(&mut cancelled) => anyhow::bail!("connection cancelled"),
             result = link::open_lan(endpoint) => result.context("bind local LAN interface")?,
         };
+        Self::connect_link(account, endpoint, options, Box::new(link), cancelled).await
+    }
+
+    /// Run the same authenticated session over a platform-supplied GATT link.
+    pub async fn connect_gatt(
+        account: &Account,
+        options: ConnectOptions,
+        link: Box<dyn Link>,
+        cancelled: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Self> {
+        ensure!(link.kind() == super::LinkKind::Ble, "expected a BLE link");
+        let ep = DeviceEndpoint::new(Ipv4Addr::UNSPECIFIED, Ipv4Addr::UNSPECIFIED, 0);
+        Self::connect_link(account, &ep, options, link, cancelled).await
+    }
+
+    async fn connect_link(
+        account: &Account,
+        endpoint: &DeviceEndpoint,
+        options: ConnectOptions,
+        link: Box<dyn Link>,
+        mut cancelled: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Self> {
         if *cancelled.borrow() {
             let _ = link.close().await;
             anyhow::bail!("connection cancelled");
         }
         let timeout = options.timeout;
-        let (session, waiting) = Self::start_link(account, endpoint, options, Box::new(link))?;
+        let (session, waiting) = Self::start_link(account, endpoint, options, link)?;
         tokio::select! {
             biased;
             _ = wait_cancelled(&mut cancelled) => {
@@ -64,7 +86,9 @@ impl Session {
                         let _ = session.close().await;
                         anyhow::bail!("connection cancelled");
                     }
-                    if let Err(error) = session.publish_camera_services().await {
+                    // The Apple client supports file transfer only.
+                    if !cfg!(target_vendor = "apple")
+                        && let Err(error) = session.publish_camera_services().await {
                         tracing::warn!(
                             target: "session",
                             "[session] publish camera services failed: {error:#}"
@@ -120,6 +144,8 @@ impl Session {
                 commands,
                 events,
                 peer_short: Mutex::new(String::new()),
+                peer_pin: Mutex::new(None),
+                peer_label: Mutex::new(None),
                 peer_lan: Mutex::new(None),
                 peer_lan_port: Mutex::new(None),
                 peer_services: Mutex::new(BTreeMap::new()),
@@ -282,6 +308,16 @@ impl Session {
     }
     pub fn peer_short_id(&self) -> String {
         crate::common::lock_or_recover(&self.inner.peer_short, "session.peer_short").clone()
+    }
+    pub fn authenticated_device_pin(&self) -> Option<String> {
+        crate::common::lock_or_recover(&self.inner.peer_pin, "session.peer_pin").clone()
+    }
+    pub fn negotiated_lan(&self) -> Option<(Ipv4Addr, u16)> {
+        self.peer_lan_info().map(|info| (info.ip, info.port))
+    }
+    /// Display metadata from the encrypted Networking exchange, never an identity proof.
+    pub fn negotiated_label(&self) -> Option<(String, u32)> {
+        crate::common::lock_or_recover(&self.inner.peer_label, "session.peer_label").clone()
     }
     #[allow(dead_code)]
     fn peer_lan_info(&self) -> Option<crate::session::PeerLanInfo> {

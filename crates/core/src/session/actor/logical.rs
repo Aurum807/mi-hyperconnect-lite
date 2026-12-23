@@ -556,6 +556,15 @@ impl PhysicalActor {
                 );
             }
         }
+        let label = [device.market_name(), device.name()]
+            .into_iter()
+            .map(str::trim)
+            .find(|s| !s.is_empty() && s.len() <= 180 && !s.chars().any(char::is_control));
+        if let Some(label) = label {
+            let kind = u32::try_from(device.device_type()).unwrap_or_default();
+            *crate::common::lock_or_recover(&self.session.inner.peer_label, "session.peer_label") =
+                Some((label.to_owned(), kind));
+        }
         let lan_ip = device.lan_ip_addr();
         let lan_port = device.lan_port_u16();
         let wifi_ssid = device.wifi_ssid_str();
