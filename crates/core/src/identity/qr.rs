@@ -6,7 +6,10 @@ use super::{
         json_response, read_bytes_limited, required,
     },
 };
-use crate::{Result, common::save_private};
+use crate::{
+    Result,
+    common::{save_private, save_secret},
+};
 use anyhow::{Context, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::{
@@ -280,7 +283,7 @@ impl QrLogin {
             !credentials.service_token.is_empty(),
             "authorization callback did not return serviceToken"
         );
-        save_private(
+        save_secret(
             &self.directory.join("credentials.json"),
             &serde_json::to_vec_pretty(&credentials)?,
         )

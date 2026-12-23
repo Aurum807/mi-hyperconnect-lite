@@ -51,6 +51,41 @@ pub(super) fn try_wrap_sdk(slot: u8, encrypted: &[u8]) -> Result<Vec<u8>> {
     .try_encode()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InboundP2pDecision {
+    None,
+    Upgrade,
+    SkipLanFirst,
+    SkipHotspotGateway,
+}
+
+fn decide_inbound_p2p(
+    can_upgrade: bool,
+    current_link: crate::session::LinkKind,
+    service: &str,
+    request_medium: Option<u64>,
+    prefer_p2p_upgrade: bool,
+    peer_is_hotspot_gateway: bool,
+) -> InboundP2pDecision {
+    let requested = can_upgrade
+        && (request_medium == Some(crate::session::MEDIUM_P2P)
+            || (service == crate::protocol::service::PC_MISHARE_TRANSFER
+                && request_medium.is_none()
+                && current_link == crate::session::LinkKind::Ble));
+    if !requested {
+        return InboundP2pDecision::None;
+    }
+    if current_link == crate::session::LinkKind::Lan {
+        if !prefer_p2p_upgrade {
+            return InboundP2pDecision::SkipLanFirst;
+        }
+        if peer_is_hotspot_gateway {
+            return InboundP2pDecision::SkipHotspotGateway;
+        }
+    }
+    InboundP2pDecision::Upgrade
+}
+
 impl PhysicalActor {
     pub(super) fn start_logical(
         &mut self,
@@ -211,13 +246,21 @@ impl PhysicalActor {
                 .connections
                 .values()
                 .any(|other| other.upgrade.is_client());
-        let wants_p2p = can_upgrade
-            && (request.medium == Some(crate::session::MEDIUM_P2P)
-                || (c.service == crate::protocol::service::PC_MISHARE_TRANSFER
-                    && request.medium.is_none()
-                    && current_link == crate::session::LinkKind::Ble));
+        let (local_ip, peer_ip) = self.route_for(c.physical);
+        let prefer_p2p = self.session.prefer_p2p_upgrade();
+        let peer_is_hotspot_gw = current_link == crate::session::LinkKind::Lan
+            && prefer_p2p
+            && crate::discovery::is_peer_default_gateway(local_ip, peer_ip);
+        let p2p_decision = decide_inbound_p2p(
+            can_upgrade,
+            current_link,
+            &c.service,
+            request.medium,
+            prefer_p2p,
+            peer_is_hotspot_gw,
+        );
         let response = make_service_response(0, c.user_data.clone(), Some(1));
-        if wants_p2p {
+        if p2p_decision == InboundP2pDecision::Upgrade {
             if self
                 .session
                 .inner
@@ -304,6 +347,17 @@ impl PhysicalActor {
                 },
                 true,
             )?;
+            match p2p_decision {
+                InboundP2pDecision::SkipLanFirst => self.phase(&format!(
+                    "inbound P2P request stayed on LAN (high-speed transfer disabled): full={} service={}",
+                    c.full, c.service
+                )),
+                InboundP2pDecision::SkipHotspotGateway => self.phase(&format!(
+                    "inbound P2P request stayed on direct hotspot LAN (peer {peer_ip} is default gateway): full={} service={}",
+                    c.full, c.service
+                )),
+                InboundP2pDecision::None | InboundP2pDecision::Upgrade => {}
+            }
         }
         // This phone does not send a separate logical Ack for the inbound
         // MiShare channel; it closes the channel if the advertised SDK port
@@ -636,4 +690,70 @@ pub(super) fn network_transport(c: &LogicalConnection, module: u8, data: &[u8]) 
         payload,
     }
     .try_encode()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::service;
+    use crate::session::{LinkKind, MEDIUM_P2P};
+
+    #[test]
+    fn inbound_p2p_decision_respects_lan_first_and_hotspot_gateway() {
+        assert_eq!(
+            decide_inbound_p2p(
+                true,
+                LinkKind::Lan,
+                service::PC_MISHARE_TRANSFER,
+                Some(MEDIUM_P2P),
+                false,
+                false,
+            ),
+            InboundP2pDecision::SkipLanFirst
+        );
+        assert_eq!(
+            decide_inbound_p2p(
+                true,
+                LinkKind::Lan,
+                service::PC_MISHARE_TRANSFER,
+                Some(MEDIUM_P2P),
+                true,
+                true,
+            ),
+            InboundP2pDecision::SkipHotspotGateway
+        );
+        assert_eq!(
+            decide_inbound_p2p(
+                true,
+                LinkKind::Lan,
+                service::PC_MISHARE_TRANSFER,
+                Some(MEDIUM_P2P),
+                true,
+                false,
+            ),
+            InboundP2pDecision::Upgrade
+        );
+        assert_eq!(
+            decide_inbound_p2p(
+                true,
+                LinkKind::Ble,
+                service::PC_MISHARE_TRANSFER,
+                None,
+                false,
+                false,
+            ),
+            InboundP2pDecision::Upgrade
+        );
+        assert_eq!(
+            decide_inbound_p2p(
+                false,
+                LinkKind::Direct,
+                service::PC_MISHARE_TRANSFER,
+                Some(MEDIUM_P2P),
+                true,
+                false,
+            ),
+            InboundP2pDecision::None
+        );
+    }
 }

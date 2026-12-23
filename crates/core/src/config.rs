@@ -11,6 +11,15 @@ pub enum TrayOpenMode {
     RightClick,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateSource {
+    #[default]
+    #[serde(rename = "github")]
+    GitHub,
+    Mirror,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -18,6 +27,8 @@ pub struct AppConfig {
     pub auto_start: bool,
     pub show_tray_icon: bool,
     pub tray_open_mode: TrayOpenMode,
+    pub update_source: UpdateSource,
+    pub high_speed_transfer: bool,
     pub clipboard_sync_enabled: bool,
     pub auto_accept_incoming: bool,
     pub show_transfer_popup: bool,
@@ -46,6 +57,8 @@ impl Default for AppConfig {
             auto_start: true,
             show_tray_icon: true,
             tray_open_mode: TrayOpenMode::DoubleClick,
+            update_source: UpdateSource::GitHub,
+            high_speed_transfer: false,
             clipboard_sync_enabled: true,
             auto_accept_incoming: false,
             show_transfer_popup: true,
@@ -256,6 +269,36 @@ impl AppConfig {
         let json = serde_json::to_vec_pretty(&latest)?;
         write_private_file_sync(&path, &json)
     }
+
+    /// Persist only the preferred update download source without clobbering
+    /// concurrent changes made by another GUI process.
+    pub fn save_update_source(source: UpdateSource) -> Result<()> {
+        let _guard = crate::common::lock_or_recover(&CONFIG_WRITE_LOCK, "config.write");
+        let path = paths::config_file();
+        let mut latest = match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<Self>(&bytes) {
+                Ok(cfg) => cfg,
+                Err(err) => {
+                    tracing::warn!(
+                        "refusing to overwrite corrupt config file {} while saving update_source: {err}",
+                        path.display()
+                    );
+                    return Ok(());
+                }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(err) => {
+                tracing::warn!(
+                    "skipping update_source save because config file {} could not be read: {err}",
+                    path.display()
+                );
+                return Ok(());
+            }
+        };
+        latest.update_source = source;
+        let json = serde_json::to_vec_pretty(&latest)?;
+        write_private_file_sync(&path, &json)
+    }
 }
 
 #[cfg(test)]
@@ -269,9 +312,26 @@ mod tests {
         assert!(!cfg.auto_start);
         assert!(cfg.show_tray_icon);
         assert_eq!(cfg.tray_open_mode, TrayOpenMode::DoubleClick);
+        assert_eq!(cfg.update_source, UpdateSource::GitHub);
+        assert!(!cfg.high_speed_transfer);
         assert_eq!(cfg.settings_window_pos, None);
         assert_eq!(cfg.send_window_pos, None);
         assert_eq!(cfg.device_name, "TestPC");
+    }
+
+    #[test]
+    fn v240_fields_roundtrip_snake_case() {
+        let cfg = AppConfig {
+            update_source: UpdateSource::Mirror,
+            high_speed_transfer: true,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(json.contains("\"mirror\""));
+        assert!(json.contains("\"high_speed_transfer\":true"));
+        let decoded: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.update_source, UpdateSource::Mirror);
+        assert!(decoded.high_speed_transfer);
     }
 
     #[test]

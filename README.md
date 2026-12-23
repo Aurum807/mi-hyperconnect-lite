@@ -24,7 +24,7 @@
   <img alt="Peak Speed 50-60 MB/s" src="https://img.shields.io/badge/Peak%20Speed-50--60%20MB%2Fs-F59E0B">
   <img alt="Daemon RAM 22.2MB (v2.2.2)" src="https://img.shields.io/badge/RAM-~22.2%20MB%20(Private%20~3.8%20MB)-16A34A">
   <img alt="No Official Binaries or OpenSSL" src="https://img.shields.io/badge/Binaries-Zero%20Official%20%7C%20No%20OpenSSL-2563EB">
-  <img alt="Release v2.3.2" src="https://img.shields.io/badge/Release-v2.3.2-6366F1">
+  <img alt="Release v2.4.0" src="https://img.shields.io/badge/Release-v2.4.0-6366F1">
   <img alt="License MIT" src="https://img.shields.io/badge/License-MIT-0EA5E9">
 </p>
 
@@ -110,7 +110,7 @@ powershell -ExecutionPolicy Bypass -File scripts\bench-memory.ps1 -SampleSeconds
 | `v2.2.0` Rust 后台 (`--daemon`) | 10.0 MB | 20.18 MB | 2.67 MB | 3.54 MB | 0.00% | 仅系统 DLL |
 | **`v2.2.2` Rust 后台 (`--daemon`)** | **10.23 MB** | **22.20 MB** | **3.75 MB** | **4.79 MB** | **0.31%** | **仅系统 DLL** |
 
-> 性能口径说明：上表 Rust 后台内存数据为 **关闭设置窗口后纯 `--daemon` 空闲监听状态**（未连接活跃传输）采样 10 秒所得；已连接与传输中峰值内存未单独做自动化采样；当前版本 `v2.3.1` 含后续安全与可靠性加固，尚未单独复测内存基线。实测传输峰值速度 **`50–60 MB/s`**（Wi-Fi Direct 5 GHz SoftAP / 局域网 8 通道加密 MiExpress TCP；不同手机、路由器与无线网卡环境会有差异）。
+> 性能口径说明：上表 Rust 后台内存数据为 **关闭设置窗口后纯 `--daemon` 空闲监听状态**（未连接活跃传输）采样 10 秒所得；已连接与传输中峰值内存未单独做自动化采样；当前版本 `v2.4.0` 含后续安全与可靠性加固，尚未单独复测内存基线。实测传输峰值速度 **`50–60 MB/s`**（Wi-Fi Direct 5 GHz SoftAP / 局域网 8 通道加密 MiExpress TCP；不同手机、路由器与无线网卡环境会有差异）。
 
 ### 平台功能矩阵
 
@@ -121,10 +121,10 @@ powershell -ExecutionPolicy Bypass -File scripts\bench-memory.ps1 -SampleSeconds
 | `IP_UNICAST_IF` 物理网卡直连绕过代理 | ✅ | —（按系统路由） |
 | 5 GHz Wi-Fi Direct SoftAP 接收（`wlanapi.dll`） | ✅ | —（仅 LAN 模式） |
 | `Zone.Identifier`（Mark-of-the-Web）安全标记 | ✅（NTFS） | — |
-| 私有文件权限保护 | 文件受保护 DACL（`D:P`，目录仅校验非重解析点） | 目录 `0700` / 文件 `0600` |
+| 私有文件权限保护 | DPAPI 加密凭证 + 受保护 DACL（`D:P`） | 目录 `0700` / 文件 `0600` |
 | 原生高 DPI 圆角悬浮窗（`MiSans` + `ab_glyph`） | ✅ | —（日志输出） |
 | 资源管理器经典右键菜单 / 发送到入口 | ✅ | — |
-| 系统托盘交互 | 双击/右键直达设置（无菜单） | 带菜单（支持显示图标） |
+| 系统托盘交互 | 双击模式带右键菜单（打开/发送/退出）；右键模式直开设置 | 带菜单（支持显示图标） |
 
 ### 分层架构
 
@@ -141,7 +141,7 @@ powershell -ExecutionPolicy Bypass -File scripts\bench-memory.ps1 -SampleSeconds
 ### 方式一：下载 Release 一键包（无需配置环境）
 
 1. **建议先停用/卸载原版小米互联**（如无安装可跳过），避免原版 `micont_service` / `MiPcContinuityService` 冲突。
-2. 前往 [**GitHub Releases**](https://github.com/Aurum807/mi-hyperconnect-lite/releases/latest) 下载 **`mi-hyperconnect-win64.zip`**（Linux 用户下载 **`mi-hyperconnect-linux-x86_64.tar.gz`**）与 **`SHA256SUMS.txt`**（本地打包脚本产物为 `MiHyperConnectLite-v2.3.2-win64.zip`；完整变更见 [CHANGELOG.md](CHANGELOG.md)）。
+2. 前往 [**GitHub Releases**](https://github.com/Aurum807/mi-hyperconnect-lite/releases/latest) 下载 **`mi-hyperconnect-win64.zip`**（Linux 用户下载 **`mi-hyperconnect-linux-x86_64.tar.gz`**）与 **`SHA256SUMS.txt`**（本地打包脚本产物为 `MiHyperConnectLite-v2.4.0-win64.zip`；完整变更见 [CHANGELOG.md](CHANGELOG.md)）。
 3. **核对校验值（推荐）**：
    ```powershell
    Get-FileHash -Algorithm SHA256 .\mi-hyperconnect-win64.zip

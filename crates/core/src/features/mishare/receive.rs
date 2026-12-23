@@ -250,7 +250,21 @@ impl MiShare {
         let channel = tokio::select! {
             value = self.session.accept_channel(PC_TRANSFER_SERVICE) => value?,
             value = self.session.accept_channel(TRANSFER_SERVICE) => value?,
-            _ = context.cancelled() => anyhow::bail!("file receive cancelled"),
+            _ = context.cancelled() => {
+                // Distinguish a user-initiated cancel (session still up) from a
+                // session teardown / network switch racing the cancel.
+                tracing::info!(
+                    session = self.session.log_id(),
+                    link_kind = self
+                        .session
+                        .link_kind()
+                        .map(|kind| kind.as_str())
+                        .unwrap_or("none"),
+                    session_closed = self.session.is_closed(),
+                    "[mishare receive] file receive cancelled while waiting for incoming channel"
+                );
+                anyhow::bail!("file receive cancelled")
+            }
         };
         tracing::info!(
             "[mishare receive] session={} claimed incoming SDK channel: service={} link={} channel={}",

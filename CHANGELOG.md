@@ -1,5 +1,40 @@
 # Changelog
 
+## v2.4.0 (2026-12-23)
+
+**新增自动检查更新与国内镜像源滑块 · 「高速传输（Wi-Fi 直连）」默认局域网/热点优先 · DPAPI 凭证加密与五轮审查加固**
+
+### 新功能
+- **自动检查更新与独立更新窗口（`crates/core/src/updater.rs`、`crates/app/src/ui.rs`、`crates/app/src/main.rs`）**：
+  - 启动主界面时后台静默抓取 GitHub Releases 最新稳定版；发现新版本时仅在底栏提示 `发现新版本 vX.Y.Z · 点击更新`，不打断当前操作。
+  - 在设置页最底部新增 **「检查更新」** 按钮：
+    - 检测到新版本时弹出独立浅色新窗口，展示版本对比、发布日期与更新说明，并提供 **「GitHub / 国内镜像（`gh-proxy.com`）」** 滑块切换下载源（偏好自动持久化至 `config.json`）。
+    - 已是最新版本时不弹窗，仅将按钮文本临时切换为绿色 **「已是最新版本」** 3 秒后自动恢复。
+  - 下载过程严格限定 HTTPS 与受信任域名（`github.com`、`api.github.com`、`release-assets.githubusercontent.com`、`objects.githubusercontent.com`、`gh-proxy.com`），流式写入 `.part` 临时文件并校验 `SHA256SUMS.txt` 后才原子落盘，支持取消下载与 Windows 系统代理自动识别。
+  - 新增 `--preview-step 7` 预览参数用于检查新版本更新窗口布局。
+
+### 传输策略与个人热点修复（Issue #2）
+- **新增「高速传输（Wi-Fi 直连）」开关，默认优先局域网/热点（`config.rs`、`session/`、`daemon.rs`、`ui.rs`）**：
+  - 响应社区反馈（Issue #2 评论）：默认 `high_speed_transfer = false`，在已有局域网/热点连接时不主动发起 `SERVER_QUERY(GC-only)` 切换 PC Wi-Fi 至 P2P SoftAP，避免打断当前网络与热点连接；仍保留 `PhysicalSync` 中的 `wifi_proto` 能力声明以防止 HyperOS CN 返回 `LogicalClose(36018)`。
+  - 用户在设置中开启「高速传输（Wi-Fi 直连）」后，实时下发至所有在线会话（无需重连），普通路由器局域网下可按需切换 Wi-Fi Direct 提速；BLE 链路仍自动保留 P2P 升级能力。
+- **识别手机个人热点网关并防止瞬态空接口误杀会话（`discovery.rs`、`logical.rs`、`p2p_win.rs`、`daemon.rs`）**：
+  - 新增跨平台 `is_peer_default_gateway(local_ip, peer_ip)`（Windows 使用 `GetIpAddrTable` + `GetIpForwardTable`，Linux 复用 `/proc/net/route`）。当对端本身就是当前网卡默认网关（即 PC 直接连接手机个人热点）时，即便开启了「高速传输」也跳过 P2P SoftAP 协商并直接走热点链路，同时在 `spawn_inbound_p2p_handler` 增加防御性拦截。
+  - 修复 `MdnsEvent::NetworkChanged([])` 瞬间空接口快照在仍有活跃会话时清空设备表并强制关闭会话导致 `file receive cancelled` 的问题。
+- **设置页布局调整**：微调卡片间距与行高，容纳「高速传输」开关与底栏「检查更新」入口（`WIN_H_SETTINGS` 调整为 `804.0`）。
+
+### 安全、体验与稳定性加固（Issues & 深度审查修复）
+- **DPAPI 凭证加密与安全自愈（`#4a` / `B4` / `B4-IO`）**：Windows 下 `credentials.json`、`device-key.pem` 及扫码暂存凭证改为 `MIHCDP1\0` DPAPI 加密存储，旧明文首次读取自动原地迁移免重登；坏 key 隔离重生成，瞬时 `io::Error` 直接上抛不误轮换设备身份。
+- **剪贴板动态启停与去中继（`#4c`）**：关闭剪贴板同步时不再打开服务或落盘缓存，运行中关闭主动通知手机停发；移除手机 → 手机中继转发。
+- **设置页高 DPI 滚动、设备名编辑与交互完善（`#5` / `#6` / `#8` / `#11` / `B1` / `B9`）**：150% DPI 下自动钳制窗高并支持滚动（`WIN_H_SETTINGS = 888.0`）；新增「本机设备名称」编辑卡片与恢复主机名；Windows 双击模式挂载原生右键菜单（打开主界面/发送文件.../退出）；可点控件补充手型光标；托盘不可用时关窗不再隐藏。
+- **更新校验与可靠性修复（`B2` / `B3` / `B8` / `B10` / `B11` / `N2` / `V7-S1`）**：直连与镜像均强制校验官方 `SHA256SUMS.txt`（无校验一律拒绝下载）；缓存会话失效仅在 Offer/Progress 发出前自动重试；保存配置前直读磁盘合并最新 `update_source`；Networking 被拒及时关闭会话防泄漏；补齐 Linux spawn 环防护、日志脱敏边界及剪贴板/断连计数；卸载脚本（`#4d`）补充交互式清理选项。
+
+### 测试补充
+- 新增 `updater` 单测：`semver_parsing_and_comparison`、`source_url_rewriting_and_validation`、`parse_sha256sums_handles_plain_and_binary_marker`、`parse_windows_proxy_formats`、`parse_release_json_filters_prerelease_and_untrusted_assets`。
+- 新增 `config` 单测：`v240_fields_roundtrip_snake_case`（并扩展旧配置兼容性断言）。
+- 新增 `session::actor::logical` 单测：`inbound_p2p_decision_respects_lan_first_and_hotspot_gateway`。
+
+---
+
 ## v2.3.2 (2026-12-23)
 
 **修复 PC → 手机发送文件卡在“等待对端确认接收”回归 · 修复 Windows Wi-Fi Direct P2P 连接瞬态 `10049` 竞态**

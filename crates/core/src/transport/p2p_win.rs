@@ -430,6 +430,31 @@ mod imp {
             Some(Self { handle, guid })
         }
 
+        /// Open a session bound to a previously captured interface `guid`
+        /// (P0-6) instead of re-selecting the primary interface. Cleanup must
+        /// only ever touch the adapter that joined the P2P profile; on a
+        /// dual-Wi-Fi machine `open_primary` could pick the other, still
+        /// connected adapter and disconnect it by mistake.
+        ///
+        /// Note `WlanOpenHandle` talks to the WLAN service, not the adapter,
+        /// so this can succeed even if the adapter was since removed; the
+        /// subsequent disconnect/delete/connect calls then fail with a
+        /// non-zero rc, which callers log and degrade on (see
+        /// `P2pProfileGuard::cleanup`). `None` means the handle itself could
+        /// not be opened. Handle ownership/`Drop` semantics match
+        /// `open_primary`: the handle is closed exactly once on drop.
+        fn open_guid(guid: Guid) -> Option<Self> {
+            let mut negotiated = 0u32;
+            let mut handle = 0isize;
+            // SAFETY: Out-pointers reference valid writable locals; `reserved` is null per Win32 spec.
+            let rc =
+                unsafe { WlanOpenHandle(2, core::ptr::null_mut(), &mut negotiated, &mut handle) };
+            if rc != 0 || handle == 0 {
+                return None;
+            }
+            Some(Self { handle, guid })
+        }
+
         fn list_profiles(&self) -> Vec<String> {
             let mut list_ptr: *mut WlanProfileInfoList = core::ptr::null_mut();
             // SAFETY: `self.handle` and `self.guid` are valid; `list_ptr` receives a wlanapi buffer.
@@ -881,6 +906,9 @@ mod imp {
         iface: String,
         profile_name: String,
         prev_ssid: Option<String>,
+        /// Interface that joined via the native wlanapi path (P0-6).
+        /// `None` on the netsh fallback path, which never captured a guid.
+        guid: Option<Guid>,
         cleaned: bool,
     }
 
@@ -890,7 +918,21 @@ mod imp {
                 return;
             }
             self.cleaned = true;
-            if let Some(wlan) = WlanSession::open_primary() {
+            // P0-6: when the joining adapter is known, clean up only that
+            // adapter. Deliberately not
+            // `self.guid.and_then(open_guid).or_else(open_primary)`: if
+            // opening the captured guid fails, falling back to the primary
+            // interface could disconnect a different, healthy adapter on a
+            // dual-Wi-Fi machine. That case degrades to the netsh path
+            // below, which is scoped to `self.iface` by name. Only the
+            // netsh-joined guard (`guid: None`, no guid ever captured)
+            // keeps the previous `open_primary` behaviour, so the
+            // single-adapter normal path is unchanged.
+            let wlan = match self.guid {
+                Some(guid) => WlanSession::open_guid(guid),
+                None => WlanSession::open_primary(),
+            };
+            if let Some(wlan) = wlan {
                 let d_rc = wlan.disconnect();
                 let del_rc = wlan.delete_profile(&self.profile_name);
                 if d_rc != 0 {
@@ -1151,6 +1193,8 @@ mod imp {
                         iface: iface.to_string(),
                         profile_name: profile_name.clone(),
                         prev_ssid,
+                        // `Guid` is `Copy`, so `wlan` stays usable below.
+                        guid: Some(wlan.guid),
                         cleaned: false,
                     };
                     let mut connected_issued = false;
@@ -1262,6 +1306,8 @@ mod imp {
             iface: iface.to_string(),
             profile_name: profile_name.clone(),
             prev_ssid,
+            // netsh path never captured an interface guid (P0-6).
+            guid: None,
             cleaned: false,
         };
 
@@ -1518,6 +1564,29 @@ mod imp {
                         ..
                     }) => match UpgradeOffer::decode(&frame) {
                         Ok(Some(offer)) if offer.medium.is_p2p() => {
+                            let is_lan = session.link_kind() == Some(LinkKind::Lan);
+                            let prefer_p2p = session.prefer_p2p_upgrade();
+                            // P2-3: only probe the routing table when the
+                            // result can change the decision below, i.e.
+                            // LAN with P2P upgrade preferred. When
+                            // `!prefer_p2p` the offer is skipped regardless
+                            // of `hotspot_gw`, and when `!is_lan` it is
+                            // never skipped here, so the skip decision is
+                            // identical to probing unconditionally.
+                            let hotspot_gw = is_lan
+                                && prefer_p2p
+                                && crate::discovery::is_peer_default_gateway(
+                                    session.local_ip(),
+                                    session.peer_ip(),
+                                );
+                            if is_lan && (!prefer_p2p || hotspot_gw) {
+                                tracing::info!(
+                                    "[p2p] session={} skipping inbound P2P offer full={full} (prefer_p2p={prefer_p2p}, hotspot_gw={hotspot_gw})",
+                                    session.log_id()
+                                );
+                                let _ = session.cancel_link_upgrade(full).await;
+                                continue;
+                            }
                             if let Err(err) = handle_offer(
                                 &session,
                                 full,

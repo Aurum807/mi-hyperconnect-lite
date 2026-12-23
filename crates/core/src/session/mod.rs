@@ -55,6 +55,9 @@ pub struct ConnectOptions {
     pub wifi_capabilities: Option<WifiCapabilities>,
     /// Local P2P device MAC advertised in inbound GC-only `SERVER_QUERY` replies.
     pub p2p_device_address: Option<String>,
+    /// Allow upgrading an active LAN file transfer to Wi-Fi Direct / P2P SoftAP.
+    /// Defaults to `false` so LAN/personal-hotspot links remain primary unless opted in.
+    pub prefer_p2p_upgrade: bool,
     pub publish_mishare: bool,
     /// Publish the notification service used by the phone's device-info filter.
     pub publish_notifications: bool,
@@ -75,6 +78,7 @@ impl Default for ConnectOptions {
             },
             wifi_capabilities: None,
             p2p_device_address: None,
+            prefer_p2p_upgrade: false,
             publish_mishare: true,
             publish_notifications: true,
             build_region: None,
@@ -133,8 +137,10 @@ struct SessionInner {
     endpoint: DeviceEndpoint,
     route: Mutex<(Ipv4Addr, Ipv4Addr)>,
     p2p_link: Mutex<Option<DirectGroup>>,
+    prefer_p2p_upgrade: AtomicBool,
     lifecycle: Arc<Lifecycle>,
     close: tokio::sync::Mutex<()>,
+    actor_abort: Mutex<Option<tokio::task::AbortHandle>>,
     options: ConnectOptions,
     commands: mpsc::Sender<Command>,
     events: broadcast::Sender<SessionEvent>,

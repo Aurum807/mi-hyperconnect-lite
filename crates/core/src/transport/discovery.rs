@@ -421,6 +421,221 @@ pub fn find_default_gateway_for_lan(
     ))
 }
 
+/// Pure gateway-list decision behind [`is_peer_default_gateway`], split out so
+/// hotspot / multi-NIC cases can be regression-tested without reading the host
+/// routing table. `interface_gateways` holds `(interface local_ip, gateway)`
+/// pairs; `peer_ip` only counts when it is the gateway of the interface that
+/// owns `local_ip`, never when it merely appears as another NIC's (or a VPN
+/// adapter's) gateway.
+fn is_gateway_in_list(
+    local_ip: Ipv4Addr,
+    peer_ip: Ipv4Addr,
+    interface_gateways: &[(Ipv4Addr, Ipv4Addr)],
+) -> bool {
+    if !is_usable_lan_ipv4(local_ip) || !is_usable_lan_ipv4(peer_ip) || local_ip == peer_ip {
+        return false;
+    }
+    interface_gateways
+        .iter()
+        .any(|&(src, gateway)| src == local_ip && gateway == peer_ip)
+}
+
+/// Returns `true` when `peer_ip` is the IPv4 default gateway for the interface
+/// owning `local_ip` (for example, when the PC is connected directly to a phone's
+/// Personal Hotspot). Returns `false` for normal home-router clients where the
+/// router IP differs from the phone IP.
+pub fn is_peer_default_gateway(local_ip: Ipv4Addr, peer_ip: Ipv4Addr) -> bool {
+    if !is_usable_lan_ipv4(local_ip) || !is_usable_lan_ipv4(peer_ip) || local_ip == peer_ip {
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let interface_gateways: Vec<(Ipv4Addr, Ipv4Addr)> =
+            windows_interface_default_gateways(local_ip)
+                .into_iter()
+                .map(|gateway| (local_ip, gateway))
+                .collect();
+        is_gateway_in_list(local_ip, peer_ip, &interface_gateways)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        match find_default_gateway_for_lan(Some(local_ip)).ok().flatten() {
+            Some(pair) => is_gateway_in_list(local_ip, peer_ip, &[pair]),
+            None => false,
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_interface_default_gateways(local_ip: Ipv4Addr) -> Vec<Ipv4Addr> {
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    const MAX_TABLE_BYTES: usize = 1024 * 1024;
+    // P2-4: slack added to the probed table size when allocating, so the
+    // table growing between the size probe and the fill call (new address
+    // or route) does not immediately fail with
+    // `ERROR_INSUFFICIENT_BUFFER`. Allocation stays capped at
+    // `MAX_TABLE_BYTES`.
+    const TABLE_GROWTH_SLACK_BYTES: usize = 4096;
+    // `MIB_IPROUTE_TYPE_INVALID`: route entry is invalid and must not be
+    // treated as a usable default gateway.
+    const MIB_IPROUTE_TYPE_INVALID: u32 = 2;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MibIpAddrRow {
+        dw_addr: u32,
+        dw_index: u32,
+        dw_mask: u32,
+        dw_bcast_addr: u32,
+        dw_reasm_size: u32,
+        unused1: u16,
+        w_type: u16,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MibIpForwardRow {
+        dw_forward_dest: u32,
+        dw_forward_mask: u32,
+        dw_forward_policy: u32,
+        dw_forward_next_hop: u32,
+        dw_forward_if_index: u32,
+        dw_forward_type: u32,
+        dw_forward_proto: u32,
+        dw_forward_age: u32,
+        dw_forward_next_hop_as: u32,
+        dw_forward_metric1: u32,
+        dw_forward_metric2: u32,
+        dw_forward_metric3: u32,
+        dw_forward_metric4: u32,
+        dw_forward_metric5: u32,
+    }
+
+    #[link(name = "iphlpapi")]
+    unsafe extern "system" {
+        fn GetIpAddrTable(p_ip_addr_table: *mut u8, pdw_size: *mut u32, b_order: i32) -> u32;
+        fn GetIpForwardTable(p_ip_forward_table: *mut u8, pdw_size: *mut u32, b_order: i32) -> u32;
+    }
+
+    let local_be = u32::from_ne_bytes(local_ip.octets());
+    let mut if_index: Option<u32> = None;
+
+    let mut addr_size: u32 = 0;
+    // SAFETY: Passing null buffer with `addr_size = 0` queries the required buffer size.
+    let rc = unsafe { GetIpAddrTable(std::ptr::null_mut(), &mut addr_size, 0) };
+    if (rc == ERROR_INSUFFICIENT_BUFFER || rc == 0)
+        && (4..=MAX_TABLE_BYTES).contains(&(addr_size as usize))
+    {
+        for _ in 0..2 {
+            // P2-4: allocate probed size + slack, capped at MAX_TABLE_BYTES.
+            // `saturating_add` keeps a near-`usize::MAX` probed size from
+            // wrapping before the cap is applied.
+            let alloc_bytes = (addr_size as usize)
+                .saturating_add(TABLE_GROWTH_SLACK_BYTES)
+                .min(MAX_TABLE_BYTES);
+            let words = alloc_bytes.div_ceil(4);
+            let mut buf = vec![0u32; words];
+            // Report the full allocation (slack included) so the fill call
+            // can actually use it; `alloc_bytes <= MAX_TABLE_BYTES` fits u32.
+            let mut buf_size = alloc_bytes as u32;
+            // SAFETY: `buf` is 4-byte aligned with at least `buf_size` writable bytes.
+            let rc = unsafe { GetIpAddrTable(buf.as_mut_ptr().cast::<u8>(), &mut buf_size, 0) };
+            if rc == ERROR_INSUFFICIENT_BUFFER {
+                // `buf_size` now holds the newly required size.
+                addr_size = buf_size;
+                if addr_size as usize > MAX_TABLE_BYTES {
+                    break;
+                }
+                continue;
+            }
+            if rc == 0 && (buf_size as usize) >= 4 {
+                let count = buf[0] as usize;
+                let row_size = std::mem::size_of::<MibIpAddrRow>();
+                let max_count = (buf.len().saturating_mul(4).saturating_sub(4)) / row_size;
+                let safe_count = count.min(max_count);
+                // SAFETY: `buf` starts with `u32` count followed by `safe_count` properly
+                // aligned `MibIpAddrRow` entries within `buf`'s allocated bounds.
+                let rows = unsafe {
+                    std::slice::from_raw_parts(
+                        buf.as_ptr().add(1).cast::<MibIpAddrRow>(),
+                        safe_count,
+                    )
+                };
+                if_index = rows
+                    .iter()
+                    .find(|r| r.dw_addr == local_be)
+                    .map(|r| r.dw_index);
+            }
+            break;
+        }
+    }
+
+    let Some(target_if) = if_index else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    let mut fwd_size: u32 = 0;
+    // SAFETY: Passing null buffer with `fwd_size = 0` queries the required buffer size.
+    let rc = unsafe { GetIpForwardTable(std::ptr::null_mut(), &mut fwd_size, 0) };
+    if (rc == ERROR_INSUFFICIENT_BUFFER || rc == 0)
+        && (4..=MAX_TABLE_BYTES).contains(&(fwd_size as usize))
+    {
+        for _ in 0..2 {
+            // P2-4: allocate probed size + slack, capped at MAX_TABLE_BYTES
+            // (see the `GetIpAddrTable` loop above).
+            let alloc_bytes = (fwd_size as usize)
+                .saturating_add(TABLE_GROWTH_SLACK_BYTES)
+                .min(MAX_TABLE_BYTES);
+            let words = alloc_bytes.div_ceil(4);
+            let mut buf = vec![0u32; words];
+            // Report the full allocation (slack included) so the fill call
+            // can actually use it; `alloc_bytes <= MAX_TABLE_BYTES` fits u32.
+            let mut buf_size = alloc_bytes as u32;
+            // SAFETY: `buf` is 4-byte aligned with at least `buf_size` writable bytes.
+            let rc = unsafe { GetIpForwardTable(buf.as_mut_ptr().cast::<u8>(), &mut buf_size, 0) };
+            if rc == ERROR_INSUFFICIENT_BUFFER {
+                // `buf_size` now holds the newly required size.
+                fwd_size = buf_size;
+                if fwd_size as usize > MAX_TABLE_BYTES {
+                    break;
+                }
+                continue;
+            }
+            if rc == 0 && (buf_size as usize) >= 4 {
+                let count = buf[0] as usize;
+                let row_size = std::mem::size_of::<MibIpForwardRow>();
+                let max_count = (buf.len().saturating_mul(4).saturating_sub(4)) / row_size;
+                let safe_count = count.min(max_count);
+                // SAFETY: `buf` starts with `u32` count followed by `safe_count` properly
+                // aligned `MibIpForwardRow` entries within `buf`'s allocated bounds.
+                let rows = unsafe {
+                    std::slice::from_raw_parts(
+                        buf.as_ptr().add(1).cast::<MibIpForwardRow>(),
+                        safe_count,
+                    )
+                };
+                for r in rows {
+                    if r.dw_forward_if_index == target_if
+                        && r.dw_forward_dest == 0
+                        && r.dw_forward_mask == 0
+                        && r.dw_forward_next_hop != 0
+                        // P2-4: skip invalid route entries.
+                        && r.dw_forward_type != MIB_IPROUTE_TYPE_INVALID
+                    {
+                        let gw = Ipv4Addr::from(r.dw_forward_next_hop.to_ne_bytes());
+                        if is_usable_lan_ipv4(gw) && !out.contains(&gw) {
+                            out.push(gw);
+                        }
+                    }
+                }
+            }
+            break;
+        }
+    }
+    out
+}
+
 /// Enumerate physical Wi-Fi interfaces via Linux sysfs (`/sys/class/net/*/phy80211`),
 /// excluding virtual P2P / HyperClix interfaces (`hcp2p*`, `p2p-*`, `xcp*`, `xclab*`).
 pub fn wireless_interfaces() -> Vec<String> {
@@ -1450,6 +1665,128 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gateway_in_list_matches_common_personal_hotspot_subnets() {
+        // (PC address on the hotspot interface, phone acting as gateway)
+        let hotspots = [
+            // Android personal hotspot.
+            (
+                Ipv4Addr::new(192, 168, 43, 100),
+                Ipv4Addr::new(192, 168, 43, 1),
+            ),
+            // Windows Internet Connection Sharing / mobile hotspot host.
+            (
+                Ipv4Addr::new(192, 168, 137, 100),
+                Ipv4Addr::new(192, 168, 137, 1),
+            ),
+            // iPhone personal hotspot (172.20.10.0/28, clients .2-.14).
+            (Ipv4Addr::new(172, 20, 10, 2), Ipv4Addr::new(172, 20, 10, 1)),
+            // Xiaomi hotspot / router-style 192.168.x.1 gateways.
+            (
+                Ipv4Addr::new(192, 168, 31, 100),
+                Ipv4Addr::new(192, 168, 31, 1),
+            ),
+            (
+                Ipv4Addr::new(192, 168, 123, 100),
+                Ipv4Addr::new(192, 168, 123, 1),
+            ),
+        ];
+        for (local_ip, gateway) in hotspots {
+            assert!(
+                is_gateway_in_list(local_ip, gateway, &[(local_ip, gateway)]),
+                "hotspot gateway {gateway} for local {local_ip} must match"
+            );
+            // A neighbouring hotspot client is not the gateway.
+            let mut client = gateway.octets();
+            client[3] = client[3].saturating_add(50);
+            assert!(!is_gateway_in_list(
+                local_ip,
+                Ipv4Addr::from(client),
+                &[(local_ip, gateway)]
+            ));
+        }
+    }
+
+    #[test]
+    fn gateway_in_list_requires_gateway_on_the_same_interface() {
+        // Ethernet + WLAN hotspot + VPN virtual adapter coexisting, each with
+        // its own default gateway record.
+        let eth_local = Ipv4Addr::new(192, 168, 1, 10);
+        let eth_gateway = Ipv4Addr::new(192, 168, 1, 1);
+        let wlan_local = Ipv4Addr::new(192, 168, 43, 100);
+        let wlan_gateway = Ipv4Addr::new(192, 168, 43, 1);
+        let vpn_local = Ipv4Addr::new(10, 8, 0, 2);
+        let vpn_gateway = Ipv4Addr::new(10, 8, 0, 1);
+        let gateways = [
+            (vpn_local, vpn_gateway),
+            (eth_local, eth_gateway),
+            (wlan_local, wlan_gateway),
+        ];
+
+        // Hit: peer is the gateway of the interface owning local_ip, even
+        // when it is not the first / lowest-metric record in the list.
+        assert!(is_gateway_in_list(wlan_local, wlan_gateway, &gateways));
+        assert!(is_gateway_in_list(eth_local, eth_gateway, &gateways));
+
+        // Miss: the same gateway IP belongs to a different interface, so a
+        // phone reachable via Ethernet is not that interface's gateway.
+        assert!(!is_gateway_in_list(eth_local, wlan_gateway, &gateways));
+        assert!(!is_gateway_in_list(wlan_local, vpn_gateway, &gateways));
+        assert!(!is_gateway_in_list(vpn_local, eth_gateway, &gateways));
+
+        // Miss: peer is an ordinary LAN client, not any recorded gateway.
+        assert!(!is_gateway_in_list(
+            eth_local,
+            Ipv4Addr::new(192, 168, 1, 50),
+            &gateways
+        ));
+        assert!(!is_gateway_in_list(
+            wlan_local,
+            Ipv4Addr::new(192, 168, 43, 2),
+            &gateways
+        ));
+
+        // Miss: no gateway records at all (e.g. route table unreadable).
+        assert!(!is_gateway_in_list(wlan_local, wlan_gateway, &[]));
+    }
+
+    #[test]
+    fn gateway_in_list_rejects_self_and_unusable_addresses() {
+        let local_ip = Ipv4Addr::new(192, 168, 43, 100);
+        let gateway = Ipv4Addr::new(192, 168, 43, 1);
+        // Peer == local address never counts, even if listed as a gateway.
+        assert!(!is_gateway_in_list(
+            local_ip,
+            local_ip,
+            &[(local_ip, local_ip)]
+        ));
+        // Loopback / unspecified peers never count.
+        assert!(!is_gateway_in_list(
+            local_ip,
+            Ipv4Addr::LOCALHOST,
+            &[(local_ip, Ipv4Addr::LOCALHOST)]
+        ));
+        assert!(!is_gateway_in_list(
+            local_ip,
+            Ipv4Addr::UNSPECIFIED,
+            &[(local_ip, Ipv4Addr::UNSPECIFIED)]
+        ));
+        // The temporary Wi-Fi Direct subnet (192.168.49.0/24) is excluded.
+        let p2p_local = Ipv4Addr::new(192, 168, 49, 2);
+        let p2p_gateway = Ipv4Addr::new(192, 168, 49, 1);
+        assert!(!is_gateway_in_list(
+            p2p_local,
+            p2p_gateway,
+            &[(p2p_local, p2p_gateway)]
+        ));
+        // Sanity: the ordinary hotspot pair still matches.
+        assert!(is_gateway_in_list(
+            local_ip,
+            gateway,
+            &[(local_ip, gateway)]
+        ));
     }
 
     #[test]

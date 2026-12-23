@@ -205,9 +205,8 @@ pub fn redact_sensitive_with_context(
         }
     }
     // Redact Windows/Unix user paths case-insensitively: C:\Users\<name> -> C:\Users\***
-    s = redact_path_segment(&s, "\\Users\\");
-    s = redact_path_segment(&s, "/home/");
-    s = redact_path_segment(&s, "/Users/");
+    // Mixed separators (C:/Users\<name>/..., /home\<name>) are handled by the same scan.
+    s = redact_user_path_segments(&s);
     // Redact common key=value, key: value, or JSON secret fields case-insensitively.
     s = redact_all_kv(&s);
     // Redact IPv6 (before IPv4 so `::ffff:192.168.1.1` masks cleanly), private LAN IPv4, MAC, and email.
@@ -279,28 +278,234 @@ fn replace_literal_ci(
     out
 }
 
-fn redact_path_segment(input: &str, marker: &str) -> String {
-    let mut out = String::with_capacity(input.len());
+fn is_path_separator(c: char) -> bool {
+    matches!(c, '\\' | '/')
+}
+
+/// If a `Users`/`home` directory name starts at `pos`, return the byte index just past
+/// the separator run that follows it (the start of the username segment).
+///
+/// The directory name must sit on a word boundary and be followed by a path separator,
+/// so plain prose such as "Users are ..." or "at home today" never matches, while any
+/// separator combination does: `\Users\`, `/Users\`, `C:/Users/`, `/home\`, and even the
+/// doubled separator of an escaped path (`C:\\Users\\<name>`).
+fn user_dir_segment_start(input: &str, pos: usize) -> Option<usize> {
+    let prev_is_word = input[..pos]
+        .chars()
+        .next_back()
+        .is_some_and(|c| c.is_alphanumeric() || c == '_');
+    if prev_is_word {
+        return None;
+    }
     let bytes = input.as_bytes();
-    let mbytes = marker.as_bytes();
+    let name_len = ["users", "home"].iter().find_map(|name| {
+        let end = pos + name.len();
+        (end < bytes.len()
+            && bytes[pos..end].eq_ignore_ascii_case(name.as_bytes())
+            && is_path_separator(bytes[end] as char))
+        .then_some(name.len())
+    })?;
+    let mut seg_start = pos + name_len;
+    while seg_start < bytes.len() && is_path_separator(bytes[seg_start] as char) {
+        seg_start += 1;
+    }
+    Some(seg_start)
+}
+
+/// Characters that end a terminal (no following subdirectory) user path.
+fn is_username_terminator(c: char) -> bool {
+    matches!(
+        c,
+        '\r' | '\n' | '"' | '\'' | ',' | ';' | ')' | ']' | '&' | '|' | '<' | '>' | '{' | '}' | '`'
+    ) || is_path_separator(c)
+}
+
+/// Parse one space-separated continuation token of a multi-word username
+/// (`Smith` in `John Smith`, `(Work)`, `[1]`) starting at `start`.
+/// Returns the byte index just past the token, or `None` if the text there is not
+/// name-like (e.g. the `dev=...` key/value pair following `/home/eve dev=PC`).
+fn username_continuation_token_end(after: &str, start: usize) -> Option<usize> {
+    let mut chars = after[start..].char_indices().peekable();
+    let (_, first) = chars.peek().copied()?;
+    if !(first.is_alphanumeric() || matches!(first, '(' | '[')) {
+        return None;
+    }
+    let mut end = start;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut has_alphanumeric = false;
+    let mut prev: Option<char> = None;
+    while let Some((rel, c)) = chars.next() {
+        let idx = start + rel;
+        let next = chars.peek().map(|&(_, c)| c);
+        let inside_brackets = paren_depth > 0 || bracket_depth > 0;
+        let consumed = match c {
+            c if c.is_alphanumeric() => {
+                has_alphanumeric = true;
+                true
+            }
+            '.' | '_' | '-' | '@' | '+' => true,
+            // Internal apostrophe (O'Connor); a wrapping quote ends the token.
+            '\'' => {
+                prev.is_some_and(|p| p.is_alphanumeric())
+                    && next.is_some_and(|n| n.is_alphanumeric())
+            }
+            '(' => {
+                paren_depth += 1;
+                true
+            }
+            '[' => {
+                bracket_depth += 1;
+                true
+            }
+            ')' if paren_depth > 0 => {
+                paren_depth -= 1;
+                true
+            }
+            ']' if bracket_depth > 0 => {
+                bracket_depth -= 1;
+                true
+            }
+            // Spaces inside a parenthesised/bracketed suffix belong to the name:
+            // `User (Work Stuff)`.
+            ' ' if inside_brackets => true,
+            _ => false,
+        };
+        if !consumed {
+            break;
+        }
+        end = idx + c.len_utf8();
+        prev = Some(c);
+    }
+    if !has_alphanumeric || end == start {
+        return None;
+    }
+    // An unbalanced `(Work` / `[1` only counts when the path ends right there;
+    // followed by more prose it is a parenthetical remark, not part of the name.
+    if paren_depth > 0 || bracket_depth > 0 {
+        let followed_by_terminator = after[end..]
+            .chars()
+            .next()
+            .is_none_or(is_username_terminator);
+        if !followed_by_terminator {
+            return None;
+        }
+    }
+    Some(end)
+}
+
+/// Try to extend a username over the space at `space_start` (`John` + ` Smith`).
+/// A continuation token is only taken when the whole remaining name ends at a path
+/// separator, a delimiter (quote/comma/semicolon/unmatched bracket), or end of line,
+/// so following prose or `key=value` text is preserved. At most `remaining` further
+/// tokens are taken, bounding how much trailing prose can be swallowed.
+fn username_continuation_end(after: &str, space_start: usize, remaining: usize) -> Option<usize> {
+    if remaining == 0 {
+        return None;
+    }
+    let token_start = space_start
+        + after[space_start..]
+            .chars()
+            .take_while(|&c| c == ' ')
+            .count();
+    let token_end = username_continuation_token_end(after, token_start)?;
+    if remaining == 1 {
+        // Last permitted token: take it even if more words follow, rather than
+        // leaking the whole multi-word name for exceeding the cap.
+        return Some(token_end);
+    }
+    match after[token_end..].chars().next() {
+        None => Some(token_end),
+        Some(c) if is_username_terminator(c) => Some(token_end),
+        Some(' ') => {
+            let after_spaces =
+                token_end + after[token_end..].chars().take_while(|&c| c == ' ').count();
+            match after[after_spaces..].chars().next() {
+                // `John Smith "` / `John Smith ,`: name ends before the spaces.
+                None => Some(token_end),
+                Some(c) if is_username_terminator(c) => Some(token_end),
+                Some(_) => username_continuation_end(after, token_end, remaining - 1),
+            }
+        }
+        // `dev=PC`, `PC: ...`: not part of a username.
+        Some(_) => None,
+    }
+}
+
+/// Byte length of the username segment at the start of `after` (the text right after
+/// `Users\` / `home/`). Handles names containing spaces, apostrophes (`O'Connor`),
+/// parentheses (`User (Work)`) and brackets (`User [1]`), whether followed by a
+/// subdirectory separator or terminated by end of line, a quote, or `,`/`;`.
+fn username_segment_len(after: &str) -> usize {
+    // First token: permissive, as in a real path segment, but stop at separators,
+    // whitespace, delimiters, unmatched closing brackets and wrapping quotes.
+    let mut end = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut prev: Option<char> = None;
+    let mut chars = after.char_indices().peekable();
+    while let Some((idx, c)) = chars.next() {
+        let next = chars.peek().map(|&(_, c)| c);
+        let consumed = match c {
+            c if is_path_separator(c) || c.is_whitespace() => false,
+            '"' | ',' | ';' => false,
+            '\'' => {
+                prev.is_some_and(|p| p.is_alphanumeric())
+                    && next.is_some_and(|n| n.is_alphanumeric())
+            }
+            '(' => {
+                paren_depth += 1;
+                true
+            }
+            '[' => {
+                bracket_depth += 1;
+                true
+            }
+            ')' if paren_depth > 0 => {
+                paren_depth -= 1;
+                true
+            }
+            ']' if bracket_depth > 0 => {
+                bracket_depth -= 1;
+                true
+            }
+            ')' | ']' => false,
+            _ => true,
+        };
+        if !consumed {
+            break;
+        }
+        end = idx + c.len_utf8();
+        prev = Some(c);
+    }
+    if end == 0 {
+        return 0;
+    }
+    // Multi-word names: `John Smith`, `User (Work)`, `Mary Jane Watson`.
+    // Cap the total at 4 space-separated tokens so a terminal path followed by a
+    // sentence cannot swallow the whole line.
+    if after[end..].starts_with(' ')
+        && let Some(extended) = username_continuation_end(after, end, 3)
+    {
+        end = extended;
+    }
+    end
+}
+
+/// Mask the username segment after every `Users`/`home` directory component:
+/// `C:\Users\John Smith\AppData` and `"C:/Users\John Smith"` both become `***`-masked
+/// while separators, subdirectories and surrounding text are preserved.
+fn redact_user_path_segments(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
     let mut pos = 0usize;
-    while pos < bytes.len() {
-        if pos + mbytes.len() <= bytes.len()
-            && bytes[pos..pos + mbytes.len()].eq_ignore_ascii_case(mbytes)
-        {
-            let end_marker = pos + mbytes.len();
-            out.push_str(&input[pos..end_marker]);
-            let after = &input[end_marker..];
-            let end_word = after
-                .find(|c: char| {
-                    c.is_whitespace()
-                        || matches!(c, '\\' | '/' | '"' | '\'' | ',' | ')' | ']' | ';')
-                })
-                .unwrap_or(after.len());
-            if end_word > 0 {
+    while pos < input.len() {
+        if let Some(seg_start) = user_dir_segment_start(input, pos) {
+            out.push_str(&input[pos..seg_start]);
+            let seg_len = username_segment_len(&input[seg_start..]);
+            if seg_len > 0 {
                 out.push_str("***");
             }
-            pos = end_marker + end_word;
+            pos = seg_start + seg_len;
         } else if let Some(ch) = input[pos..].chars().next() {
             out.push(ch);
             pos += ch.len_utf8();
@@ -815,7 +1020,18 @@ pub fn analyze_log_text(
         {
             stats.transfers_failed += 1;
         }
+        // Clipboard sync lines emitted by daemon.rs (one count per line, so a line
+        // matching several patterns is never double-counted):
+        //   inbound text/image:  已同步来自 {peer} 的文本剪贴板。/ 的图片剪贴板。
+        //   inbound files:       收到来自 {peer} 的 {count} 个剪贴板文件。
+        //   outbound text/image: 已同步文本剪贴板至 {target}。/ 已同步图片剪贴板至 {target}。
+        // The first/last patterns keep older log wordings countable.
         if line.contains("已同步来自对端的")
+            || line.contains("的文本剪贴板")
+            || line.contains("的图片剪贴板")
+            || line.contains("个剪贴板文件")
+            || line.contains("已同步文本剪贴板至")
+            || line.contains("已同步图片剪贴板至")
             || line.contains("剪贴板至对端")
             || line.contains("ClipboardToast")
         {
@@ -868,7 +1084,14 @@ pub fn analyze_log_text(
             net_changes += 1;
             ev_net = clip_line(line);
         }
-        if line.contains("Physical link timed out") || line.contains("active session disconnected")
+        // daemon.rs logs one disconnect as two adjacent lines:
+        //   WARN peer disconnected: {name} ({ip}:{port}): {reason}
+        //   INFO ui: 设备 {name} 已断开：{reason}
+        // Count the daemon line only; the 已断开 line is its UI echo and would
+        // double-count (its reason may itself contain "Physical link timed out").
+        if line.contains("peer disconnected:")
+            || line.contains("active session disconnected")
+            || (line.contains("Physical link timed out") && !line.contains("已断开："))
         {
             stats.disconnect_count += 1;
             ev_disc = clip_line(line);
@@ -1663,6 +1886,116 @@ mod tests {
         assert!(masked.contains("Cookie: ***"), "got:\n{masked}");
         assert!(masked.contains("src:[IPV6]"), "got:\n{masked}");
         assert!(masked.contains("id:[IPV6]"), "got:\n{masked}");
+    }
+
+    #[test]
+    fn redacts_mixed_separator_user_paths() {
+        for raw in [
+            r"a=C:/Users\John Smith/AppData\Local",
+            r"b=C:\Users/John Smith\AppData\Local",
+            r"c=/home\John Smith/data",
+            r"d=\home/John Smith\data",
+            r"e=C:/home\John Smith/data",
+        ] {
+            let masked = redact_sensitive(raw);
+            assert!(!masked.contains("John"), "got: {masked}");
+            assert!(!masked.contains("Smith"), "got: {masked}");
+            assert!(masked.contains("***"), "got: {masked}");
+        }
+        let masked = redact_sensitive(r"a=C:/Users\John Smith/AppData\Local");
+        assert!(
+            masked.contains(r"C:/Users\***/AppData\Local"),
+            "got: {masked}"
+        );
+    }
+
+    #[test]
+    fn redacts_terminal_user_paths_at_delimiters() {
+        // No subdirectory after the username: line end, wrapping quotes and
+        // comma/semicolon delimiters must still mask the whole multi-word name.
+        for raw in [
+            r"path=C:\Users\John Smith",
+            "path=C:\\Users\\John Smith\nnext line",
+            r#"path="C:\Users\John Smith" done"#,
+            r"path='C:\Users\John Smith' done",
+            r"path=C:\Users\John Smith, retry later",
+            r"path=C:\Users\John Smith; retry later",
+            r"path=(C:\Users\John Smith) done",
+            "home=/home/John Smith",
+        ] {
+            let masked = redact_sensitive(raw);
+            assert!(!masked.contains("John"), "got: {masked}");
+            assert!(!masked.contains("Smith"), "got: {masked}");
+            assert!(masked.contains("***"), "got: {masked}");
+        }
+        let masked = redact_sensitive(r"path=C:\Users\John Smith, retry later");
+        assert!(masked.contains(", retry later"), "got: {masked}");
+        let masked = redact_sensitive("path=C:\\Users\\John Smith\nnext line");
+        assert!(masked.contains("\nnext line"), "got: {masked}");
+    }
+
+    #[test]
+    fn redacts_usernames_with_apostrophe_parens_and_brackets() {
+        for (raw, fragments) in [
+            (r"a=C:\Users\O'Connor\AppData", &["O'Connor", "Connor"][..]),
+            (r#"a="C:\Users\O'Connor""#, &["O'Connor", "Connor"][..]),
+            (r"a='C:\Users\O'Connor'", &["O'Connor", "Connor"][..]),
+            // Note: bare "User" is not a leak fragment here — it is a substring of
+            // the preserved `\Users\` path marker itself. The full username and its
+            // distinctive suffix must still be absent.
+            (
+                r"b=C:\Users\User (Work)\AppData",
+                &["User (Work)", "(Work)", "Work"][..],
+            ),
+            (
+                r#"b="C:\Users\User (Work)""#,
+                &["User (Work)", "(Work)", "Work"][..],
+            ),
+            (r"c=C:\Users\User [1]\AppData", &["User [1]", "[1]"][..]),
+            (r"c=C:\Users\User [1], done", &["User [1]", "[1]"][..]),
+        ] {
+            let masked = redact_sensitive(raw);
+            for fragment in fragments {
+                assert!(
+                    !masked.contains(fragment),
+                    "fragment `{fragment}` leaked in: {masked}"
+                );
+            }
+            assert!(masked.contains("***"), "got: {masked}");
+        }
+        let masked = redact_sensitive(r"b=C:\Users\User (Work)\AppData");
+        assert!(masked.contains(r"C:\Users\***\AppData"), "got: {masked}");
+    }
+
+    #[test]
+    fn does_not_redact_plain_users_or_home_words_in_prose() {
+        let prose = "Users are happy at home today; the Users folder and home page stay.";
+        assert_eq!(redact_sensitive(prose), prose);
+        // A single-word terminal username must not swallow following key=value text.
+        let masked = redact_sensitive(r"u=/home/eve dev=Alice-Laptop on PC: MiPcContinuity");
+        assert!(!masked.contains("eve"), "got: {masked}");
+        assert!(masked.contains("dev=Alice-Laptop"), "got: {masked}");
+        assert!(masked.contains("on PC: MiPcContinuity"), "got: {masked}");
+    }
+
+    #[test]
+    fn counts_inbound_outbound_clipboard_and_daemon_disconnect() {
+        // Verbatim daemon.rs log wordings, including the UI echo line that
+        // accompanies each daemon disconnect line.
+        let log = "\
+2026-12-23T10:00:00Z INFO ui: 已同步来自 Xiaomi Pad 的文本剪贴板。
+2026-12-23T10:00:01Z INFO ui: 已同步来自 Xiaomi Pad 的图片剪贴板。
+2026-12-23T10:00:02Z INFO ui: 已同步文本剪贴板至 Xiaomi Pad。
+2026-12-23T10:00:03Z INFO ui: 已同步图片剪贴板至 Xiaomi Pad。
+2026-12-23T10:00:04Z INFO ui: 收到来自 Xiaomi Pad 的 3 个剪贴板文件。
+2026-12-23T10:00:05Z WARN daemon: peer disconnected: Xiaomi Pad (192.168.1.25:54626): session closed
+2026-12-23T10:00:05Z INFO ui: 设备 Xiaomi Pad 已断开：session closed
+2026-12-23T10:00:06Z WARN daemon: peer disconnected: Xiaomi Phone (192.168.1.26:54626): Physical link timed out: peer offline
+2026-12-23T10:00:06Z INFO ui: 设备 Xiaomi Phone 已断开：Physical link timed out: peer offline
+";
+        let report = analyze_log_text(log, "daemon.log".into(), 1024, vec![], vec![]);
+        assert_eq!(report.stats.clipboard_sync_count, 5);
+        assert_eq!(report.stats.disconnect_count, 2);
     }
 
     #[test]

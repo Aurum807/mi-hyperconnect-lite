@@ -2,7 +2,10 @@
 use super::http::{account_post, build_no_redirect_client, required};
 use crate::{
     Result,
-    common::{ensure_private_dir_sync, epoch_secs, save_private, write_private_file_sync},
+    common::{
+        ensure_private_dir_sync, epoch_secs, load_secret, save_private, save_secret,
+        write_private_file_sync,
+    },
 };
 use anyhow::{Context, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -244,7 +247,7 @@ pub struct Credentials {
 
 impl Credentials {
     pub async fn load(directory: impl AsRef<Path>) -> Result<Self> {
-        let bytes = tokio::fs::read(directory.as_ref().join("credentials.json"))
+        let bytes = load_secret(&directory.as_ref().join("credentials.json"))
             .await
             .context("read account credentials")?;
         Ok(serde_json::from_slice(&bytes)?)
@@ -256,6 +259,88 @@ impl Credentials {
             self.service_token, self.c_user_id
         )
     }
+}
+
+/// True when any cause in `err`'s chain is a [`std::io::Error`].
+///
+/// This separates a transient filesystem failure (antivirus lock, permission
+/// or sharing violation, interrupted read) from corrupt key material: the
+/// former must propagate so the caller can retry, the latter may be
+/// quarantined and regenerated. DPAPI decryption failures are plain
+/// `anyhow!` messages built in `common::dpapi::transform` and never wrap an
+/// `io::Error`, so they are not mistaken for transient I/O here; the only
+/// `io::Error` source in the load path is the `std::fs::read` inside
+/// `read_secret_file_sync`.
+fn error_chain_contains_io(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.downcast_ref::<std::io::Error>().is_some())
+}
+
+/// Loads the stored device private key, generating and saving a fresh one
+/// when none exists or the stored material is undecryptable/unparseable
+/// (the broken key and its cert3 are quarantined as `.broken.<epoch>`).
+///
+/// A transient I/O error while probing or reading an existing key is
+/// returned untouched — never treated as "no key" and never quarantined —
+/// because the key may be intact and rotating it would destroy the device
+/// identity with no automatic recovery.
+async fn load_or_regenerate_device_key(directory: &Path) -> Result<SigningKey> {
+    let key_path = directory.join("device-key.pem");
+    // `try_exists`, not `exists`: a probe that fails with a permission/I/O
+    // error must surface instead of silently reading as "absent" and
+    // overwriting a possibly intact key with a fresh one.
+    let key_present = key_path
+        .try_exists()
+        .with_context(|| format!("probe existing device key {}", key_path.display()))?;
+    let existing_key = if key_present {
+        match load_secret(&key_path)
+            .await
+            .and_then(|bytes| {
+                String::from_utf8(bytes).context("stored private key is not valid UTF-8")
+            })
+            .and_then(|pem| {
+                SigningKey::from_pkcs8_pem(&pem)
+                    .map_err(|e| anyhow::anyhow!("invalid stored private key: {e}"))
+            }) {
+            Ok(pkey) => Some(pkey),
+            Err(err) if error_chain_contains_io(&err) => {
+                return Err(err)
+                    .with_context(|| format!("read existing device key {}", key_path.display()));
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "existing device key {} could not be loaded ({err:#}); quarantining and regenerating",
+                    key_path.display()
+                );
+                let suffix = epoch_secs();
+                let _ = tokio::fs::rename(
+                    &key_path,
+                    directory.join(format!("device-key.pem.broken.{suffix}")),
+                )
+                .await;
+                let cert3_path = directory.join("cert3.pem");
+                if cert3_path.exists() {
+                    let _ = tokio::fs::rename(
+                        &cert3_path,
+                        directory.join(format!("cert3.pem.broken.{suffix}")),
+                    )
+                    .await;
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(pkey) = existing_key {
+        return Ok(pkey);
+    }
+    let pkey = SigningKey::generate();
+    let pem = pkey
+        .to_pkcs8_pem(LineEnding::LF)
+        .map_err(|e| anyhow::anyhow!("encode private key PEM failed: {e}"))?;
+    save_secret(&key_path, pem.as_bytes()).await?;
+    Ok(pkey)
 }
 
 #[derive(Clone)]
@@ -316,7 +401,8 @@ impl Account {
             ),
             "local profile must be PC (4) or OTHER_PC (21)"
         );
-        let key_pem = tokio::fs::read_to_string(directory.join("device-key.pem")).await?;
+        let key_pem = String::from_utf8(load_secret(&directory.join("device-key.pem")).await?)
+            .context("device private key is not valid UTF-8")?;
         let pkey = SigningKey::from_pkcs8_pem(&key_pem)
             .map_err(|e| anyhow::anyhow!("failed to parse PKCS#8 device private key: {e}"))?;
         let cert2 = Certificate::from_pem(&tokio::fs::read(directory.join("cert2.pem")).await?)?;
@@ -507,19 +593,7 @@ impl Account {
             ),
             "local profile must be PC (4) or OTHER_PC (21)"
         );
-        let key_path = directory.join("device-key.pem");
-        let pkey = if key_path.exists() {
-            let pem = tokio::fs::read_to_string(&key_path).await?;
-            SigningKey::from_pkcs8_pem(&pem)
-                .map_err(|e| anyhow::anyhow!("invalid stored private key: {e}"))?
-        } else {
-            let pkey = SigningKey::generate();
-            let pem = pkey
-                .to_pkcs8_pem(LineEnding::LF)
-                .map_err(|e| anyhow::anyhow!("encode private key PEM failed: {e}"))?;
-            save_private(&key_path, pem.as_bytes()).await?;
-            pkey
-        };
+        let pkey = load_or_regenerate_device_key(directory).await?;
         let csr = build_csr_pem(
             &device_subject(&credentials.user_id, device_id, device_type),
             &pkey,
@@ -737,7 +811,7 @@ impl AccountStore {
         let id = format!("{}-{}", credentials.user_id.trim(), profile.slug());
         let target_dir = self.account_dir(&id)?;
         ensure_private_dir_sync(&target_dir)?;
-        save_private(
+        save_secret(
             &target_dir.join("credentials.json"),
             &serde_json::to_vec_pretty(credentials)?,
         )
@@ -801,7 +875,7 @@ impl AccountStore {
         let target_dir = self.account_dir(&id)?;
         let existed_before = target_dir.exists();
         ensure_private_dir_sync(&target_dir)?;
-        save_private(
+        save_secret(
             &target_dir.join("credentials.json"),
             &serde_json::to_vec_pretty(credentials)?,
         )
@@ -1014,5 +1088,104 @@ mod tests {
         assert!(!kept_path.exists());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn broken_entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".broken."))
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn io_error_classification_distinguishes_dpapi_and_parse_failures() {
+        let io_err = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "locked by another process",
+        ))
+        .context("read existing device key");
+        assert!(error_chain_contains_io(&io_err));
+
+        // DPAPI failures are plain anyhow messages (see
+        // `common::dpapi::transform`); they must stay on the
+        // quarantine-and-regenerate path, not the transient-I/O path.
+        let dpapi_err = anyhow::anyhow!("DPAPI decryption failed (win32 error 0x80090005)");
+        assert!(!error_chain_contains_io(&dpapi_err));
+
+        let utf8_err = String::from_utf8(vec![0xff, 0xfe])
+            .context("stored private key is not valid UTF-8")
+            .unwrap_err();
+        assert!(!error_chain_contains_io(&utf8_err));
+    }
+
+    #[tokio::test]
+    async fn corrupt_device_key_is_quarantined_and_regenerated() {
+        let dir = std::env::temp_dir().join(format!("mhc-broken-key-{}", uuid::Uuid::new_v4()));
+        // Private dir (0700 on Unix): a plain create_dir_all under a loose
+        // umask is group/world-writable and save_secret refuses to use it.
+        ensure_private_dir_sync(&dir).unwrap();
+        std::fs::write(dir.join("device-key.pem"), b"\xff\xfenot a pem").unwrap();
+        std::fs::write(dir.join("cert3.pem"), b"stale cert").unwrap();
+
+        let pkey = load_or_regenerate_device_key(&dir).await.unwrap();
+
+        let broken = broken_entries(&dir);
+        assert_eq!(broken.len(), 2, "key and cert3 quarantined: {broken:?}");
+        assert!(
+            broken
+                .iter()
+                .any(|name| name.starts_with("device-key.pem.broken."))
+        );
+        assert!(
+            broken
+                .iter()
+                .any(|name| name.starts_with("cert3.pem.broken."))
+        );
+
+        // The regenerated key is on disk, loadable, and stable across loads.
+        let pem =
+            String::from_utf8(load_secret(&dir.join("device-key.pem")).await.unwrap()).unwrap();
+        let stored = SigningKey::from_pkcs8_pem(&pem).unwrap();
+        assert!(stored.verifying_key() == pkey.verifying_key());
+        let reloaded = load_or_regenerate_device_key(&dir).await.unwrap();
+        assert!(reloaded.verifying_key() == pkey.verifying_key());
+        assert_eq!(broken_entries(&dir).len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn io_error_loading_device_key_propagates_without_quarantine_or_overwrite() {
+        let dir = std::env::temp_dir().join(format!("mhc-io-key-{}", uuid::Uuid::new_v4()));
+        // A directory where the key file should be makes the read fail with
+        // a real io::Error (EISDIR on Linux, PermissionDenied on Windows),
+        // standing in for a transient lock/permission failure.
+        ensure_private_dir_sync(&dir).unwrap();
+        let key_path = dir.join("device-key.pem");
+        std::fs::create_dir(&key_path).unwrap();
+        std::fs::write(key_path.join("marker"), b"untouched").unwrap();
+        std::fs::write(dir.join("cert3.pem"), b"existing cert").unwrap();
+
+        let err = load_or_regenerate_device_key(&dir)
+            .await
+            .expect_err("I/O failure must propagate instead of regenerating");
+        assert!(error_chain_contains_io(&err), "unexpected error: {err:#}");
+
+        assert!(key_path.is_dir(), "original path must not be renamed away");
+        assert_eq!(
+            std::fs::read(key_path.join("marker")).unwrap(),
+            b"untouched"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("cert3.pem")).unwrap(),
+            b"existing cert"
+        );
+        assert!(broken_entries(&dir).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

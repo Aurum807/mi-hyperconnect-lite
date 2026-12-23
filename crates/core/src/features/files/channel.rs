@@ -241,6 +241,7 @@ pub(crate) async fn receive_file_limited(
     .await;
     if result.is_err() {
         let _ = channel.send_raw(&files::event(task, FAILED)).await;
+        drop(file);
         let _ = tokio::fs::remove_file(destination).await;
     }
     result

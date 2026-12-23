@@ -1,7 +1,11 @@
 //! Cross-platform system tray icon matching Mi HyperConnect Lite's `logo.svg`.
-//! On Windows, attaches NO right-click popup menu in either mode so:
-//!   - DoubleClick mode: left double-click opens Settings; right-click does nothing.
+//!   - DoubleClick mode: left double-click opens Settings; right-click shows the
+//!     native menu （打开主界面 / 发送文件... / 退出小米互联轻量版）.
 //!   - RightClick mode : single right-click (button up) directly opens Settings.
+//!     On Windows no menu is attached in this mode; on non-Windows (Linux
+//!     AppIndicator) the menu stays attached in both modes, as in the baseline,
+//!     because some desktop environments only expose the tray icon through its
+//!     menu (an icon without one may not show or accept clicks).
 //!
 //! Uses a single global `TrayIconEvent` dispatcher backed by atomics/mutexes so
 //! `tray-icon`'s `OnceCell` handler never goes stale when toggling modes or visibility.
@@ -13,11 +17,9 @@ use std::sync::{
     atomic::{AtomicU8, Ordering},
     mpsc,
 };
-#[cfg(not(target_os = "windows"))]
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-#[cfg_attr(target_os = "windows", allow(dead_code))]
 pub enum TrayAction {
     ShowSend,
     ShowHub,
@@ -66,10 +68,17 @@ fn tooltip_for_mode(mode: TrayOpenMode) -> &'static str {
     }
 }
 
+struct TrayMenuIds {
+    open: MenuId,
+    send: MenuId,
+    quit: MenuId,
+}
+
 struct SharedTrayDispatch {
     mode: AtomicU8,
     tx: Mutex<Option<mpsc::Sender<TrayAction>>>,
     wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    menu_ids: Mutex<Option<TrayMenuIds>>,
 }
 
 static INIT_HANDLER: Once = Once::new();
@@ -78,6 +87,7 @@ static DISPATCH: std::sync::LazyLock<SharedTrayDispatch> =
         mode: AtomicU8::new(0),
         tx: Mutex::new(None),
         wake: Mutex::new(None),
+        menu_ids: Mutex::new(None),
     });
 
 fn ensure_global_handler() {
@@ -97,21 +107,71 @@ fn ensure_global_handler() {
                 }
             }
         }));
+        MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
+            let action = {
+                let guard = DISPATCH.menu_ids.lock().unwrap_or_else(|e| e.into_inner());
+                guard.as_ref().and_then(|ids| {
+                    if event.id == ids.open {
+                        Some(TrayAction::ShowHub)
+                    } else if event.id == ids.send {
+                        Some(TrayAction::ShowSend)
+                    } else if event.id == ids.quit {
+                        Some(TrayAction::Quit)
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some(action) = action {
+                if let Ok(guard) = DISPATCH.tx.lock()
+                    && let Some(tx) = guard.as_ref()
+                {
+                    let _ = tx.send(action);
+                }
+                if let Ok(guard) = DISPATCH.wake.lock()
+                    && let Some(wake) = guard.as_ref()
+                {
+                    wake();
+                }
+            }
+        })));
     });
 }
 
-#[cfg(not(target_os = "windows"))]
-struct LinuxMenuIds {
-    send: MenuId,
-    open: MenuId,
-    quit: MenuId,
+/// Whether the native menu is attached (and shown on right-click) for `mode`.
+///
+/// Windows: only in DoubleClick mode — RightClick mode detaches it so a
+/// right-click opens Settings directly. Non-Windows (Linux AppIndicator):
+/// always attached, restoring the baseline; AppIndicator cannot remove a
+/// menu once set anyway, and some desktop environments only expose the
+/// tray icon through its menu.
+fn menu_attached(mode: TrayOpenMode) -> bool {
+    cfg!(not(target_os = "windows")) || mode == TrayOpenMode::DoubleClick
+}
+
+/// Build the native tray right-click menu.
+/// Menu-item clicks are routed through `MenuEvent::set_event_handler` into
+/// `DISPATCH.tx` and immediately invoke `wake()` so hidden GUI / idle Win32
+/// loops respond without delay.
+fn build_tray_menu() -> Result<(Menu, TrayMenuIds)> {
+    let menu = Menu::new();
+    let open_item = MenuItem::new("打开主界面", true, None);
+    let send_item = MenuItem::new("发送文件...", true, None);
+    let quit_item = MenuItem::new("退出小米互联轻量版", true, None);
+    let ids = TrayMenuIds {
+        open: open_item.id().clone(),
+        send: send_item.id().clone(),
+        quit: quit_item.id().clone(),
+    };
+    menu.append(&open_item)?;
+    menu.append(&send_item)?;
+    menu.append(&quit_item)?;
+    Ok((menu, ids))
 }
 
 pub struct AppTray {
     tray: TrayIcon,
     rx: mpsc::Receiver<TrayAction>,
-    #[cfg(not(target_os = "windows"))]
-    menu_ids: LinuxMenuIds,
 }
 
 impl AppTray {
@@ -127,43 +187,57 @@ impl AppTray {
         let (rgba, w, h) = icon::build_brand_rgba(32);
         let tray_icon =
             Icon::from_rgba(rgba, w, h).map_err(|e| anyhow::anyhow!("create tray icon: {e}"))?;
+        let attach_menu = menu_attached(open_mode);
         let builder = TrayIconBuilder::new()
             .with_tooltip(tooltip_for_mode(open_mode))
             .with_icon(tray_icon)
-            .with_menu_on_left_click(false);
-
-        // Windows: intentionally attach NO popup menu in either mode (Settings Hub has Send + Quit).
-        #[cfg(not(target_os = "windows"))]
-        let (builder, menu_ids) = {
-            let menu = Menu::new();
-            let send_item = MenuItem::new("发送文件...", true, None);
-            let open_item = MenuItem::new("功能与设置...", true, None);
-            let quit_item = MenuItem::new("退出小米互联轻量版", true, None);
-            let ids = LinuxMenuIds {
-                send: send_item.id().clone(),
-                open: open_item.id().clone(),
-                quit: quit_item.id().clone(),
-            };
-            menu.append(&send_item)?;
-            menu.append(&open_item)?;
-            menu.append(&quit_item)?;
-            (builder.with_menu(Box::new(menu)), ids)
+            .with_menu_on_left_click(false)
+            .with_menu_on_right_click(attach_menu);
+        // Windows RightClick mode attaches no menu so a right-click opens
+        // Settings directly; every other case (Windows DoubleClick, and
+        // non-Windows in both modes) keeps the menu attached — see
+        // `menu_attached`.
+        let builder = if attach_menu {
+            let (menu, menu_ids) = build_tray_menu()?;
+            *DISPATCH.menu_ids.lock().unwrap_or_else(|e| e.into_inner()) = Some(menu_ids);
+            builder.with_menu(Box::new(menu))
+        } else {
+            *DISPATCH.menu_ids.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            builder
         };
 
         let tray = builder.build()?;
-        Ok(Self {
-            tray,
-            rx,
-            #[cfg(not(target_os = "windows"))]
-            menu_ids,
-        })
+        Ok(Self { tray, rx })
     }
 
-    pub fn set_mode(&self, open_mode: TrayOpenMode) {
+    pub fn set_mode(&mut self, open_mode: TrayOpenMode) {
         DISPATCH
             .mode
             .store(mode_to_u8(open_mode), Ordering::Release);
         let _ = self.tray.set_tooltip(Some(tooltip_for_mode(open_mode)));
+        // Windows: dynamically attach/detach the native right-click menu
+        // with the mode (DoubleClick attaches, RightClick detaches).
+        // Non-Windows: never touch the menu — it stays attached in both
+        // modes (baseline behaviour; Linux AppIndicator cannot remove a
+        // menu once set, and some desktop environments only expose the
+        // tray icon through its menu). `should_open_hub` still gates the
+        // direct-open action by mode.
+        #[cfg(target_os = "windows")]
+        match open_mode {
+            TrayOpenMode::DoubleClick => match build_tray_menu() {
+                Ok((menu, ids)) => {
+                    *DISPATCH.menu_ids.lock().unwrap_or_else(|e| e.into_inner()) = Some(ids);
+                    self.tray.set_menu(Some(Box::new(menu)));
+                }
+                Err(e) => tracing::warn!("[tray] failed to build tray menu: {e:#}"),
+            },
+            TrayOpenMode::RightClick => {
+                *DISPATCH.menu_ids.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                self.tray.set_menu(None);
+            }
+        }
+        self.tray
+            .set_show_menu_on_right_click(menu_attached(open_mode));
         tracing::info!("[tray] updated open_mode={open_mode:?}");
     }
 
@@ -173,16 +247,6 @@ impl AppTray {
     }
 
     pub fn poll_action(&self) -> Option<TrayAction> {
-        #[cfg(not(target_os = "windows"))]
-        while let Ok(event) = MenuEvent::receiver().try_recv() {
-            if event.id == self.menu_ids.send {
-                return Some(TrayAction::ShowSend);
-            } else if event.id == self.menu_ids.open {
-                return Some(TrayAction::ShowHub);
-            } else if event.id == self.menu_ids.quit {
-                return Some(TrayAction::Quit);
-            }
-        }
         self.rx.try_recv().ok()
     }
 }
@@ -283,7 +347,7 @@ mod win_loop {
             while let Ok((show, mode)) = state_rx.try_recv() {
                 if mode != cur_mode {
                     cur_mode = mode;
-                    if let Some(t) = &tray {
+                    if let Some(t) = &mut tray {
                         t.set_mode(cur_mode);
                     } else {
                         DISPATCH.mode.store(mode_to_u8(cur_mode), Ordering::Release);
@@ -367,7 +431,7 @@ pub fn run_daemon_tray_loop(
         while let Ok((show, mode)) = state_rx.try_recv() {
             if mode != cur_mode {
                 cur_mode = mode;
-                if let Some(t) = &tray {
+                if let Some(t) = &mut tray {
                     t.set_mode(cur_mode);
                 }
             }

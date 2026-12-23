@@ -150,3 +150,7 @@ pub fn acquire_settings() -> Option<InstanceGuard> {
 pub fn acquire_send() -> Option<InstanceGuard> {
     imp::try_acquire("Local\\MiHyperConnectLite_SendMutex")
 }
+
+pub fn acquire_update() -> Option<InstanceGuard> {
+    imp::try_acquire("Local\\MiHyperConnectLite_UpdateMutex")
+}

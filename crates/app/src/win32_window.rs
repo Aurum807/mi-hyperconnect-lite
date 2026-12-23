@@ -15,6 +15,16 @@ mod imp {
         y: i32,
     }
 
+    /// Win32 `RECT` layout (physical pixels) for `SPI_GETWORKAREA`.
+    #[repr(C)]
+    #[derive(Copy, Clone, Default)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
     const WM_NCLBUTTONDOWN: u32 = 0x00A1;
     const HTCAPTION: usize = 2;
     const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
@@ -41,6 +51,45 @@ mod imp {
         fn SetProcessDpiAwarenessContext(value: isize) -> i32;
         fn SetProcessDPIAware() -> i32;
         fn GetSystemMetrics(n_index: i32) -> i32;
+        fn SystemParametersInfoW(
+            ui_action: u32,
+            ui_param: u32,
+            pv_param: *mut core::ffi::c_void,
+            f_win_ini: u32,
+        ) -> i32;
+        fn GetDpiForSystem() -> u32;
+    }
+
+    /// System DPI scale factor (1.0 at 96 DPI). `GetDpiForSystem` reports the
+    /// system DPI only, so on multi-monitor setups with mixed per-monitor
+    /// scaling this is an approximation for non-primary displays.
+    fn system_dpi_scale() -> f32 {
+        // SAFETY: `GetDpiForSystem` takes no arguments and has no preconditions.
+        let dpi = unsafe { GetDpiForSystem() };
+        (dpi as f32 / 96.0).max(1.0)
+    }
+
+    /// Primary monitor work area (excluding taskbar) in egui logical points.
+    pub fn primary_work_area_logical_size() -> Option<[f32; 2]> {
+        const SPI_GETWORKAREA: u32 = 0x0030;
+        let mut rect = Rect::default();
+        // SAFETY: `rect` is valid writable memory; `SPI_GETWORKAREA` fills it
+        // with the primary work-area `RECT` in physical pixels.
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                (&mut rect as *mut Rect).cast::<core::ffi::c_void>(),
+                0,
+            )
+        };
+        let w = (rect.right - rect.left) as f32;
+        let h = (rect.bottom - rect.top) as f32;
+        if ok == 0 || w < 200.0 || h < 200.0 {
+            return None;
+        }
+        let scale = system_dpi_scale();
+        Some([w / scale, h / scale])
     }
 
     pub fn clamp_pos_to_virtual_screen(pos: [f32; 2], win_w: f32, win_h: f32) -> Option<[f32; 2]> {
@@ -48,13 +97,18 @@ mod imp {
         const SM_YVIRTUALSCREEN: i32 = 77;
         const SM_CXVIRTUALSCREEN: i32 = 78;
         const SM_CYVIRTUALSCREEN: i32 = 79;
+        // `GetSystemMetrics` returns physical pixels (per-monitor-v2 aware),
+        // while `pos`/`win_w`/`win_h` are egui logical points: divide by the
+        // system DPI scale to compare in logical space. `GetDpiForSystem` is
+        // the system DPI, so mixed-scaling multi-monitor setups are approximate.
+        let scale = system_dpi_scale();
         // SAFETY: `GetSystemMetrics` takes plain integer metric indices and has no preconditions.
         let (vx, vy, vw, vh) = unsafe {
             (
-                GetSystemMetrics(SM_XVIRTUALSCREEN) as f32,
-                GetSystemMetrics(SM_YVIRTUALSCREEN) as f32,
-                GetSystemMetrics(SM_CXVIRTUALSCREEN) as f32,
-                GetSystemMetrics(SM_CYVIRTUALSCREEN) as f32,
+                GetSystemMetrics(SM_XVIRTUALSCREEN) as f32 / scale,
+                GetSystemMetrics(SM_YVIRTUALSCREEN) as f32 / scale,
+                GetSystemMetrics(SM_CXVIRTUALSCREEN) as f32 / scale,
+                GetSystemMetrics(SM_CYVIRTUALSCREEN) as f32 / scale,
             )
         };
         if vw < 200.0 || vh < 200.0 {
@@ -162,8 +216,13 @@ mod imp {
 #[cfg(target_os = "windows")]
 pub use imp::{
     apply_rounded_corners, attach_parent_console, begin_drag, clamp_pos_to_virtual_screen,
-    enable_dpi_awareness, focus_existing_window_by_title,
+    enable_dpi_awareness, focus_existing_window_by_title, primary_work_area_logical_size,
 };
+
+#[cfg(not(target_os = "windows"))]
+pub fn primary_work_area_logical_size() -> Option<[f32; 2]> {
+    None
+}
 
 #[cfg(not(target_os = "windows"))]
 pub fn clamp_pos_to_virtual_screen(pos: [f32; 2], _win_w: f32, _win_h: f32) -> Option<[f32; 2]> {

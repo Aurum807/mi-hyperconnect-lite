@@ -516,28 +516,36 @@ async fn run(
             _ = stopped.changed() => break "sync stopped".to_owned(),
             event = incoming.recv() => match event {
                 Ok(SessionEvent::Disconnected(reason)) => break reason,
-                Ok(SessionEvent::Networking { module: 1, data }) => match TopicAdvertisement::decode(&data) {
-                    Ok(items) => for metadata in items {
-                        context.session.report_phase(format!("clipboard: phone metadata sequence={} items={} extend={} advanced={}", metadata.sequence, metadata.mimes.len(), metadata.extended.len(), metadata.advanced));
-                        let generation = context.generation.fetch_add(1, Ordering::AcqRel) + 1;
-                        context.updates.send_replace(());
-                        if let Some(content) = inline_content(&metadata) {
-                            let _ = context.contents.send(content);
-                            continue;
-                        }
-                        let next = context.clone(); let stop = stopped.clone(); let updates = context.updates.subscribe();
-                        jobs.spawn(async move {
-                            let content = fetch(&next, &metadata, stop.clone(), generation, updates).await?;
-                            if !*stop.borrow()
-                                && next.generation.load(Ordering::Acquire) == generation
-                                && let Some(content) = content
-                            {
-                                let _ = next.contents.send(content);
+                Ok(SessionEvent::Networking { module: 1, data }) => {
+                    // Double insurance for sync being turned off: once `deactivate` has
+                    // flipped `service_enabled`, never decode/fetch inbound content even
+                    // if an advertisement was already queued on the session channel.
+                    if !context.service_enabled.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    match TopicAdvertisement::decode(&data) {
+                        Ok(items) => for metadata in items {
+                            context.session.report_phase(format!("clipboard: phone metadata sequence={} items={} extend={} advanced={}", metadata.sequence, metadata.mimes.len(), metadata.extended.len(), metadata.advanced));
+                            let generation = context.generation.fetch_add(1, Ordering::AcqRel) + 1;
+                            context.updates.send_replace(());
+                            if let Some(content) = inline_content(&metadata) {
+                                let _ = context.contents.send(content);
+                                continue;
                             }
-                            Ok::<(), anyhow::Error>(())
-                        });
-                    },
-                    Err(error) => context.session.report_phase(format!("clipboard metadata decode failed: {error:#}")),
+                            let next = context.clone(); let stop = stopped.clone(); let updates = context.updates.subscribe();
+                            jobs.spawn(async move {
+                                let content = fetch(&next, &metadata, stop.clone(), generation, updates).await?;
+                                if !*stop.borrow()
+                                    && next.generation.load(Ordering::Acquire) == generation
+                                    && let Some(content) = content
+                                {
+                                    let _ = next.contents.send(content);
+                                }
+                                Ok::<(), anyhow::Error>(())
+                            });
+                        },
+                        Err(error) => context.session.report_phase(format!("clipboard metadata decode failed: {error:#}")),
+                    }
                 },
                 Ok(_) => {}
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {

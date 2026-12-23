@@ -4,7 +4,7 @@
 //! cross-device clipboard sync with zero idle churn.
 use mi_core::{
     Account, AccountRecord, AccountStore, AppConfig, ConnectOptions, DeviceProfile, QrLogin,
-    ServiceRegion, Session,
+    ServiceRegion, Session, UpdateSource,
     clipboard::{Clipboard, ClipboardContent, ClipboardFile},
     discovery::{self, DeviceEndpoint, MdnsEvent, MdnsWatcher},
     identity::qr::fetch_user_profile,
@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::Ipv4Addr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -218,6 +218,124 @@ fn should_baseline_on_sync_enable(was_enabled: bool, is_enabled: bool) -> bool {
     !was_enabled && is_enabled
 }
 
+/// Whether an `update-info-*.json` entry may be deleted by startup cleanup. The
+/// metadata must come from `symlink_metadata` (never following links): symlinks,
+/// Windows reparse points (junctions), and non-regular files are all skipped so
+/// cleanup can never delete through a link to a target outside the data dir.
+fn is_deletable_update_info_file(metadata: &std::fs::Metadata) -> bool {
+    let deletable = !metadata.file_type().is_symlink() && metadata.is_file();
+    #[cfg(target_os = "windows")]
+    let deletable = {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        deletable && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+    };
+    deletable
+}
+
+/// How one enabled period of a per-peer clipboard task ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClipPeerOutcome {
+    /// Sync was turned off; the channel has been closed and unregistered, and
+    /// the task should wait (without reopening) until sync is turned back on.
+    Disabled,
+    /// Opening the channel failed while sync is still on (e.g. the peer has
+    /// not enabled cross-device clipboard). Nothing was registered. The task
+    /// must not retry immediately — `borrow()` is still `true`, so returning
+    /// [`ClipPeerOutcome::Disabled`] would busy-loop reopening and hammer
+    /// `set_clipboard_active` on the peer. Instead it waits for the user to
+    /// toggle sync off and back on, then retries the open.
+    WaitForToggle,
+    /// Session closed, account epoch moved on, or the channel ended; the task
+    /// should exit for good.
+    Ended,
+    /// The enable/disable watch sender is gone (daemon shutting down); exit.
+    SenderGone,
+}
+
+/// Drives the enable/disable lifecycle of one peer's clipboard channel.
+///
+/// While sync is disabled this never calls `open_and_run` (so production never
+/// calls `Clipboard::open_with_cache` and never registers the peer for outbound
+/// broadcast); it only waits for the watch channel to flip, polling `is_gone`
+/// (session closed / epoch stale) so a dead peer's task still exits. While
+/// enabled, `open_and_run` owns opening, registering, serving inbound content,
+/// and — on disable — unregistering and closing before returning
+/// [`ClipPeerOutcome::Disabled`], after which the wait resumes. Re-enabling
+/// therefore reopens from scratch with a fresh subscription; nothing is
+/// registered twice because each enabled period is strictly sequential. If
+/// opening fails ([`ClipPeerOutcome::WaitForToggle`]) the task stays alive
+/// and retries only after sync has been toggled off and back on, so enabling
+/// cross-device clipboard on the peer plus an off→on toggle here recovers
+/// without reconnecting the device.
+async fn run_clip_peer_lifecycle<F, Fut, G>(
+    clip_enabled_rx: &mut tokio::sync::watch::Receiver<bool>,
+    is_gone: G,
+    disabled_poll: Duration,
+    mut open_and_run: F,
+) where
+    F: FnMut(tokio::sync::watch::Receiver<bool>) -> Fut,
+    Fut: std::future::Future<Output = ClipPeerOutcome>,
+    G: Fn() -> bool,
+{
+    loop {
+        if is_gone() {
+            return;
+        }
+        if !*clip_enabled_rx.borrow() {
+            tokio::select! {
+                res = clip_enabled_rx.changed() => {
+                    if res.is_err() {
+                        return;
+                    }
+                }
+                _ = tokio::time::sleep(disabled_poll) => {}
+            }
+            continue;
+        }
+        // Mark the current value as seen before opening: afterwards, a
+        // `changed()` on this receiver means the user toggled sync during or
+        // after this open attempt, never a stale notification from an earlier
+        // enabled period. The `WaitForToggle` wait below relies on that to
+        // tell "already toggled off→on, retry now" from "no toggle yet".
+        let _ = *clip_enabled_rx.borrow_and_update();
+        match open_and_run(clip_enabled_rx.clone()).await {
+            ClipPeerOutcome::Disabled => continue,
+            ClipPeerOutcome::WaitForToggle => {
+                // Open failed while sync is (still) on. Wait for at least one
+                // `changed()` before retrying: if it lands on `true` the user
+                // has toggled off→on (possibly during the failed open) and the
+                // outer loop reopens; if it lands on `false` the outer loop
+                // falls into the disabled wait. Either way the notification is
+                // consumed here and the version re-synced before the next
+                // open, so a repeatedly failing open can never busy-loop.
+                // `disabled_poll` ticks re-check `is_gone` so a dead peer's
+                // task still exits without a toggle.
+                loop {
+                    if is_gone() {
+                        return;
+                    }
+                    if !*clip_enabled_rx.borrow() {
+                        // Toggled off during the failed open: hand over to
+                        // the disabled wait at the top of the outer loop.
+                        break;
+                    }
+                    tokio::select! {
+                        res = clip_enabled_rx.changed() => {
+                            if res.is_err() {
+                                return;
+                            }
+                            break;
+                        }
+                        _ = tokio::time::sleep(disabled_poll) => {}
+                    }
+                }
+            }
+            ClipPeerOutcome::Ended | ClipPeerOutcome::SenderGone => return,
+        }
+    }
+}
+
 fn should_end_session_on_receive_error(session_closed: bool, _err: &str) -> bool {
     session_closed
 }
@@ -282,6 +400,7 @@ async fn connect_with_p2p(
     acc: &Account,
     mut ep: DeviceEndpoint,
     device_name: String,
+    high_speed_transfer: bool,
 ) -> (DeviceEndpoint, Result<Session, String>) {
     let wlan = tokio::task::spawn_blocking(mi_core::transport::p2p_win::detect_windows_wlan)
         .await
@@ -308,6 +427,7 @@ async fn connect_with_p2p(
             .as_ref()
             .map(|_| mi_core::WifiCapabilities::gc_capable()),
         p2p_device_address: wlan.as_ref().map(|w| w.mac_address.clone()),
+        prefer_p2p_upgrade: high_speed_transfer,
         ..Default::default()
     };
     let res = Session::connect(acc, &ep, opts)
@@ -442,6 +562,91 @@ fn sanitize_updated_config(mut next: AppConfig, current: &AppConfig) -> AppConfi
     next
 }
 
+/// Allow-list check for retrying a `SendFiles` attempt that ran on a cached
+/// session: retry on a fresh session only when the offer never reached the
+/// phone (`offer_dispatched_or_progressed == false`, i.e. no `Offer` /
+/// `Progress` event was observed; `WaitingForPhone` is emitted before
+/// `open_channel` and does not count as dispatched) AND the
+/// failure explicitly indicates the cached session / underlying connection
+/// is dead. Anything else (timeout waiting for the phone, rejection,
+/// cancellation, decode/ack or local-file errors, ...) must not retry, or
+/// the phone would see a duplicate offer popup. The error arrives as the
+/// `String` payload of `TransferEvent::Failed`, so this takes `&str`
+/// rather than `&anyhow::Error`.
+fn should_retry_cached_send_session(offer_dispatched_or_progressed: bool, err: &str) -> bool {
+    if offer_dispatched_or_progressed {
+        return false;
+    }
+    let lower = err.to_ascii_lowercase();
+    // Grounded in the actual send-path error strings: `connection is closed`
+    // (session open_channel), `SDK channel is closed`, `MiExpress control
+    // channel closed: …`, `session closed`, plus OS-level broken pipe /
+    // connection reset / aborted from the TCP lanes.
+    const DEAD_SESSION_MARKERS: &[&str] = &[
+        "connection is closed",
+        "channel closed",
+        "channel is closed",
+        "session closed",
+        "session is closed",
+        // Session actor / Networking layer already gone (command.rs,
+        // handle.rs): the cached session can never serve the offer.
+        "networking is closed",
+        "networking logical is closed",
+        // open_channel reply channel dropped because the actor exited.
+        "service channel setup interrupted",
+        "broken pipe",
+        "connection reset",
+        "connection aborted",
+        "not connected",
+        "disconnected",
+        "会话已关闭",
+        "会话关闭",
+        "通道已关闭",
+        "通道断开",
+        "连接已断开",
+        "连接断开",
+    ];
+    DEAD_SESSION_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker) || err.contains(marker))
+}
+
+/// Read the `update_source` currently persisted on disk, if the config file
+/// exists and parses. Returns `None` on any read/parse failure so callers
+/// can fall back to the daemon's in-memory value.
+///
+/// `AppConfig::load()` cannot be used for this: it returns `Self` (never an
+/// error) and silently substitutes safe-fallback defaults
+/// (`update_source = GitHub`) for a corrupt/unreadable file, which would
+/// clobber a persisted `Mirror` choice exactly like the stale-memory bug
+/// this guards against.
+fn read_disk_update_source_from(path: &Path) -> Option<UpdateSource> {
+    let bytes = std::fs::read(path).ok()?;
+    let cfg: AppConfig = serde_json::from_slice(&bytes).ok()?;
+    Some(cfg.update_source)
+}
+
+fn read_disk_update_source() -> Option<UpdateSource> {
+    read_disk_update_source_from(&paths::config_file())
+}
+
+/// Merge the on-disk `update_source` into a config about to be persisted.
+///
+/// The standalone update window writes `update_source` straight to disk via
+/// `AppConfig::save_update_source` without notifying the daemon, so both
+/// the settings page's `next` and the daemon's in-memory `current` may hold
+/// a stale value; the disk value is the only fresh one. When the disk read
+/// failed (`disk == None`), fall back to `fallback` (the daemon's current
+/// in-memory value), never to `next`'s possibly-stale copy.
+fn merge_update_source_from_disk(
+    mut next: AppConfig,
+    disk: Option<UpdateSource>,
+    fallback: UpdateSource,
+) -> AppConfig {
+    next.update_source = disk.unwrap_or(fallback);
+    next
+}
+
 pub fn spawn_daemon_with_sink<F>(
     initial_config: AppConfig,
     run_startup_cleanup: bool,
@@ -453,6 +658,10 @@ where
     F: Fn(&DaemonEvent) + Send + Sync + Clone + 'static,
 {
     let (cmd_tx, mut cmd_rx) = tmpsc::channel::<DaemonCommand>(64);
+    // Lets the daemon loop enqueue its own commands (e.g. a gentle
+    // `RefreshDevices` after a device-name change) through the exact same
+    // handler external commands use.
+    let cmd_tx_self = cmd_tx.clone();
     let (evt_tx, evt_rx) = mpsc::sync_channel::<DaemonEvent>(256);
 
     std::thread::Builder::new()
@@ -496,6 +705,7 @@ where
                     .await;
                     let emit_cleanup = emit.clone();
                     let receive_dir_cleanup = initial_config.receive_dir.clone();
+                    let data_dir_cleanup = paths::data_dir();
                     tokio::task::spawn_blocking(move || {
                         mi_core::transport::p2p_win::cleanup_stale_p2p_state();
                         mi_core::identity::account::cleanup_stale_staging_dirs();
@@ -503,6 +713,43 @@ where
                             &receive_dir_cleanup,
                             Duration::from_secs(3600),
                         );
+                        // Remove orphaned `--update-ui` payloads (`update-info-<uuid>.json`)
+                        // left behind when the update window never consumed them. Only
+                        // regular files older than one hour are touched, so a payload a
+                        // just-spawned update window is about to read is never deleted.
+                        if let Ok(entries) = std::fs::read_dir(&data_dir_cleanup) {
+                            let now = std::time::SystemTime::now();
+                            for entry in entries.flatten() {
+                                let file_name = entry.file_name();
+                                let Some(file_name) = file_name.to_str() else {
+                                    continue;
+                                };
+                                if !file_name.starts_with("update-info-")
+                                    || !file_name.ends_with(".json")
+                                    || file_name.len() <= "update-info-".len() + ".json".len()
+                                {
+                                    continue;
+                                }
+                                let path = entry.path();
+                                let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+                                    continue;
+                                };
+                                if !is_deletable_update_info_file(&metadata) {
+                                    continue;
+                                }
+                                let Ok(modified) = metadata.modified() else {
+                                    continue;
+                                };
+                                // `duration_since` errs when `modified` is in the future
+                                // (clock rollback); such files are kept, not deleted.
+                                if now
+                                    .duration_since(modified)
+                                    .is_ok_and(|age| age > Duration::from_secs(3600))
+                                {
+                                    let _ = std::fs::remove_file(&path);
+                                }
+                            }
+                        }
                         if let Some(legacy_dir) = paths::legacy_v1_data_dir() {
                             emit_cleanup(DaemonEvent::Log(format!(
                                 "检测到旧版 v1.x 数据目录（{}）：v2.x 使用独立目录，不会自动迁移；如不再使用可手动删除。开机自启项同名 MiHyperConnectLite 会自动指向当前版本。",
@@ -513,6 +760,10 @@ where
                 }
 
                 let auto_accept_flag = Arc::new(AtomicBool::new(initial_config.auto_accept_incoming));
+                // Dynamic clipboard-sync switch: per-peer clipboard tasks only open
+                // their channel while this is `true` (see `run_clip_peer_lifecycle`).
+                let (clip_enabled_tx, clip_enabled_rx) =
+                    tokio::sync::watch::channel(initial_config.clipboard_sync_enabled);
                 let cfg = Arc::new(Mutex::new(initial_config));
                 let (cfg_save_tx, mut cfg_save_rx) = tmpsc::channel::<ConfigSaveMsg>(32);
                 let mut cfg_save_tx = Some(cfg_save_tx);
@@ -553,6 +804,21 @@ where
                         let save_res = if do_full {
                             let latest = lock_unpoisoned(&cfg_writer).clone();
                             tokio::task::spawn_blocking(move || {
+                                // Re-merge `update_source` from disk at the last
+                                // moment before writing: the standalone update
+                                // window persists it directly to disk without
+                                // notifying the daemon, so the in-memory copy may
+                                // be stale and must not clobber the disk value.
+                                // Disk-read failure falls back to the in-memory
+                                // value. The merged value is returned so the
+                                // daemon memory can be refreshed after the save.
+                                let fallback = latest.update_source;
+                                let latest = merge_update_source_from_disk(
+                                    latest,
+                                    read_disk_update_source(),
+                                    fallback,
+                                );
+                                let merged_source = latest.update_source;
                                 let res = latest.save();
                                 if do_autostart {
                                     mi_core::warn_on_err!(
@@ -566,7 +832,7 @@ where
                                         "更新右键菜单设置失败"
                                     );
                                 }
-                                res
+                                (res, Some(merged_source))
                             })
                             .await
                         } else {
@@ -581,13 +847,20 @@ where
                                 {
                                     res = Err(e);
                                 }
-                                res
+                                (res, None)
                             })
                             .await
                         };
                         match save_res {
-                            Ok(Ok(())) => {}
-                            Ok(Err(err)) => {
+                            Ok((Ok(()), merged_source)) => {
+                                // Refresh only `update_source` in daemon memory
+                                // from the value actually persisted, so a later
+                                // settings save starts from the disk truth.
+                                if let Some(source) = merged_source {
+                                    lock_unpoisoned(&cfg_writer).update_source = source;
+                                }
+                            }
+                            Ok((Err(err), _)) => {
                                 tracing::warn!("保存配置失败: {err:#}");
                                 emit_cfg(DaemonEvent::Log(format!("保存配置失败：{err:#}")));
                             }
@@ -769,10 +1042,13 @@ where
                     }
                     connecting_ref.insert(key);
                     let acc_c = acc.clone();
-                    let dev_name = lock_unpoisoned(cfg_arc).device_name.clone();
+                    let (dev_name, high_speed) = {
+                        let g = lock_unpoisoned(cfg_arc);
+                        (g.device_name.clone(), g.high_speed_transfer)
+                    };
                     let tx_c = done_tx.clone();
                     let handle = tokio::spawn(async move {
-                        let (ep, res) = connect_with_p2p(&acc_c, ep, dev_name).await;
+                        let (ep, res) = connect_with_p2p(&acc_c, ep, dev_name, high_speed).await;
                         let _ = tx_c.send((epoch, key, ep, res)).await;
                     });
                     connect_aborts_ref.insert(key, handle.abort_handle());
@@ -844,6 +1120,7 @@ where
                                         auto_accept_flag.clone(),
                                         account_epoch_shared.clone(),
                                         cb_state.clone(),
+                                        clip_enabled_rx.clone(),
                                         confirm_offer.clone(),
                                         emit.clone(),
                                     );
@@ -1014,7 +1291,17 @@ where
                                     let has_direct = sessions.values().any(|p| {
                                         p.session.link_kind() == Some(mi_core::session::LinkKind::Direct)
                                     });
-                                    if p2p_busy || has_direct {
+                                    if new_ips.is_empty() && !sessions.is_empty() {
+                                        // Guard against transient empty interface snapshots (e.g. phone
+                                        // personal-hotspot hiccups) killing live transfers mid-flight.
+                                        tracing::info!(
+                                            "ignoring transient empty NetworkChanged while {} session(s) active",
+                                            sessions.len()
+                                        );
+                                        emit(DaemonEvent::Log(
+                                            "检测到网络接口瞬间波动（空列表），已保留当前会话与传输任务。".into(),
+                                        ));
+                                    } else if p2p_busy || has_direct {
                                         emit(DaemonEvent::Log(format!(
                                             "检测到网络变更：{new_ips:?}（P2P 直连传输中，保留当前会话与设备列表）"
                                         )));
@@ -1022,25 +1309,43 @@ where
                                         emit(DaemonEvent::Log(format!(
                                             "检测到网络变更：{new_ips:?}，已立即重置发现通道"
                                         )));
-                                        devices_by_instance.clear();
-                                        device_last_seen.clear();
-                                        connect_backoff.clear();
+                                        // Keep devices whose live session survives on one of
+                                        // the new local IPs (e.g. recovery after a transient
+                                        // empty interface snapshot): clearing them would leave
+                                        // the UI "connected" with an empty sendable list until
+                                        // the next mDNS rediscovery. Everything else is reset.
+                                        devices_by_instance.retain(|_, ep| {
+                                            new_ips.contains(&ep.local_ip)
+                                                && sessions.contains_key(&(ep.ip, ep.port))
+                                        });
+                                        device_last_seen.retain(|instance, _| {
+                                            devices_by_instance.contains_key(instance)
+                                        });
+                                        let retained_peers: BTreeSet<PeerKey> =
+                                            devices_by_instance
+                                                .values()
+                                                .map(|ep| (ep.ip, ep.port))
+                                                .collect();
+                                        connect_backoff
+                                            .retain(|key, _| retained_peers.contains(key));
                                         broadcast_devices(&devices_by_instance, &emit);
                                     }
-                                    let stale: Vec<PeerKey> = sessions
-                                        .iter()
-                                        .filter(|(_, p)| {
-                                            !new_ips.contains(&p.endpoint.local_ip)
-                                                && !p2p_busy
-                                                && p.session.link_kind() != Some(mi_core::session::LinkKind::Direct)
-                                        })
-                                        .map(|(&k, _)| k)
-                                        .collect();
-                                    for key in stale {
-                                        if let Some(peer) = sessions.remove(&key) {
-                                            let s = peer.abort_workers();
-                                            lock_unpoisoned(&cb_state.peers).remove(&key);
-                                            tokio::spawn(async move { let _ = s.close().await; });
+                                    if !new_ips.is_empty() {
+                                        let stale: Vec<PeerKey> = sessions
+                                            .iter()
+                                            .filter(|(_, p)| {
+                                                !new_ips.contains(&p.endpoint.local_ip)
+                                                    && !p2p_busy
+                                                    && p.session.link_kind() != Some(mi_core::session::LinkKind::Direct)
+                                            })
+                                            .map(|(&k, _)| k)
+                                            .collect();
+                                        for key in stale {
+                                            if let Some(peer) = sessions.remove(&key) {
+                                                let s = peer.abort_workers();
+                                                lock_unpoisoned(&cb_state.peers).remove(&key);
+                                                tokio::spawn(async move { let _ = s.close().await; });
+                                            }
                                         }
                                     }
                                     if sessions.is_empty() {
@@ -1386,8 +1691,10 @@ where
                                         })));
                                         let (sess, owns_session) = match cached_live {
                                             Some(s) => (s, false),
-                                            None => match connect_with_p2p(&acc, ep.clone(), device_name.clone()).await.1 {
-                                                Ok(s) => {
+                                            None => {
+                                                let hs = lock_unpoisoned(&cfg_s).high_speed_transfer;
+                                                match connect_with_p2p(&acc, ep.clone(), device_name.clone(), hs).await.1 {
+                                                    Ok(s) => {
                                                     if epoch_check.load(Ordering::Acquire) != send_epoch {
                                                         let _ = s.close().await;
                                                         emit_send_terminal(
@@ -1427,6 +1734,7 @@ where
                                                     );
                                                     return;
                                                 }
+                                                }
                                             }
                                         };
                                         let dir_c = dir_label.clone();
@@ -1445,6 +1753,19 @@ where
                                                 };
                                                 let mut events = task_guard.task.subscribe();
                                                 let mut failed_err = None;
+                                                // Set once the offer has been dispatched to the
+                                                // phone (Offer) or bytes are flowing (Progress /
+                                                // FileComplete / Complete). After that, a
+                                                // failure must never trigger a fresh-session
+                                                // retry: the phone would show a duplicate
+                                                // offer popup. `WaitingForPhone` deliberately
+                                                // does NOT set this: core emits it at the very
+                                                // start of `send_express`, before
+                                                // `open_channel`, so it does not mean the
+                                                // request reached the phone — counting it
+                                                // would make the dead-cached-session retry
+                                                // unreachable.
+                                                let mut offer_dispatched_or_progressed = false;
                                                 loop {
                                                     if ec.load(Ordering::Acquire) != send_epoch {
                                                         task_guard.task.cancel();
@@ -1452,6 +1773,15 @@ where
                                                     }
                                                     match events.recv().await {
                                                         Ok(ev) => {
+                                                            if matches!(
+                                                                ev,
+                                                                TransferEvent::Offer(_)
+                                                                    | TransferEvent::Progress { .. }
+                                                                    | TransferEvent::FileComplete(_)
+                                                                    | TransferEvent::Complete(_)
+                                                            ) {
+                                                                offer_dispatched_or_progressed = true;
+                                                            }
                                                             if let TransferEvent::Failed(ref err) = ev {
                                                                 failed_err = Some(err.clone());
                                                             } else {
@@ -1467,11 +1797,11 @@ where
                                                     }
                                                 }
                                                 let owned = task_guard.take_owned_session();
-                                                (failed_err, owned)
+                                                (failed_err, owned, offer_dispatched_or_progressed)
                                             }
                                         };
                                         let owned_initial = if owns_session { Some(sess.clone()) } else { None };
-                                        let (mut err, closed_initial) = send_once(sess, files.clone(), owned_initial).await;
+                                        let (mut err, closed_initial, offer_dispatched_or_progressed) = send_once(sess, files.clone(), owned_initial).await;
                                         if let Some(s) = closed_initial {
                                             let _ = s.close().await;
                                         }
@@ -1486,9 +1816,20 @@ where
                                             );
                                             return;
                                         }
-                                        if !owns_session && let Some(ref first_err) = err {
-                                            tracing::warn!("send on cached session failed ({first_err}); retrying on fresh session");
-                                            if let Ok(fresh) = connect_with_p2p(&acc, ep.clone(), device_name.clone()).await.1 {
+                                        // Retry once on a fresh session only when the
+                                        // cached session died before the offer reached
+                                        // the phone (allow-list check; see
+                                        // `should_retry_cached_send_session`).
+                                        if !owns_session
+                                            && let Some(ref first_err) = err
+                                            && should_retry_cached_send_session(
+                                                offer_dispatched_or_progressed,
+                                                first_err,
+                                            )
+                                        {
+                                            tracing::warn!("send on cached session failed before offer dispatch ({first_err}); retrying on fresh session");
+                                            let hs = lock_unpoisoned(&cfg_s).high_speed_transfer;
+                                            if let Ok(fresh) = connect_with_p2p(&acc, ep.clone(), device_name.clone(), hs).await.1 {
                                                 if epoch_check.load(Ordering::Acquire) != send_epoch {
                                                     let _ = fresh.close().await;
                                                     emit_send_terminal(
@@ -1501,7 +1842,7 @@ where
                                                     );
                                                     return;
                                                 }
-                                                let (retry_err, retry_owned) = send_once(fresh.clone(), files, Some(fresh)).await;
+                                                let (retry_err, retry_owned, _) = send_once(fresh.clone(), files, Some(fresh)).await;
                                                 err = retry_err;
                                                 if let Some(s) = retry_owned {
                                                     let _ = s.close().await;
@@ -1535,25 +1876,86 @@ where
                                     active_send_aborts.push(send_handle.abort_handle());
                                 }
                                 DaemonCommand::UpdateConfig(new_cfg) => {
-                                    let (autostart_changed, shell_changed, re_enabled_sync) = {
+                                    let (
+                                        autostart_changed,
+                                        shell_changed,
+                                        re_enabled_sync,
+                                        high_speed_now,
+                                        sync_change,
+                                        device_name_change,
+                                    ) = {
+                                        // `update_source` is owned by the standalone
+                                        // update window, which writes it straight to
+                                        // disk without notifying the daemon; neither
+                                        // `new_cfg` nor the daemon memory can be
+                                        // trusted for it. Read the disk value (outside
+                                        // the cfg lock) and merge it in, falling back
+                                        // to the current in-memory value only when the
+                                        // disk read fails. The cfg writer re-merges
+                                        // right before persisting to close the race
+                                        // with a concurrent update-window write.
+                                        let disk_source = read_disk_update_source();
                                         let mut g = lock_unpoisoned(&cfg);
                                         let prev_sync = g.clipboard_sync_enabled;
+                                        let prev_device_name = g.device_name.clone();
                                         let clean = sanitize_updated_config(new_cfg, &g);
+                                        let clean = merge_update_source_from_disk(
+                                            clean,
+                                            disk_source,
+                                            g.update_source,
+                                        );
                                         let a = g.auto_start != clean.auto_start;
                                         let s = g.show_shell_menu != clean.show_shell_menu;
                                         let re_sync = should_baseline_on_sync_enable(
                                             prev_sync,
                                             clean.clipboard_sync_enabled,
                                         );
+                                        let hs = clean.high_speed_transfer;
+                                        let sync_change = (prev_sync
+                                            != clean.clipboard_sync_enabled)
+                                            .then_some(clean.clipboard_sync_enabled);
+                                        let device_name_change = (prev_device_name
+                                            != clean.device_name)
+                                            .then(|| {
+                                                (prev_device_name, clean.device_name.clone())
+                                            });
                                         auto_accept_flag.store(
                                             clean.auto_accept_incoming,
                                             Ordering::Release,
                                         );
                                         *g = clean;
-                                        (a, s, re_sync)
+                                        (a, s, re_sync, hs, sync_change, device_name_change)
                                     };
+                                    for peer in sessions.values() {
+                                        peer.session.set_prefer_p2p_upgrade(high_speed_now);
+                                    }
+                                    // Wake per-peer clipboard tasks so disabling sync
+                                    // closes their channels (and enabling reopens
+                                    // them) without waiting for a reconnect.
+                                    if let Some(enabled) = sync_change {
+                                        let _ = clip_enabled_tx.send(enabled);
+                                    }
                                     if re_enabled_sync {
                                         cb_state.reset_baseline();
+                                    }
+                                    if let Some((prev_name, next_name)) = device_name_change {
+                                        tracing::info!(
+                                            "本机设备名称已更新：{prev_name} -> {next_name}；触发设备刷新（已连接会话不断开，新名称将在下次连接或重新发现时生效）"
+                                        );
+                                        emit(DaemonEvent::Log(format!(
+                                            "本机设备名称已更新为「{next_name}」，正在刷新设备发现（已连接会话不断开，新名称将在下次连接时生效）。"
+                                        )));
+                                        // Gentle refresh through the same handler as
+                                        // an external `RefreshDevices`: it re-runs
+                                        // discovery and only schedules connects for
+                                        // peers without a live session.
+                                        if let Err(err) =
+                                            cmd_tx_self.try_send(DaemonCommand::RefreshDevices)
+                                        {
+                                            tracing::warn!(
+                                                "设备名称更新后触发 RefreshDevices 失败: {err}"
+                                            );
+                                        }
                                     }
                                     if let Some(ref tx) = cfg_save_tx
                                         && let Err(err) = tx
@@ -1687,6 +2089,7 @@ fn spawn_peer_workers<F>(
     auto_accept_flag: Arc<AtomicBool>,
     account_epoch_shared: Arc<AtomicU64>,
     cb_state: SharedClipboardState,
+    clip_enabled_rx: tokio::sync::watch::Receiver<bool>,
     confirm_offer: Option<PeerConfirmOfferFn>,
     emit: F,
 ) -> (SupervisedTask, SupervisedTask)
@@ -1825,6 +2228,10 @@ where
     });
 
     // 2. Per-device UniversalClipboard inbound listener (registers into shared pool for outbound broadcast).
+    // The channel is only opened while clipboard sync is enabled: while disabled the
+    // task waits without calling `open_with_cache` or registering into
+    // `cb_state.peers`, so no inbound content is fetched/cached and the central
+    // watcher cannot broadcast to this peer.
     let peer_epoch = account_epoch_shared.load(Ordering::Acquire);
     let sess_cb = session.clone();
     let peer_cb = peer_label.clone();
@@ -1832,6 +2239,7 @@ where
     let cfg_cb = cfg.clone();
     let epoch_cb = account_epoch_shared;
     let emit_cb = emit.clone();
+    let clip_rx_cb = clip_enabled_rx;
     let cb_task = spawn_supervised("clipboard-peer", false, emit.clone(), move || {
         let sess_cb = sess_cb.clone();
         let peer_label = peer_cb.clone();
@@ -1839,307 +2247,339 @@ where
         let cfg = cfg_cb.clone();
         let epoch_cb = epoch_cb.clone();
         let emit = emit_cb.clone();
+        let mut clip_enabled_rx = clip_rx_cb.clone();
         async move {
-            if epoch_cb.load(Ordering::Acquire) != peer_epoch {
-                return;
-            }
-            let Ok(cb) = Clipboard::open_with_cache(&sess_cb, &cb_state.cache_dir).await else {
-                emit(DaemonEvent::Log(format!(
-                    "剪贴板通道未就绪 ({peer_label})，请确认对端已开启跨设备剪贴板。"
-                )));
-                return;
-            };
-            if epoch_cb.load(Ordering::Acquire) != peer_epoch {
-                return;
-            }
-            let peer_gen = NEXT_CLIP_PEER_GEN.fetch_add(1, Ordering::Relaxed);
-            lock_unpoisoned(&cb_state.peers)
-                .insert(key, (peer_gen, peer_label.clone(), cb.clone()));
-            let _peer_guard = PeerClipboardGuard {
-                peers: cb_state.peers.clone(),
-                key,
-                peer_gen,
-            };
-            emit(DaemonEvent::Log(format!(
-                "跨设备剪贴板通道已连接：{peer_label}"
-            )));
-
-            let mut incoming = cb.subscribe();
-            loop {
-                let content = match incoming.recv().await {
-                    Ok(content) => content,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                        tracing::warn!(
-                            "clipboard events lagged ({peer_label}, skipped={skipped}); continuing"
-                        );
-                        continue;
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                };
-                if sess_cb.is_closed() {
-                    break;
-                }
-                if epoch_cb.load(Ordering::Acquire) != peer_epoch {
-                    break;
-                }
-                if !lock_unpoisoned(&cfg).clipboard_sync_enabled {
-                    continue;
-                }
-                if let Some(text) = content.text {
-                    if epoch_cb.load(Ordering::Acquire) != peer_epoch {
-                        break;
-                    }
-                    {
-                        let mut guard = lock_unpoisoned(&cb_state.last_text);
-                        if *guard == text {
-                            continue;
-                        }
-                        *guard = text.clone();
-                    }
-                    let (preview, meta) = clip_text_preview(&text);
-                    let text_for_cb = text.clone();
-                    let epoch_cb_w = epoch_cb.clone();
-                    let cfg_w = cfg.clone();
-                    let seq_after = tokio::task::spawn_blocking(move || {
-                        if epoch_cb_w.load(Ordering::Acquire) != peer_epoch
-                            || !lock_unpoisoned(&cfg_w).clipboard_sync_enabled
-                        {
-                            return None;
-                        }
-                        #[cfg(windows)]
-                        let mut wrote_ok = false;
-                        if let Ok(mut sys_cb) = arboard::Clipboard::new() {
-                            #[cfg(windows)]
-                            {
-                                use arboard::SetExtWindows;
-                                let res = sys_cb
-                                    .set()
-                                    .exclude_from_monitoring()
-                                    .exclude_from_cloud()
-                                    .exclude_from_history()
-                                    .text(text_for_cb);
-                                wrote_ok = res.is_ok();
-                                mi_core::warn_on_err!(res, "写入系统文本剪贴板失败");
-                            }
-                            #[cfg(not(windows))]
-                            mi_core::warn_on_err!(
-                                sys_cb.set_text(text_for_cb),
-                                "写入系统文本剪贴板失败"
-                            );
-                        }
-                        #[cfg(windows)]
-                        {
-                            if wrote_ok {
-                                // SAFETY: `GetClipboardSequenceNumber` takes no arguments and returns a monotonic u32.
-                                Some(unsafe { win_clip::GetClipboardSequenceNumber() })
-                            } else {
-                                None
-                            }
-                        }
-                        #[cfg(not(windows))]
-                        {
-                            None::<u32>
-                        }
-                    })
-                    .await
-                    .ok()
-                    .flatten();
-                    #[cfg(windows)]
-                    if let Some(seq) = seq_after {
-                        cb_state.last_seq.store(seq, Ordering::Release);
-                    }
-                    #[cfg(not(windows))]
-                    let _ = seq_after;
-                    if epoch_cb.load(Ordering::Acquire) != peer_epoch
-                        || !lock_unpoisoned(&cfg).clipboard_sync_enabled
-                    {
-                        break;
-                    }
-                    emit(DaemonEvent::Log(format!(
-                        "已同步来自 {peer_label} 的文本剪贴板。"
-                    )));
-                    if lock_unpoisoned(&cfg).show_clipboard_popup {
-                        emit(DaemonEvent::ClipboardToast {
-                            direction: format!("{peer_label} → 电脑"),
-                            preview,
-                            kind: "text".into(),
-                            meta,
-                            thumb_path: None,
-                        });
-                    }
-                    let others: Vec<Clipboard> = lock_unpoisoned(&cb_state.peers)
-                        .iter()
-                        .filter(|(k, _)| **k != key)
-                        .map(|(_, (_, _, c))| c.clone())
-                        .collect();
-                    for other in others {
-                        if epoch_cb.load(Ordering::Acquire) != peer_epoch
-                            || !lock_unpoisoned(&cfg).clipboard_sync_enabled
-                        {
-                            break;
-                        }
-                        let _ = other.send_text(&text).await;
-                    }
-                } else if let Some(first_img) = content.files.first()
-                    && first_img.mime_type.starts_with("image/")
-                {
-                    const MAX_CLIP_IMG_FILE_BYTES: u64 = 64 * 1024 * 1024;
-                    let img_path = first_img.path.clone();
-                    let decoded = tokio::task::spawn_blocking(move || {
-                        let meta = std::fs::metadata(&img_path).ok()?;
-                        if meta.len() > MAX_CLIP_IMG_FILE_BYTES {
-                            tracing::warn!(
-                                "ignoring oversized inbound clipboard image ({} bytes)",
-                                meta.len()
-                            );
-                            return None;
-                        }
-                        let bytes = std::fs::read(&img_path).ok()?;
-                        let img = mi_core::common::decode_image_limited(&bytes).ok()?;
-                        let rgba = img.to_rgba8();
-                        let w = rgba.width();
-                        let h = rgba.height();
-                        let raw = rgba.into_raw();
-                        let digest = image_hash(w as usize, h as usize, &raw);
-                        Some((w, h, raw, digest, bytes.len() as u64))
-                    })
-                    .await
-                    .ok()
-                    .flatten();
-                    let Some((w, h, raw, digest, byte_len)) = decoded else {
-                        continue;
-                    };
-                    if cb_state.last_img_hash.swap(digest, Ordering::AcqRel) == digest {
-                        continue;
-                    }
-                    if epoch_cb.load(Ordering::Acquire) != peer_epoch
-                        || !lock_unpoisoned(&cfg).clipboard_sync_enabled
-                    {
-                        break;
-                    }
-                    *lock_unpoisoned(&cb_state.last_text) = String::new();
-                    let epoch_cb_w = epoch_cb.clone();
-                    let cfg_w = cfg.clone();
-                    let seq_after = tokio::task::spawn_blocking(move || {
-                        if epoch_cb_w.load(Ordering::Acquire) != peer_epoch
-                            || !lock_unpoisoned(&cfg_w).clipboard_sync_enabled
-                        {
-                            return None;
-                        }
-                        let data = arboard::ImageData {
-                            width: w as usize,
-                            height: h as usize,
-                            bytes: std::borrow::Cow::Owned(raw),
+            let sess_gone = sess_cb.clone();
+            let epoch_gone = epoch_cb.clone();
+            run_clip_peer_lifecycle(
+                &mut clip_enabled_rx,
+                move || {
+                    sess_gone.is_closed() || epoch_gone.load(Ordering::Acquire) != peer_epoch
+                },
+                Duration::from_secs(1),
+                move |mut clip_enabled_rx| {
+                    let sess_cb = sess_cb.clone();
+                    let peer_label = peer_label.clone();
+                    let cb_state = cb_state.clone();
+                    let cfg = cfg.clone();
+                    let epoch_cb = epoch_cb.clone();
+                    let emit = emit.clone();
+                    async move {
+                        let Ok(cb) = Clipboard::open_with_cache(&sess_cb, &cb_state.cache_dir).await else {
+                            // Not fatal: keep the task alive so that enabling
+                            // cross-device clipboard on the peer and toggling
+                            // sync off→on here retries the open, instead of
+                            // requiring a device reconnect. `WaitForToggle`
+                            // (not `Disabled`) because sync is still on and an
+                            // immediate reopen would busy-loop.
+                            emit(DaemonEvent::Log(format!(
+                                "剪贴板通道未就绪 ({peer_label})，请确认对端已开启跨设备剪贴板；开启后将本机剪贴板同步关闭再打开即可重试。"
+                            )));
+                            return ClipPeerOutcome::WaitForToggle;
                         };
-                        #[cfg(windows)]
-                        let mut wrote_ok = false;
-                        if let Ok(mut sys_cb) = arboard::Clipboard::new() {
-                            #[cfg(windows)]
+                        // Sync may have been turned off (or the session/epoch may have moved
+                        // on) while `open_with_cache` was activating the channel. Close what
+                        // was just opened instead of registering a peer nobody should use;
+                        // `close` sends `set_clipboard_active(false)` to the phone.
+                        if sess_cb.is_closed() || epoch_cb.load(Ordering::Acquire) != peer_epoch {
+                            let _ = cb.close().await;
+                            return ClipPeerOutcome::Ended;
+                        }
+                        if !*clip_enabled_rx.borrow() {
+                            let _ = cb.close().await;
+                            return ClipPeerOutcome::Disabled;
+                        }
+                        let peer_gen = NEXT_CLIP_PEER_GEN.fetch_add(1, Ordering::Relaxed);
+                        lock_unpoisoned(&cb_state.peers)
+                            .insert(key, (peer_gen, peer_label.clone(), cb.clone()));
+                        let _peer_guard = PeerClipboardGuard {
+                            peers: cb_state.peers.clone(),
+                            key,
+                            peer_gen,
+                        };
+                        emit(DaemonEvent::Log(format!(
+                            "跨设备剪贴板通道已连接：{peer_label}"
+                        )));
+
+                        // Fresh subscription for every enabled period: `open_with_cache`
+                        // creates a new contents broadcast channel, so nothing fetched before
+                        // a disable can replay into a later re-enable.
+                        let mut incoming = cb.subscribe();
+                        let mut outcome = ClipPeerOutcome::Ended;
+                        loop {
+                            let content = tokio::select! {
+                                res = clip_enabled_rx.changed() => {
+                                    if res.is_err() {
+                                        outcome = ClipPeerOutcome::SenderGone;
+                                        break;
+                                    }
+                                    if !*clip_enabled_rx.borrow() {
+                                        outcome = ClipPeerOutcome::Disabled;
+                                        break;
+                                    }
+                                    // Disabled and re-enabled while we were busy: stay open.
+                                    continue;
+                                }
+                                recv = incoming.recv() => match recv {
+                                    Ok(content) => content,
+                                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                        tracing::warn!(
+                                            "clipboard events lagged ({peer_label}, skipped={skipped}); continuing"
+                                        );
+                                        continue;
+                                    }
+                                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                                },
+                            };
+                            if sess_cb.is_closed() || epoch_cb.load(Ordering::Acquire) != peer_epoch {
+                                break;
+                            }
+                            if !*clip_enabled_rx.borrow() {
+                                outcome = ClipPeerOutcome::Disabled;
+                                break;
+                            }
+                            if let Some(text) = content.text {
+                                if epoch_cb.load(Ordering::Acquire) != peer_epoch {
+                                    break;
+                                }
+                                {
+                                    let mut guard = lock_unpoisoned(&cb_state.last_text);
+                                    if *guard == text {
+                                        continue;
+                                    }
+                                    *guard = text.clone();
+                                }
+                                let (preview, meta) = clip_text_preview(&text);
+                                let text_for_cb = text.clone();
+                                let epoch_cb_w = epoch_cb.clone();
+                                let cfg_w = cfg.clone();
+                                let seq_after = tokio::task::spawn_blocking(move || {
+                                    if epoch_cb_w.load(Ordering::Acquire) != peer_epoch
+                                        || !lock_unpoisoned(&cfg_w).clipboard_sync_enabled
+                                    {
+                                        return None;
+                                    }
+                                    #[cfg(windows)]
+                                    let mut wrote_ok = false;
+                                    if let Ok(mut sys_cb) = arboard::Clipboard::new() {
+                                        #[cfg(windows)]
+                                        {
+                                            use arboard::SetExtWindows;
+                                            let res = sys_cb
+                                                .set()
+                                                .exclude_from_monitoring()
+                                                .exclude_from_cloud()
+                                                .exclude_from_history()
+                                                .text(text_for_cb);
+                                            wrote_ok = res.is_ok();
+                                            mi_core::warn_on_err!(res, "写入系统文本剪贴板失败");
+                                        }
+                                        #[cfg(not(windows))]
+                                        mi_core::warn_on_err!(
+                                            sys_cb.set_text(text_for_cb),
+                                            "写入系统文本剪贴板失败"
+                                        );
+                                    }
+                                    #[cfg(windows)]
+                                    {
+                                        if wrote_ok {
+                                            // SAFETY: `GetClipboardSequenceNumber` takes no arguments and returns a monotonic u32.
+                                            Some(unsafe { win_clip::GetClipboardSequenceNumber() })
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    #[cfg(not(windows))]
+                                    {
+                                        None::<u32>
+                                    }
+                                })
+                                .await
+                                .ok()
+                                .flatten();
+                                #[cfg(windows)]
+                                if let Some(seq) = seq_after {
+                                    cb_state.last_seq.store(seq, Ordering::Release);
+                                }
+                                #[cfg(not(windows))]
+                                let _ = seq_after;
+                                if epoch_cb.load(Ordering::Acquire) != peer_epoch {
+                                    break;
+                                }
+                                if !*clip_enabled_rx.borrow() {
+                                    outcome = ClipPeerOutcome::Disabled;
+                                    break;
+                                }
+                                emit(DaemonEvent::Log(format!(
+                                    "已同步来自 {peer_label} 的文本剪贴板。"
+                                )));
+                                if lock_unpoisoned(&cfg).show_clipboard_popup {
+                                    emit(DaemonEvent::ClipboardToast {
+                                        direction: format!("{peer_label} → 电脑"),
+                                        preview,
+                                        kind: "text".into(),
+                                        meta,
+                                        thumb_path: None,
+                                    });
+                                }
+                                // No phone-to-phone relay: inbound content only lands on this
+                                // PC. The central watcher still broadcasts genuine local
+                                // clipboard changes to every connected peer.
+                            } else if let Some(first_img) = content.files.first()
+                                && first_img.mime_type.starts_with("image/")
                             {
-                                use arboard::SetExtWindows;
-                                let res = sys_cb
-                                    .set()
-                                    .exclude_from_monitoring()
-                                    .exclude_from_cloud()
-                                    .exclude_from_history()
-                                    .image(data);
-                                wrote_ok = res.is_ok();
-                                mi_core::warn_on_err!(res, "写入系统图片剪贴板失败");
+                                const MAX_CLIP_IMG_FILE_BYTES: u64 = 64 * 1024 * 1024;
+                                let img_path = first_img.path.clone();
+                                let decoded = tokio::task::spawn_blocking(move || {
+                                    let meta = std::fs::metadata(&img_path).ok()?;
+                                    if meta.len() > MAX_CLIP_IMG_FILE_BYTES {
+                                        tracing::warn!(
+                                            "ignoring oversized inbound clipboard image ({} bytes)",
+                                            meta.len()
+                                        );
+                                        return None;
+                                    }
+                                    let bytes = std::fs::read(&img_path).ok()?;
+                                    let img = mi_core::common::decode_image_limited(&bytes).ok()?;
+                                    let rgba = img.to_rgba8();
+                                    let w = rgba.width();
+                                    let h = rgba.height();
+                                    let raw = rgba.into_raw();
+                                    let digest = image_hash(w as usize, h as usize, &raw);
+                                    Some((w, h, raw, digest, bytes.len() as u64))
+                                })
+                                .await
+                                .ok()
+                                .flatten();
+                                let Some((w, h, raw, digest, byte_len)) = decoded else {
+                                    continue;
+                                };
+                                if cb_state.last_img_hash.swap(digest, Ordering::AcqRel) == digest {
+                                    continue;
+                                }
+                                if epoch_cb.load(Ordering::Acquire) != peer_epoch {
+                                    break;
+                                }
+                                if !*clip_enabled_rx.borrow() {
+                                    outcome = ClipPeerOutcome::Disabled;
+                                    break;
+                                }
+                                *lock_unpoisoned(&cb_state.last_text) = String::new();
+                                let epoch_cb_w = epoch_cb.clone();
+                                let cfg_w = cfg.clone();
+                                let seq_after = tokio::task::spawn_blocking(move || {
+                                    if epoch_cb_w.load(Ordering::Acquire) != peer_epoch
+                                        || !lock_unpoisoned(&cfg_w).clipboard_sync_enabled
+                                    {
+                                        return None;
+                                    }
+                                    let data = arboard::ImageData {
+                                        width: w as usize,
+                                        height: h as usize,
+                                        bytes: std::borrow::Cow::Owned(raw),
+                                    };
+                                    #[cfg(windows)]
+                                    let mut wrote_ok = false;
+                                    if let Ok(mut sys_cb) = arboard::Clipboard::new() {
+                                        #[cfg(windows)]
+                                        {
+                                            use arboard::SetExtWindows;
+                                            let res = sys_cb
+                                                .set()
+                                                .exclude_from_monitoring()
+                                                .exclude_from_cloud()
+                                                .exclude_from_history()
+                                                .image(data);
+                                            wrote_ok = res.is_ok();
+                                            mi_core::warn_on_err!(res, "写入系统图片剪贴板失败");
+                                        }
+                                        #[cfg(not(windows))]
+                                        mi_core::warn_on_err!(sys_cb.set_image(data), "写入系统图片剪贴板失败");
+                                    }
+                                    #[cfg(windows)]
+                                    {
+                                        if wrote_ok {
+                                            // SAFETY: `GetClipboardSequenceNumber` takes no arguments and returns a monotonic u32.
+                                            let seq_written = unsafe { win_clip::GetClipboardSequenceNumber() };
+                                            win_clip::ensure_exclusion_formats(seq_written);
+                                            // SAFETY: `GetClipboardSequenceNumber` takes no arguments and returns a monotonic u32.
+                                            Some(unsafe { win_clip::GetClipboardSequenceNumber() })
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    #[cfg(not(windows))]
+                                    {
+                                        None::<u32>
+                                    }
+                                })
+                                .await
+                                .ok()
+                                .flatten();
+                                #[cfg(windows)]
+                                if let Some(seq) = seq_after {
+                                    cb_state.last_seq.store(seq, Ordering::Release);
+                                }
+                                #[cfg(not(windows))]
+                                let _ = seq_after;
+                                if epoch_cb.load(Ordering::Acquire) != peer_epoch {
+                                    break;
+                                }
+                                if !*clip_enabled_rx.borrow() {
+                                    outcome = ClipPeerOutcome::Disabled;
+                                    break;
+                                }
+                                emit(DaemonEvent::Log(format!(
+                                    "已同步来自 {peer_label} 的图片剪贴板。"
+                                )));
+                                if lock_unpoisoned(&cfg).show_clipboard_popup {
+                                    emit(DaemonEvent::ClipboardToast {
+                                        direction: format!("{peer_label} → 电脑"),
+                                        preview: format!("图片 · {w}×{h}"),
+                                        kind: "image".into(),
+                                        meta: format!("{} · 已写入系统剪贴板", format_bytes(byte_len)),
+                                        thumb_path: Some(first_img.path.to_string_lossy().into_owned()),
+                                    });
+                                }
+                                // No phone-to-phone relay (see the text branch above).
+                            } else if !content.files.is_empty() {
+                                let count = content.files.len();
+                                let first_name = content.files[0]
+                                    .path
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| "文件".into());
+                                emit(DaemonEvent::Log(format!(
+                                    "收到来自 {peer_label} 的 {count} 个剪贴板文件。"
+                                )));
+                                if lock_unpoisoned(&cfg).show_clipboard_popup {
+                                    emit(DaemonEvent::ClipboardToast {
+                                        direction: format!("{peer_label} → 电脑"),
+                                        preview: if count > 1 {
+                                            format!("{first_name} 等 {count} 个文件")
+                                        } else {
+                                            first_name
+                                        },
+                                        kind: "file".into(),
+                                        meta: "已接收至剪贴板缓存".into(),
+                                        thumb_path: None,
+                                    });
+                                }
                             }
-                            #[cfg(not(windows))]
-                            mi_core::warn_on_err!(sys_cb.set_image(data), "写入系统图片剪贴板失败");
                         }
-                        #[cfg(windows)]
-                        {
-                            if wrote_ok {
-                                // SAFETY: `GetClipboardSequenceNumber` takes no arguments and returns a monotonic u32.
-                                let seq_written = unsafe { win_clip::GetClipboardSequenceNumber() };
-                                win_clip::ensure_exclusion_formats(seq_written);
-                                // SAFETY: `GetClipboardSequenceNumber` takes no arguments and returns a monotonic u32.
-                                Some(unsafe { win_clip::GetClipboardSequenceNumber() })
-                            } else {
-                                None
-                            }
-                        }
-                        #[cfg(not(windows))]
-                        {
-                            None::<u32>
-                        }
-                    })
-                    .await
-                    .ok()
-                    .flatten();
-                    #[cfg(windows)]
-                    if let Some(seq) = seq_after {
-                        cb_state.last_seq.store(seq, Ordering::Release);
+
+                        // Unregister before closing so the central watcher stops targeting
+                        // this peer immediately; `close` then deactivates the channel on the
+                        // phone (`set_clipboard_active(false)`) and stops in-flight fetches.
+                        // Dropping `incoming` with `cb` discards anything still queued.
+                        drop(_peer_guard);
+                        let _ = cb.close().await;
+                        outcome
+
                     }
-                    #[cfg(not(windows))]
-                    let _ = seq_after;
-                    if epoch_cb.load(Ordering::Acquire) != peer_epoch
-                        || !lock_unpoisoned(&cfg).clipboard_sync_enabled
-                    {
-                        break;
-                    }
-                    emit(DaemonEvent::Log(format!(
-                        "已同步来自 {peer_label} 的图片剪贴板。"
-                    )));
-                    if lock_unpoisoned(&cfg).show_clipboard_popup {
-                        emit(DaemonEvent::ClipboardToast {
-                            direction: format!("{peer_label} → 电脑"),
-                            preview: format!("图片 · {w}×{h}"),
-                            kind: "image".into(),
-                            meta: format!("{} · 已写入系统剪贴板", format_bytes(byte_len)),
-                            thumb_path: Some(first_img.path.to_string_lossy().into_owned()),
-                        });
-                    }
-                    let others: Vec<Clipboard> = lock_unpoisoned(&cb_state.peers)
-                        .iter()
-                        .filter(|(k, _)| **k != key)
-                        .map(|(_, (_, _, c))| c.clone())
-                        .collect();
-                    for other in others {
-                        if epoch_cb.load(Ordering::Acquire) != peer_epoch
-                            || !lock_unpoisoned(&cfg).clipboard_sync_enabled
-                        {
-                            break;
-                        }
-                        let _ = other
-                            .publish(&ClipboardContent {
-                                text: None,
-                                html: None,
-                                files: vec![ClipboardFile {
-                                    path: first_img.path.clone(),
-                                    mime_type: first_img.mime_type.clone(),
-                                }],
-                            })
-                            .await;
-                    }
-                } else if !content.files.is_empty() {
-                    let count = content.files.len();
-                    let first_name = content.files[0]
-                        .path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "文件".into());
-                    emit(DaemonEvent::Log(format!(
-                        "收到来自 {peer_label} 的 {count} 个剪贴板文件。"
-                    )));
-                    if lock_unpoisoned(&cfg).show_clipboard_popup {
-                        emit(DaemonEvent::ClipboardToast {
-                            direction: format!("{peer_label} → 电脑"),
-                            preview: if count > 1 {
-                                format!("{first_name} 等 {count} 个文件")
-                            } else {
-                                first_name
-                            },
-                            kind: "file".into(),
-                            meta: "已接收至剪贴板缓存".into(),
-                            thumb_path: None,
-                        });
-                    }
-                }
-            }
-            // `_peer_guard` removes `key` on normal exit, abort, or panic.
+                },
+            )
+            .await;
         }
     });
 
@@ -2952,5 +3392,438 @@ mod tests {
                     .any(|m| m.contains("test-worker") && m.contains("自动重启"))
             );
         });
+    }
+    async fn wait_until<F: Fn() -> bool>(cond: F) {
+        for _ in 0..200 {
+            if cond() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("condition not met within 2s");
+    }
+
+    /// Handbook #4c test 1: with sync disabled the lifecycle must never invoke
+    /// the open step (production: `Clipboard::open_with_cache`), never register
+    /// the peer, and never create cache files; it exits once the peer is gone.
+    /// The injected closure stands in for open+register+cache-write so the
+    /// gating logic under test is the real `run_clip_peer_lifecycle`.
+    #[test]
+    fn clip_peer_disabled_never_opens_registers_or_caches() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let cache_dir =
+                std::env::temp_dir().join(format!("mhc-cb-disabled-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&cache_dir).unwrap();
+            let (tx, mut rx) = tokio::sync::watch::channel(false);
+            let opens = Arc::new(AtomicU32::new(0));
+            let peers = Arc::new(Mutex::new(BTreeMap::<&'static str, u32>::new()));
+            let gone = Arc::new(AtomicBool::new(false));
+            let opens_c = opens.clone();
+            let peers_c = peers.clone();
+            let gone_c = gone.clone();
+            let cache_c = cache_dir.clone();
+            let task = tokio::spawn(async move {
+                run_clip_peer_lifecycle(
+                    &mut rx,
+                    move || gone_c.load(Ordering::Acquire),
+                    Duration::from_millis(5),
+                    move |_rx| {
+                        opens_c.fetch_add(1, Ordering::AcqRel);
+                        peers_c.lock().unwrap().insert("peer", 1);
+                        let _ = std::fs::write(cache_c.join("inbound.bin"), b"x");
+                        async { ClipPeerOutcome::Ended }
+                    },
+                )
+                .await;
+            });
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert_eq!(opens.load(Ordering::Acquire), 0, "open must not be called");
+            assert!(peers.lock().unwrap().is_empty(), "peer must not register");
+            assert_eq!(
+                std::fs::read_dir(&cache_dir).unwrap().count(),
+                0,
+                "no cache files may be created while disabled"
+            );
+            assert!(!task.is_finished(), "task waits while disabled");
+            gone.store(true, Ordering::Release);
+            tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .expect("lifecycle exits when peer is gone")
+                .unwrap();
+            drop(tx);
+            let _ = std::fs::remove_dir_all(&cache_dir);
+        });
+    }
+
+    /// Handbook #4c test 2: toggling true -> false runs the close step
+    /// (production: drop peer guard, then `cb.close()` which deactivates via
+    /// `set_clipboard_active(false)`), unregisters the peer, and a later
+    /// re-enable reopens exactly once with no duplicate registration.
+    #[test]
+    fn clip_peer_toggle_off_closes_and_reopen_registers_once() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (tx, mut rx) = tokio::sync::watch::channel(true);
+            let opens = Arc::new(AtomicU32::new(0));
+            let closes = Arc::new(AtomicU32::new(0));
+            let peers = Arc::new(Mutex::new(BTreeMap::<&'static str, u32>::new()));
+            let opens_c = opens.clone();
+            let closes_c = closes.clone();
+            let peers_c = peers.clone();
+            let task = tokio::spawn(async move {
+                run_clip_peer_lifecycle(
+                    &mut rx,
+                    || false,
+                    Duration::from_millis(5),
+                    move |mut rx| {
+                        let opens = opens_c.clone();
+                        let closes = closes_c.clone();
+                        let peers = peers_c.clone();
+                        async move {
+                            opens.fetch_add(1, Ordering::AcqRel);
+                            peers.lock().unwrap().insert("peer", 1);
+                            loop {
+                                if rx.changed().await.is_err() {
+                                    peers.lock().unwrap().remove("peer");
+                                    closes.fetch_add(1, Ordering::AcqRel);
+                                    return ClipPeerOutcome::SenderGone;
+                                }
+                                if !*rx.borrow() {
+                                    // Mirrors production order: unregister, then close.
+                                    peers.lock().unwrap().remove("peer");
+                                    closes.fetch_add(1, Ordering::AcqRel);
+                                    return ClipPeerOutcome::Disabled;
+                                }
+                            }
+                        }
+                    },
+                )
+                .await;
+            });
+            let opens_w = opens.clone();
+            let peers_w = peers.clone();
+            wait_until(move || {
+                opens_w.load(Ordering::Acquire) == 1 && peers_w.lock().unwrap().len() == 1
+            })
+            .await;
+
+            tx.send(false).unwrap();
+            let closes_w = closes.clone();
+            let peers_w = peers.clone();
+            wait_until(move || {
+                closes_w.load(Ordering::Acquire) == 1 && peers_w.lock().unwrap().is_empty()
+            })
+            .await;
+
+            tx.send(true).unwrap();
+            let opens_w = opens.clone();
+            let peers_w = peers.clone();
+            wait_until(move || {
+                opens_w.load(Ordering::Acquire) == 2 && peers_w.lock().unwrap().len() == 1
+            })
+            .await;
+
+            tx.send(false).unwrap();
+            let closes_w = closes.clone();
+            wait_until(move || closes_w.load(Ordering::Acquire) == 2).await;
+
+            drop(tx);
+            tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .expect("lifecycle exits when watch sender drops")
+                .unwrap();
+            assert!(peers.lock().unwrap().is_empty());
+        });
+    }
+
+    /// S1: a failed open (peer has not enabled cross-device clipboard) must
+    /// not kill the task or busy-loop reopening while sync stays on. It waits
+    /// for an off→on toggle, then retries; the second open registers once.
+    #[test]
+    fn clip_peer_open_failure_waits_for_toggle_then_retries() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (tx, mut rx) = tokio::sync::watch::channel(true);
+            let opens = Arc::new(AtomicU32::new(0));
+            let closes = Arc::new(AtomicU32::new(0));
+            let peers = Arc::new(Mutex::new(BTreeMap::<&'static str, u32>::new()));
+            let opens_c = opens.clone();
+            let closes_c = closes.clone();
+            let peers_c = peers.clone();
+            let task = tokio::spawn(async move {
+                run_clip_peer_lifecycle(
+                    &mut rx,
+                    || false,
+                    Duration::from_millis(5),
+                    move |mut rx| {
+                        let opens = opens_c.clone();
+                        let closes = closes_c.clone();
+                        let peers = peers_c.clone();
+                        async move {
+                            if opens.fetch_add(1, Ordering::AcqRel) == 0 {
+                                // First open fails (peer clipboard off):
+                                // nothing registered, wait for a toggle.
+                                return ClipPeerOutcome::WaitForToggle;
+                            }
+                            peers.lock().unwrap().insert("peer", 1);
+                            loop {
+                                if rx.changed().await.is_err() {
+                                    peers.lock().unwrap().remove("peer");
+                                    closes.fetch_add(1, Ordering::AcqRel);
+                                    return ClipPeerOutcome::SenderGone;
+                                }
+                                if !*rx.borrow() {
+                                    peers.lock().unwrap().remove("peer");
+                                    closes.fetch_add(1, Ordering::AcqRel);
+                                    return ClipPeerOutcome::Disabled;
+                                }
+                            }
+                        }
+                    },
+                )
+                .await;
+            });
+            let opens_w = opens.clone();
+            wait_until(move || opens_w.load(Ordering::Acquire) == 1).await;
+
+            // Sync stays on after the failure: no immediate retry (busy loop
+            // would rack up opens), nothing registered, task still alive.
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert_eq!(opens.load(Ordering::Acquire), 1, "must not busy-retry");
+            assert!(peers.lock().unwrap().is_empty());
+            assert!(!task.is_finished(), "task waits for a toggle");
+
+            // Toggling off alone must not retry either; it moves to the
+            // disabled wait.
+            tx.send(false).unwrap();
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert_eq!(opens.load(Ordering::Acquire), 1, "off alone must not retry");
+            assert!(!task.is_finished());
+
+            // Off→on retries the open, which now succeeds and registers once.
+            tx.send(true).unwrap();
+            let opens_w = opens.clone();
+            let peers_w = peers.clone();
+            wait_until(move || {
+                opens_w.load(Ordering::Acquire) == 2 && peers_w.lock().unwrap().len() == 1
+            })
+            .await;
+
+            tx.send(false).unwrap();
+            let closes_w = closes.clone();
+            wait_until(move || closes_w.load(Ordering::Acquire) == 1).await;
+
+            drop(tx);
+            tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .expect("lifecycle exits when watch sender drops")
+                .unwrap();
+            assert!(peers.lock().unwrap().is_empty());
+        });
+    }
+
+    /// S1 companion: while waiting for a toggle after a failed open, the task
+    /// still exits when the peer/session goes away, without needing a toggle.
+    #[test]
+    fn clip_peer_open_failure_wait_exits_when_peer_gone() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (tx, mut rx) = tokio::sync::watch::channel(true);
+            let opens = Arc::new(AtomicU32::new(0));
+            let gone = Arc::new(AtomicBool::new(false));
+            let opens_c = opens.clone();
+            let gone_c = gone.clone();
+            let task = tokio::spawn(async move {
+                run_clip_peer_lifecycle(
+                    &mut rx,
+                    move || gone_c.load(Ordering::Acquire),
+                    Duration::from_millis(5),
+                    move |_rx| {
+                        opens_c.fetch_add(1, Ordering::AcqRel);
+                        async { ClipPeerOutcome::WaitForToggle }
+                    },
+                )
+                .await;
+            });
+            let opens_w = opens.clone();
+            wait_until(move || opens_w.load(Ordering::Acquire) == 1).await;
+            gone.store(true, Ordering::Release);
+            tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .expect("lifecycle exits when peer is gone")
+                .unwrap();
+            assert_eq!(opens.load(Ordering::Acquire), 1, "no retry after gone");
+            drop(tx);
+        });
+    }
+
+    #[test]
+    fn update_info_cleanup_skips_symlinks_and_non_files() {
+        let root = std::env::temp_dir().join(format!("mhc-upd-info-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("update-info-x.json");
+        std::fs::write(&file, b"{}").unwrap();
+        let dir = root.join("update-info-dir.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(is_deletable_update_info_file(
+            &std::fs::symlink_metadata(&file).unwrap()
+        ));
+        assert!(!is_deletable_update_info_file(
+            &std::fs::symlink_metadata(&dir).unwrap()
+        ));
+        #[cfg(unix)]
+        {
+            let link = root.join("update-info-link.json");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            assert!(!is_deletable_update_info_file(
+                &std::fs::symlink_metadata(&link).unwrap()
+            ));
+            assert!(file.exists(), "link target must be untouched");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn retry_cached_send_session_when_offer_not_dispatched_and_session_closed() {
+        // No Offer/Progress observed (WaitingForPhone alone does not set
+        // the flag; it is emitted before open_channel) and the cached
+        // session is explicitly dead: one fresh-session retry is allowed.
+        for err in [
+            "connection is closed",
+            "SDK channel is closed",
+            "MiExpress control channel closed: peer gone",
+            "session closed",
+            "Networking is closed",
+            "Networking Logical is closed",
+            "service channel setup interrupted",
+            "Broken pipe (os error 32)",
+            "Connection reset by peer (os error 104)",
+            "会话已关闭",
+            "连接已断开",
+        ] {
+            assert!(
+                should_retry_cached_send_session(false, err),
+                "expected retry for {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_retry_cached_send_session_after_offer_dispatched() {
+        // Pure-function semantics: flag = true means an Offer (or Progress)
+        // event was observed, i.e. the offer reached the phone. Even a
+        // timeout or a dead stream must not retry then, or the phone would
+        // show a duplicate offer popup. (WaitingForPhone does not set the
+        // flag — see the event mapping in the SendFiles handler.)
+        for err in [
+            "timed out waiting for phone MiExpress message",
+            "MiExpress control channel closed: peer gone",
+            "phone ended file stream 1 early (0)",
+            "Connection reset by peer (os error 104)",
+        ] {
+            assert!(
+                !should_retry_cached_send_session(true, err),
+                "expected no retry after dispatch for {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_retry_cached_send_session_after_progress() {
+        // Progress observed sets the same flag; no error class retries.
+        for err in [
+            "connection is closed",
+            "Broken pipe (os error 32)",
+            "file size changed during transfer: a.txt",
+            "phone rejected file transfer (1)",
+        ] {
+            assert!(
+                !should_retry_cached_send_session(true, err),
+                "expected no retry after progress for {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_retry_cached_send_session_for_unrelated_pre_offer_errors() {
+        // Before dispatch, only explicit dead-session/connection errors
+        // retry; timeouts, rejection, cancellation and local errors do not.
+        for err in [
+            "timed out establishing service channel",
+            "timed out waiting for phone MiExpress message",
+            "phone rejected file transfer (1)",
+            "file transfer task cancelled",
+            "MiShare requires a LAN or Wi-Fi Direct link",
+            "failed to open file /tmp/a.txt: No such file or directory",
+            "SDK channel send queue full or closed",
+        ] {
+            assert!(
+                !should_retry_cached_send_session(false, err),
+                "expected no retry for {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn update_config_merge_keeps_disk_update_source_over_stale_memory() {
+        // Disk already holds the update window's new choice (Mirror) while
+        // both the settings page's `next` and the daemon memory still hold
+        // the stale GitHub value: the merged config to persist (and keep in
+        // memory) must retain Mirror.
+        let root = std::env::temp_dir().join(format!("mhc-upd-src-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let config_path = root.join("config.json");
+        std::fs::write(&config_path, br#"{"update_source":"mirror"}"#).unwrap();
+        let disk = read_disk_update_source_from(&config_path);
+        assert_eq!(disk, Some(UpdateSource::Mirror));
+
+        let next = AppConfig {
+            update_source: UpdateSource::GitHub,
+            ..AppConfig::default()
+        };
+        let merged = merge_update_source_from_disk(next, disk, UpdateSource::GitHub);
+        assert_eq!(merged.update_source, UpdateSource::Mirror);
+        // The value that would be written to disk carries the disk choice.
+        let persisted = serde_json::to_string(&merged).unwrap();
+        assert!(persisted.contains(r#""update_source":"mirror""#));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn update_config_merge_falls_back_to_current_when_disk_unreadable() {
+        // Corrupt or missing disk config: read returns None and the merge
+        // falls back to the daemon's current in-memory value, never to the
+        // settings page's possibly-stale `next` copy. (AppConfig::load()
+        // would silently substitute GitHub here.)
+        let root = std::env::temp_dir().join(format!("mhc-upd-src-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let corrupt_path = root.join("config.json");
+        std::fs::write(&corrupt_path, b"{not json").unwrap();
+        assert_eq!(read_disk_update_source_from(&corrupt_path), None);
+        assert_eq!(
+            read_disk_update_source_from(&root.join("missing.json")),
+            None
+        );
+
+        let next = AppConfig {
+            update_source: UpdateSource::GitHub,
+            ..AppConfig::default()
+        };
+        let merged = merge_update_source_from_disk(next, None, UpdateSource::Mirror);
+        assert_eq!(merged.update_source, UpdateSource::Mirror);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

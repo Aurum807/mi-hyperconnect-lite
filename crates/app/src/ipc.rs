@@ -402,7 +402,7 @@ async fn run_server_on_listener(
                     return;
                 }
             }
-            let writer_task = tokio::spawn(async move {
+            let mut writer_task = tokio::spawn(async move {
                 loop {
                     match rx.recv().await {
                         Ok(ev) => {
@@ -417,25 +417,59 @@ async fn run_server_on_listener(
                     }
                 }
             });
+            // Race the writer against the next command line: if the writer ends
+            // first (write timeout on a slow client, or the broadcast channel
+            // closed), this connection is half-dead, so stop reading at once and
+            // release the connection permit instead of blocking forever in
+            // `read_line_limited` while holding one of the MAX_IPC_CONNECTIONS
+            // slots. Polling `&mut writer_task` (rather than moving the handle
+            // into the `select!`) means losing the race neither aborts nor
+            // detaches the writer; the handle stays owned here for the
+            // abort/join below.
+            let mut writer_finished = false;
             loop {
-                match read_line_limited(&mut reader, MAX_IPC_LINE_BYTES).await {
-                    Ok(Some(cmd_line)) => {
-                        if let Ok(cmd) = serde_json::from_str::<DaemonCommand>(cmd_line.trim()) {
-                            let is_shutdown = matches!(cmd, DaemonCommand::Shutdown);
-                            let _ = cmd_tx.send(cmd).await;
-                            if is_shutdown {
+                tokio::select! {
+                    writer_result = &mut writer_task => {
+                        writer_finished = true;
+                        match writer_result {
+                            Ok(()) => tracing::info!(
+                                "IPC writer task ended; closing connection and releasing its slot"
+                            ),
+                            Err(err) => tracing::warn!(
+                                "IPC writer task failed: {err}; closing connection and releasing its slot"
+                            ),
+                        }
+                        break;
+                    }
+                    read_result = read_line_limited(&mut reader, MAX_IPC_LINE_BYTES) => {
+                        match read_result {
+                            Ok(Some(cmd_line)) => {
+                                if let Ok(cmd) =
+                                    serde_json::from_str::<DaemonCommand>(cmd_line.trim())
+                                {
+                                    let is_shutdown = matches!(cmd, DaemonCommand::Shutdown);
+                                    let _ = cmd_tx.send(cmd).await;
+                                    if is_shutdown {
+                                        break;
+                                    }
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(err) => {
+                                tracing::warn!("IPC command read error: {err}");
                                 break;
                             }
                         }
                     }
-                    Ok(None) => break,
-                    Err(err) => {
-                        tracing::warn!("IPC command read error: {err}");
-                        break;
-                    }
                 }
             }
-            writer_task.abort();
+            if !writer_finished {
+                writer_task.abort();
+                // Join so the write half is dropped (socket fully closed) before
+                // `_permit` is released on return; aborting is prompt because the
+                // writer only ever awaits `rx.recv()` or a timed socket write.
+                let _ = writer_task.await;
+            }
         });
     }
     Ok(())
@@ -609,8 +643,32 @@ pub fn spawn_daemon_detached() -> Result<()> {
     Ok(())
 }
 
+fn spawn_window_cooldown_ok(slot: &std::sync::Mutex<Option<std::time::Instant>>) -> bool {
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    if let Some(prev) = *guard
+        && now.duration_since(prev) < Duration::from_millis(1500)
+    {
+        return false;
+    }
+    *guard = Some(now);
+    true
+}
+
+static LAST_SETTINGS_SPAWN: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
+static LAST_SEND_SPAWN: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
 pub fn spawn_settings_window() {
     if crate::win32_window::focus_existing_window_by_title("小米互联轻量版") {
+        return;
+    }
+    // Prevent non-Windows spawn loops when a settings window already holds the single-instance lock.
+    let Some(probe) = crate::single_instance::acquire_settings() else {
+        return;
+    };
+    drop(probe);
+    if !spawn_window_cooldown_ok(&LAST_SETTINGS_SPAWN) {
         return;
     }
     let Ok(exe) = std::env::current_exe() else {
@@ -634,6 +692,14 @@ pub fn spawn_settings_window() {
 pub fn focus_or_spawn_send_window(files: &[PathBuf]) {
     if crate::win32_window::focus_existing_window_by_title("发送文件 · 小米互联轻量版")
     {
+        return;
+    }
+    // Prevent non-Windows spawn loops when a send window already holds the single-instance lock.
+    let Some(probe) = crate::single_instance::acquire_send() else {
+        return;
+    };
+    drop(probe);
+    if !spawn_window_cooldown_ok(&LAST_SEND_SPAWN) {
         return;
     }
     let Ok(exe) = std::env::current_exe() else {

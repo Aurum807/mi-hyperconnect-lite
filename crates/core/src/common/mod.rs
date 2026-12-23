@@ -745,6 +745,209 @@ pub(crate) async fn save_private(path: &Path, data: &[u8]) -> Result<()> {
     tokio::task::spawn_blocking(move || write_private_file_sync(&path, &data)).await?
 }
 
+/// On-disk header marking a DPAPI-encrypted secret file (`DPAPI_MAGIC || ciphertext`).
+#[cfg(target_os = "windows")]
+const DPAPI_MAGIC: &[u8; 8] = b"MIHCDP1\0";
+/// Fixed optional entropy bound into every DPAPI blob. This is not a secret: it only scopes
+/// decryption to this application on top of the current Windows user's DPAPI master key.
+#[cfg(target_os = "windows")]
+const DPAPI_ENTROPY: &[u8] = b"mi-hyperconnect-lite-v1";
+
+#[cfg(target_os = "windows")]
+mod dpapi {
+    use super::{DPAPI_ENTROPY, Result};
+    use anyhow::ensure;
+    use core::ffi::c_void;
+
+    /// `CRYPTPROTECT_UI_FORBIDDEN`: never show DPAPI UI; fail instead of prompting.
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+
+    /// Win32 `DATA_BLOB` (`wincrypt.h`): byte count followed by the data pointer.
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    #[link(name = "crypt32")]
+    unsafe extern "system" {
+        fn CryptProtectData(
+            p_data_in: *const DataBlob,
+            sz_data_descr: *const u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *mut c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+        fn CryptUnprotectData(
+            p_data_in: *const DataBlob,
+            ppsz_data_descr: *mut *mut u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *mut c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+        fn GetLastError() -> u32;
+    }
+
+    /// Runs `CryptProtectData` (`protect == true`) or `CryptUnprotectData` over `input`,
+    /// copying the output blob into a `Vec` and `LocalFree`-ing it on success. On failure
+    /// the output blob's contents are undefined per the Win32 docs, so it is neither
+    /// read nor freed.
+    pub(super) fn transform(protect: bool, input: &[u8]) -> Result<Vec<u8>> {
+        // An empty secret carries nothing to protect; short-circuit so the on-disk form is
+        // just `DPAPI_MAGIC` and round-trips without depending on DPAPI zero-length blobs.
+        if input.is_empty() {
+            return Ok(Vec::new());
+        }
+        ensure!(
+            input.len() <= u32::MAX as usize,
+            "secret too large for DPAPI"
+        );
+        // The entropy bytes live in static storage for the whole call; DPAPI only reads them.
+        let entropy = DataBlob {
+            cb_data: DPAPI_ENTROPY.len() as u32,
+            pb_data: DPAPI_ENTROPY.as_ptr().cast_mut(),
+        };
+        let input_blob = DataBlob {
+            cb_data: input.len() as u32,
+            pb_data: input.as_ptr().cast_mut(),
+        };
+        let mut output_blob = DataBlob {
+            cb_data: 0,
+            pb_data: core::ptr::null_mut(),
+        };
+        // SAFETY: `input_blob`/`entropy` borrow live slices for the call; description,
+        // reserved and prompt pointers are null as documented; `output_blob` is writable
+        // stack storage that DPAPI fills with a `LocalAlloc` buffer owned by the caller.
+        let ok = unsafe {
+            if protect {
+                CryptProtectData(
+                    &input_blob,
+                    core::ptr::null(),
+                    &entropy,
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    CRYPTPROTECT_UI_FORBIDDEN,
+                    &mut output_blob,
+                )
+            } else {
+                CryptUnprotectData(
+                    &input_blob,
+                    core::ptr::null_mut(),
+                    &entropy,
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    CRYPTPROTECT_UI_FORBIDDEN,
+                    &mut output_blob,
+                )
+            }
+        };
+        if ok == 0 {
+            // Capture the error before any other Win32 call can reset it.
+            // SAFETY: `GetLastError` takes no arguments and reads thread-local state.
+            let error_code = unsafe { GetLastError() };
+            // Failure path: `output_blob` contents are undefined (the docs only
+            // define `pDataOut` on success), so do not read or `LocalFree` it.
+            return Err(anyhow::anyhow!(
+                "DPAPI {} failed (win32 error {error_code:#010x})",
+                if protect { "encryption" } else { "decryption" }
+            ));
+        }
+        let result = if output_blob.cb_data == 0 {
+            Ok(Vec::new())
+        } else if output_blob.pb_data.is_null() {
+            Err(anyhow::anyhow!(
+                "DPAPI returned a null buffer with a non-zero length"
+            ))
+        } else {
+            // SAFETY: On success DPAPI guarantees `pb_data` points to `cb_data` readable
+            // bytes in a `LocalAlloc` buffer that stays valid until `LocalFree` below.
+            Ok(unsafe {
+                core::slice::from_raw_parts(output_blob.pb_data, output_blob.cb_data as usize)
+                    .to_vec()
+            })
+        };
+        if !output_blob.pb_data.is_null() {
+            // SAFETY: Success path only (failure returned above): a non-null
+            // `pb_data` was allocated by DPAPI via `LocalAlloc`, its bytes have
+            // been copied out above, and it has not been freed yet.
+            unsafe {
+                let _ = LocalFree(output_blob.pb_data.cast::<c_void>());
+            }
+        }
+        result
+    }
+}
+
+/// Writes a secret file, DPAPI-encrypting it on Windows (`DPAPI_MAGIC || ciphertext`) while
+/// keeping [`write_private_file_sync`]'s atomic rename and ACL/permission tightening.
+/// Non-Windows platforms store the plaintext under the same private-file protections.
+pub(crate) fn write_secret_file_sync(path: &Path, plaintext: &[u8]) -> Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        let ciphertext = dpapi::transform(true, plaintext)?;
+        let mut framed = Vec::with_capacity(DPAPI_MAGIC.len() + ciphertext.len());
+        framed.extend_from_slice(DPAPI_MAGIC);
+        framed.extend_from_slice(&ciphertext);
+        write_private_file_sync(path, &framed)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        write_private_file_sync(path, plaintext)
+    }
+}
+
+/// Reads a secret file written by [`write_secret_file_sync`]. On Windows, a file without the
+/// `DPAPI_MAGIC` header is treated as legacy plaintext: it is returned as-is and migrated in
+/// place to DPAPI ciphertext (a failed migration only warns and never blocks the read).
+/// Non-Windows platforms read the plaintext directly.
+pub(crate) fn read_secret_file_sync(path: &Path) -> Result<Vec<u8>> {
+    #[cfg(target_os = "windows")]
+    {
+        let raw = std::fs::read(path)?;
+        if let Some(ciphertext) = raw.strip_prefix(DPAPI_MAGIC.as_slice()) {
+            dpapi::transform(false, ciphertext)
+        } else {
+            tracing::info!(
+                "migrating legacy plaintext secret file {} to DPAPI encryption",
+                path.display()
+            );
+            if let Err(err) = write_secret_file_sync(path, &raw) {
+                tracing::warn!(
+                    "could not migrate legacy plaintext secret file {} to DPAPI: {err}",
+                    path.display()
+                );
+            }
+            Ok(raw)
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(std::fs::read(path)?)
+    }
+}
+
+/// Async wrapper over [`write_secret_file_sync`] (DPAPI + file IO run on a blocking thread).
+pub(crate) async fn save_secret(path: &Path, data: &[u8]) -> Result<()> {
+    let path = path.to_path_buf();
+    let data = data.to_vec();
+    tokio::task::spawn_blocking(move || write_secret_file_sync(&path, &data)).await?
+}
+
+/// Async wrapper over [`read_secret_file_sync`] (DPAPI + file IO run on a blocking thread).
+pub(crate) async fn load_secret(path: &Path) -> Result<Vec<u8>> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || read_secret_file_sync(&path)).await?
+}
+
 pub(crate) fn epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -829,6 +1032,67 @@ mod tests {
                 "expected SYSTEM ACE in SDDL: {sddl}"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn dpapi_secret_roundtrip_hides_plaintext_on_disk() {
+        let dir = std::env::temp_dir().join(format!("mhc-dpapi-{}", uuid::Uuid::new_v4()));
+        let credentials = dir.join("credentials.json");
+        let json = br#"{"sid":"miconnect","passToken":"s3cr3t-token"}"#;
+        save_secret(&credentials, json).await.unwrap();
+        let on_disk = std::fs::read(&credentials).unwrap();
+        assert!(
+            on_disk.starts_with(DPAPI_MAGIC.as_slice()),
+            "secret file must start with DPAPI_MAGIC"
+        );
+        assert!(
+            !on_disk
+                .windows(b"passToken".len())
+                .any(|window| window == b"passToken"),
+            "plaintext marker must not appear on disk"
+        );
+        assert_eq!(load_secret(&credentials).await.unwrap(), json);
+
+        let key = dir.join("device-key.pem");
+        let pem = b"-----BEGIN PRIVATE KEY-----\nZmFrZQ==\n-----END PRIVATE KEY-----\n";
+        save_secret(&key, pem).await.unwrap();
+        let on_disk = std::fs::read(&key).unwrap();
+        assert!(on_disk.starts_with(DPAPI_MAGIC.as_slice()));
+        assert!(
+            !on_disk
+                .windows(b"PRIVATE KEY".len())
+                .any(|window| window == b"PRIVATE KEY"),
+            "plaintext marker must not appear on disk"
+        );
+        assert_eq!(load_secret(&key).await.unwrap(), pem);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn dpapi_load_migrates_legacy_plaintext_in_place() {
+        let dir = std::env::temp_dir().join(format!("mhc-dpapi-legacy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("credentials.json");
+        let legacy = br#"{"sid":"miconnect","passToken":"legacy-token"}"#;
+        std::fs::write(&path, legacy).unwrap();
+
+        assert_eq!(load_secret(&path).await.unwrap(), legacy);
+        let on_disk = std::fs::read(&path).unwrap();
+        assert!(
+            on_disk.starts_with(DPAPI_MAGIC.as_slice()),
+            "legacy plaintext must be upgraded to DPAPI ciphertext in place"
+        );
+        assert!(
+            !on_disk
+                .windows(b"passToken".len())
+                .any(|window| window == b"passToken"),
+            "migrated file must not contain the plaintext marker"
+        );
+        // A second load now goes through the decrypt path and still returns the original.
+        assert_eq!(load_secret(&path).await.unwrap(), legacy);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

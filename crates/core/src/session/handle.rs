@@ -58,8 +58,14 @@ impl Session {
                 anyhow::bail!("connection cancelled");
             }
             result = tokio::time::timeout(timeout, waiting) => match result {
-                Ok(Ok(result)) => {
-                    result?;
+                Ok(Ok(Err(err))) => {
+                    // Networking was rejected: the actor still holds a Session
+                    // clone, so close it before returning or the actor/session
+                    // cycle leaks and accumulates across reconnect retries.
+                    let _ = session.close().await;
+                    Err(err)
+                }
+                Ok(Ok(Ok(()))) => {
                     if *cancelled.borrow() {
                         let _ = session.close().await;
                         anyhow::bail!("connection cancelled");
@@ -76,7 +82,10 @@ impl Session {
                     }
                     Ok(session)
                 }
-                Ok(Err(_)) => anyhow::bail!("connection ended before Networking came online"),
+                Ok(Err(_)) => {
+                    let _ = session.close().await;
+                    anyhow::bail!("connection ended before Networking came online")
+                }
                 Err(_) => {
                     let _ = session.close().await;
                     anyhow::bail!("connection timed out: no Networking success response received");
@@ -107,6 +116,7 @@ impl Session {
             endpoint.ip
         );
         let region = options.build_region.clone().unwrap_or_default();
+        let prefer_p2p_upgrade = options.prefer_p2p_upgrade;
         let session = Self {
             inner: Arc::new(SessionInner {
                 log_id,
@@ -114,8 +124,10 @@ impl Session {
                 endpoint: endpoint.clone(),
                 route: Mutex::new((endpoint.local_ip, endpoint.ip)),
                 p2p_link: Mutex::new(None),
+                prefer_p2p_upgrade: AtomicBool::new(prefer_p2p_upgrade),
                 lifecycle,
                 close: tokio::sync::Mutex::new(()),
+                actor_abort: Mutex::new(None),
                 options,
                 commands,
                 events,
@@ -134,7 +146,7 @@ impl Session {
         let (ready, waiting) = oneshot::channel();
         let actor = PhysicalActor::new(session.clone(), link, receiver, ready)?;
         let task_session = session.clone();
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             if let Err(error) = actor.run().await {
                 let _ = task_session
                     .inner
@@ -142,6 +154,8 @@ impl Session {
                     .send(SessionEvent::Disconnected(error.to_string()));
             }
         });
+        *crate::common::lock_or_recover(&session.inner.actor_abort, "session.actor_abort") =
+            Some(handle.abort_handle());
         Ok((session, waiting))
     }
 
@@ -248,6 +262,16 @@ impl Session {
     }
     pub(crate) fn set_link_route(&self, local: Ipv4Addr, remote: Ipv4Addr) {
         *crate::common::lock_or_recover(&self.inner.route, "session.route") = (local, remote);
+    }
+    /// Returns whether high-speed Wi-Fi Direct / P2P upgrade is currently enabled on LAN.
+    pub fn prefer_p2p_upgrade(&self) -> bool {
+        self.inner.prefer_p2p_upgrade.load(Ordering::Acquire)
+    }
+    /// Dynamically toggles high-speed Wi-Fi Direct / P2P upgrade on this live session.
+    pub fn set_prefer_p2p_upgrade(&self, enabled: bool) {
+        self.inner
+            .prefer_p2p_upgrade
+            .store(enabled, Ordering::Release);
     }
     #[allow(dead_code)]
     pub(crate) fn local_ip_for_peer(&self, peer_ip: Ipv4Addr) -> Ipv4Addr {
@@ -538,7 +562,7 @@ impl Session {
     pub async fn close(&self) -> Result<()> {
         let _closing = self.inner.close.lock().await;
         let (reply, wait) = oneshot::channel();
-        let result = match tokio::time::timeout(Duration::from_secs(3), async {
+        let (result, timed_out) = match tokio::time::timeout(Duration::from_secs(3), async {
             if self
                 .inner
                 .commands
@@ -554,11 +578,26 @@ impl Session {
         })
         .await
         {
-            Ok(result) => result,
-            Err(_) => Err(anyhow::anyhow!(
-                "timed out waiting for session close acknowledgement"
-            )),
+            Ok(result) => (result, false),
+            Err(_) => (
+                Err(anyhow::anyhow!(
+                    "timed out waiting for session close acknowledgement"
+                )),
+                true,
+            ),
         };
+        // Take the abort handle in a short critical section; the guard is
+        // dropped at the end of this statement, before any `.await` below.
+        let actor_abort =
+            crate::common::lock_or_recover(&self.inner.actor_abort, "session.actor_abort").take();
+        if timed_out {
+            // The actor never acknowledged `Command::Close`; abort it so it
+            // cannot leak. On the normal path the taken handle is simply
+            // dropped, which does not cancel the actor's graceful shutdown.
+            if let Some(actor_abort) = actor_abort {
+                actor_abort.abort();
+            }
+        }
         let link = crate::common::lock_or_recover(&self.inner.p2p_link, "session.p2p_link").take();
         let released = if let Some(link) = link {
             link.close().await

@@ -49,7 +49,15 @@ struct Cli {
     #[arg(long, num_args = 1..)]
     send: Vec<PathBuf>,
 
-    /// Open directly on step 1..6 with synthetic demo preview data (6 = right-click Send UI).
+    /// Open the standalone Light-Mode Update window (spawned when a newer release is found).
+    #[arg(long)]
+    update_ui: bool,
+
+    /// Internal path to a transient release payload JSON inside the app data directory.
+    #[arg(long)]
+    update_payload: Option<PathBuf>,
+
+    /// Open directly on step 1..7 with synthetic demo preview data (6 = right-click Send UI, 7 = update window).
     #[arg(long)]
     preview_step: Option<u8>,
 }
@@ -118,16 +126,18 @@ fn main() -> Result<()> {
             let Some(ep) = found.into_iter().next() else {
                 anyhow::bail!("未在局域网发现小米设备");
             };
+            let cli_device_name = config.device_name.clone();
             let sess = mi_core::Session::connect(
                 &account,
                 &ep,
                 mi_core::ConnectOptions {
                     device_name: config.device_name,
+                    prefer_p2p_upgrade: config.high_speed_transfer,
                     ..Default::default()
                 },
             )
             .await?;
-            let mishare = mi_core::mishare::MiShare::new(sess.clone(), "MiHyperConnect");
+            let mishare = mi_core::mishare::MiShare::new(sess.clone(), cli_device_name);
             let task = mishare.send_files(files);
             let summary = task.wait().await?;
             let _ = sess.close().await;
@@ -174,6 +184,36 @@ fn main() -> Result<()> {
         );
     }
 
+    if cli.update_ui {
+        let Some(_update_guard) = single_instance::acquire_update() else {
+            let _ = win32_window::focus_existing_window_by_title("发现新版本 · 小米互联轻量版");
+            return Ok(());
+        };
+        let info = cli
+            .update_payload
+            .as_deref()
+            .and_then(ui::load_update_payload)
+            .or_else(|| {
+                let rt = tokio::runtime::Runtime::new().ok()?;
+                match rt.block_on(mi_core::updater::check_for_updates(
+                    env!("CARGO_PKG_VERSION"),
+                    config.update_source,
+                )) {
+                    Ok(mi_core::updater::CheckOutcome::UpdateAvailable(found)) => Some(found),
+                    _ => None,
+                }
+            });
+        let Some(info) = info else {
+            tracing::info!("no update payload or newer release available; exiting --update-ui");
+            return Ok(());
+        };
+        return open_update_gui(config, info, false);
+    }
+
+    if cli.preview_step == Some(7) {
+        return open_update_gui(config, ui::demo_release_info(), true);
+    }
+
     // Normal launch / --settings: single settings window instance.
     if cli.preview_step.is_none() {
         let Some(_settings_guard) = single_instance::acquire_settings() else {
@@ -197,7 +237,7 @@ fn main() -> Result<()> {
     } else {
         let initial_screen = match cli.preview_step {
             Some(1) => Screen::Login,
-            Some(2) | Some(4) => Screen::Settings,
+            Some(2) | Some(4) | Some(7) => Screen::Settings,
             Some(3) => Screen::Launch,
             Some(5) | Some(6) => Screen::SendFiles,
             _ => Screen::Settings,
@@ -237,10 +277,10 @@ fn open_gui(
     } else {
         "小米互联轻量版"
     };
-    let win_h = match initial_screen {
+    let win_h = ui::clamped_window_height(match initial_screen {
         Screen::SendFiles => send_mode.window_height(),
         other => other.window_height(),
-    };
+    });
     let saved_pos = if initial_screen == Screen::SendFiles {
         config.send_window_pos
     } else {
@@ -283,6 +323,46 @@ fn open_gui(
         }),
     )
     .map_err(|e| anyhow::anyhow!("eframe error: {e}"))?;
+    Ok(())
+}
+
+fn open_update_gui(
+    config: AppConfig,
+    info: mi_core::updater::ReleaseInfo,
+    preview_mode: bool,
+) -> Result<()> {
+    let title = "发现新版本 · 小米互联轻量版";
+    let (rgba, iw, ih) = icon::build_brand_rgba(64);
+    let viewport = egui::ViewportBuilder::default()
+        .with_inner_size([
+            ui::UPDATE_WIN_W,
+            ui::clamped_window_height(ui::UPDATE_WIN_H),
+        ])
+        .with_resizable(false)
+        .with_decorations(false)
+        .with_icon(egui::IconData {
+            rgba,
+            width: iw,
+            height: ih,
+        })
+        .with_title(title);
+    let options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+    eframe::run_native(
+        title,
+        options,
+        Box::new(move |cc| {
+            Ok(Box::new(ui::UpdateWindowApp::new(
+                cc,
+                config,
+                info,
+                preview_mode,
+            )))
+        }),
+    )
+    .map_err(|e| anyhow::anyhow!("eframe update window error: {e}"))?;
     Ok(())
 }
 
