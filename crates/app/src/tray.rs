@@ -356,7 +356,13 @@ pub fn run_daemon_tray_loop(
     let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
     let mut cur_show = initial_show;
     let mut cur_mode = initial_mode;
-    let mut tray: Option<AppTray> = AppTray::new(wake.clone(), cur_mode).ok();
+    let mut tray: Option<AppTray> = match AppTray::new(wake.clone(), cur_mode) {
+        Ok(t) => Some(t),
+        Err(e) => {
+            tracing::warn!("[tray] failed to create tray icon: {e:#}");
+            None
+        }
+    };
     if !cur_show && let Some(t) = &tray {
         t.set_visible(false);
     }
@@ -376,7 +382,13 @@ pub fn run_daemon_tray_loop(
                 if let Some(t) = &tray {
                     t.set_visible(cur_show);
                 } else if cur_show {
-                    tray = AppTray::new(wake.clone(), cur_mode).ok();
+                    tray = match AppTray::new(wake.clone(), cur_mode) {
+                        Ok(t) => Some(t),
+                        Err(e) => {
+                            tracing::warn!("[tray] failed to create tray icon: {e:#}");
+                            None
+                        }
+                    };
                 }
             }
         }
