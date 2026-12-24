@@ -4328,6 +4328,77 @@ fn draw_demo_qr(ui: &mut egui::Ui, size: f32) {
     }
 }
 
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn is_supported_font_path(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            let ext = ext.to_ascii_lowercase();
+            matches!(ext.as_str(), "ttf" | "otf" | "ttc" | "otc")
+        })
+}
+
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn parse_fc_match_output(output: &str) -> Vec<(String, u32)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for line in output.lines() {
+        let Some((raw_path, raw_index)) = line.split_once('\t') else {
+            continue;
+        };
+        let path = raw_path.trim();
+        if path.is_empty() || !is_supported_font_path(path) {
+            continue;
+        }
+        let Ok(index) = raw_index.trim().parse::<u32>() else {
+            continue;
+        };
+        let key = (path.to_owned(), index);
+        if seen.insert(key.clone()) {
+            out.push(key);
+        }
+    }
+    out
+}
+
+#[cfg(not(target_os = "windows"))]
+fn query_fontconfig_cjk_candidates() -> Vec<(String, u32)> {
+    let Ok(output) = std::process::Command::new("fc-match")
+        .args(["-s", "-f", "%{file}\t%{index}\n", "sans-serif:lang=zh-cn"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    parse_fc_match_output(&text)
+}
+
+fn try_load_cjk_font_bytes(bytes: Vec<u8>, index: u32) -> Option<FontData> {
+    use ab_glyph::{Font as _, GlyphId};
+    let font = ab_glyph::FontRef::try_from_slice_and_index(&bytes, index).ok()?;
+    let gid_zh = font.glyph_id('中');
+    let gid_she = font.glyph_id('设');
+    if gid_zh == GlyphId(0) || gid_she == GlyphId(0) {
+        return None;
+    }
+    // 校验字形确实能栅格化，避免选中空轮廓或仅位图字体
+    font.outline_glyph(gid_zh.with_scale(16.0))?;
+    let mut data = FontData::from_owned(bytes);
+    data.index = index;
+    Some(data)
+}
+
+fn try_load_cjk_font(path: &str, index: u32) -> Option<FontData> {
+    let bytes = std::fs::read(path).ok()?;
+    try_load_cjk_font_bytes(bytes, index)
+}
+
 fn install_light_theme_and_fonts(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::light();
     visuals.window_fill = WIN_BG;
@@ -4344,34 +4415,84 @@ fn install_light_theme_and_fonts(ctx: &egui::Context) {
         s.animation_time = 0.08;
     });
 
-    let mut candidates = vec![
-        r"C:\Windows\Fonts\MiSans-Regular.otf".to_string(),
-        r"C:\Windows\Fonts\MiSans-Normal.otf".to_string(),
-        r"C:\Windows\Fonts\MiSans-Regular.ttf".to_string(),
-    ];
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        candidates.push(format!(
-            r"{local}\Microsoft\Windows\Fonts\MiSans-Regular.otf"
-        ));
-        candidates.push(format!(
-            r"{local}\Microsoft\Windows\Fonts\MiSans-Regular.ttf"
-        ));
-    }
-    candidates.extend([
-        "/usr/share/fonts/opentype/misans/MiSans-Regular.otf".to_string(),
-        "/usr/share/fonts/truetype/misans/MiSans-Regular.ttf".to_string(),
-        r"C:\Windows\Fonts\msyh.ttc".to_string(),
-        r"C:\Windows\Fonts\simhei.ttf".to_string(),
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc".to_string(),
-        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc".to_string(),
-        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc".to_string(),
-    ]);
+    #[cfg(target_os = "windows")]
+    let candidates: Vec<(String, u32)> = {
+        let mut list = vec![
+            (r"C:\Windows\Fonts\MiSans-Regular.otf".to_string(), 0),
+            (r"C:\Windows\Fonts\MiSans-Normal.otf".to_string(), 0),
+            (r"C:\Windows\Fonts\MiSans-Regular.ttf".to_string(), 0),
+        ];
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            list.push((
+                format!(r"{local}\Microsoft\Windows\Fonts\MiSans-Regular.otf"),
+                0,
+            ));
+            list.push((
+                format!(r"{local}\Microsoft\Windows\Fonts\MiSans-Regular.ttf"),
+                0,
+            ));
+        }
+        list.push((r"C:\Windows\Fonts\msyh.ttc".to_string(), 0));
+        list.push((r"C:\Windows\Fonts\simhei.ttf".to_string(), 0));
+        list
+    };
+    #[cfg(not(target_os = "windows"))]
+    let candidates: Vec<(String, u32)> = {
+        let mut list = vec![
+            (
+                "/usr/share/fonts/opentype/misans/MiSans-Regular.otf".to_string(),
+                0,
+            ),
+            (
+                "/usr/share/fonts/truetype/misans/MiSans-Regular.ttf".to_string(),
+                0,
+            ),
+            ("/usr/share/fonts/misans/MiSans-Regular.otf".to_string(), 0),
+            ("/usr/share/fonts/misans/MiSans-Regular.ttf".to_string(), 0),
+        ];
+        // 首选 fontconfig 解析结果，覆盖各发行版/Flatpak 的字体实际路径与 face index
+        list.extend(query_fontconfig_cjk_candidates());
+        for (path, index) in [
+            // Noto Sans CJK 的 OTC 中 index 2 为简体中文（SC）字形
+            ("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 2),
+            ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2),
+            ("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc", 2),
+            (
+                "/usr/share/fonts/google-noto-sans-cjk-fonts/NotoSansCJK-Regular.ttc",
+                2,
+            ),
+            (
+                "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+                2,
+            ),
+            (
+                "/usr/share/fonts/adobe-source-han-sans/SourceHanSansCN-Regular.otf",
+                0,
+            ),
+            (
+                "/usr/share/fonts/adobe-source-han-sans/SourceHanSans.ttc",
+                0,
+            ),
+            ("/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttc", 0),
+            (
+                "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc",
+                0,
+            ),
+            ("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", 0),
+            ("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 0),
+            ("/System/Library/Fonts/PingFang.ttc", 0),
+        ] {
+            list.push((path.to_string(), index));
+        }
+        list
+    };
+
     let mut fonts = FontDefinitions::default();
-    for path in &candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert("cjk".into(), Arc::new(FontData::from_owned(bytes)));
+    let mut loaded = false;
+    for (path, index) in &candidates {
+        if let Some(data) = try_load_cjk_font(path, *index) {
+            tracing::info!("loaded CJK font: {path} (index={index})");
+            fonts.font_data.insert("cjk".into(), Arc::new(data));
             fonts
                 .families
                 .entry(FontFamily::Proportional)
@@ -4382,8 +4503,12 @@ fn install_light_theme_and_fonts(ctx: &egui::Context) {
                 .entry(FontFamily::Monospace)
                 .or_default()
                 .push("cjk".into());
+            loaded = true;
             break;
         }
+    }
+    if !loaded {
+        tracing::warn!("no usable CJK font found; Chinese text may render as tofu");
     }
     ctx.set_fonts(fonts);
 }
@@ -4644,5 +4769,37 @@ mod tests {
         assert_eq!(read_file_capped(&path, 10).unwrap(), b"0123456789");
         assert!(read_file_capped(&path, 9).is_err());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn parse_fc_match_output_filters_invalid_and_deduplicates() {
+        let raw = "\
+/usr/share/fonts/SF-Pro/SF-Pro-Text-Regular.otf\t0
+/usr/share/fonts/wenquanyi/wenquanyi_11pt.pcf\t0
+/usr/share/fonts/wenquanyi/wenquanyi_11pt.pcf.gz\t0
+malformed-line
+/usr/share/fonts/PingFang/PingFang.ttc\tnotanumber
+/usr/share/fonts/PingFang/PingFang.ttc\t2
+/usr/share/fonts/PingFang/PingFang.ttc\t2
+/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.TTC\t1
+";
+        let parsed = parse_fc_match_output(raw);
+        assert_eq!(
+            parsed,
+            vec![
+                ("/usr/share/fonts/SF-Pro/SF-Pro-Text-Regular.otf".into(), 0),
+                ("/usr/share/fonts/PingFang/PingFang.ttc".into(), 2),
+                (
+                    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.TTC".into(),
+                    1
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn try_load_cjk_font_bytes_rejects_invalid_data() {
+        assert!(try_load_cjk_font_bytes(Vec::new(), 0).is_none());
+        assert!(try_load_cjk_font_bytes(b"not a font".to_vec(), 0).is_none());
     }
 }
