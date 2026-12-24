@@ -195,6 +195,12 @@ impl PhysicalActor {
         if service != NETWORKING && !INCOMING.contains(&service.as_str()) {
             return Ok(InboundConnection::Ignore);
         }
+        #[cfg(target_vendor = "apple")]
+        if service == crate::protocol::service::APPLE_MISHARE_TRANSFER
+            && !matches!(self.session.account().device_type, 12 | 14)
+        {
+            return Ok(InboundConnection::Ignore);
+        }
         if service == crate::protocol::service::CLIPBOARD_LOCAL && !self.clipboard_active {
             return Ok(InboundConnection::Ignore);
         }

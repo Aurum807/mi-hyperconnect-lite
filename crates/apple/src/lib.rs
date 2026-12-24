@@ -198,6 +198,8 @@ async fn transfer(request: &Value, root: &Path, mut stop: watch::Receiver<bool>)
     )
     .await?;
     let share = MiShare::new(session.clone(), name);
+    // The incoming channel can already be queued when the user confirms.
+    let mut events = session.events();
     let task = match policy {
         None => share.send_files(vec![path]),
         Some(policy) => share.receive_files_with_policy(path, true, policy),
@@ -208,8 +210,7 @@ async fn transfer(request: &Value, root: &Path, mut stop: watch::Receiver<bool>)
     let deadline = tokio::time::sleep(Duration::from_secs(120));
     tokio::pin!(deadline);
     let mut started = false;
-    let mut events = session.events();
-    let mut incoming_stage = "等待平板发起文件连接";
+    let mut incoming_stage = "已允许本次接收，请现在从小米设备发来文件";
     let mut did_see_request = false;
     let result = loop {
         tokio::select! {
@@ -217,6 +218,13 @@ async fn transfer(request: &Value, root: &Path, mut stop: watch::Receiver<bool>)
             event = events.recv(), if !sending && !started => {
                 use mi_core::session::SessionEvent;
                 match event {
+                    Ok(SessionEvent::Phase(p)) if p == "MiShare receiver claimed channel" => {
+                        did_see_request = true;
+                        incoming_stage = "文件服务已连接，等待建立局域网数据通道";
+                    }
+                    Ok(SessionEvent::Phase(p)) if p == "MiShare receiver lanes ready" => {
+                        incoming_stage = "数据通道已就绪，等待文件清单";
+                    }
                     Ok(SessionEvent::Phase(p)) if p.starts_with("inbound LogicalSync:") &&
                         (p.contains("miLyraShare") || p.contains("miShareBasic")) => {
                         did_see_request=true;
@@ -255,7 +263,13 @@ async fn transfer(request: &Value, root: &Path, mut stop: watch::Receiver<bool>)
         }
     };
     standby::park(session, epoch, keep && result.is_ok()).await;
-    let summary = result?;
+    let summary = result.map_err(|e| {
+        if !sending && e.to_string().contains("timed out waiting for phone to connect MiExpress TCP channel") {
+            anyhow::anyhow!("文件服务已连接，但数据通道未建立。请确认两端在同一可互访的 Wi-Fi，保持前台并重新开始接收。")
+        } else {
+            e
+        }
+    })?;
     let action = if sending { "发送" } else { "接收" };
     Ok(
         json!({"text":format!("已{} {} 个文件，共 {} 字节",action,summary.files.len(),summary.bytes)}),

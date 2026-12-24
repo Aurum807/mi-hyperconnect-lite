@@ -73,6 +73,14 @@ pub(super) fn network_device(
             Vec::new(),
         ));
         services.push(device_service("pcmanager", "miShareBasic", Vec::new()));
+        #[cfg(target_vendor = "apple")]
+        if matches!(account.device_type, 12 | 14) {
+            services.push(device_service(
+                "com.xiaomi.hyperConnect",
+                "miLyraShareTransfer",
+                Vec::new(),
+            ));
+        }
     }
     if o.publish_notifications {
         services.push(device_service(

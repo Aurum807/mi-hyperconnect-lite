@@ -268,8 +268,10 @@ struct Home: View {
                         }
                         HStack {
                             Text("附近设备").font(.title2.bold())
-                            if client.online {
-                                Label("已连接",systemImage:"checkmark.circle.fill").font(.callout).foregroundStyle(accent)
+                            if client.receiving {
+                                Label("本次接收中", systemImage:"arrow.down.circle.fill").font(.callout).foregroundStyle(accent)
+                            } else if client.online {
+                                Label(client.busy ? "已连接" : "已连接 · 未开启接收",systemImage:"checkmark.circle.fill").font(.callout).foregroundStyle(accent)
                             }
                             Spacer()
                             Button { refresh(verify:true) } label: { Label("刷新",systemImage:"arrow.clockwise") }
@@ -355,7 +357,7 @@ struct Home: View {
                             }
                             .buttonStyle(.borderless)
                             .disabled(client.busy || peer == nil)
-                            Text(client.online ? "先点「接收一次」，再从平板发来文件。" : "连接后保持在线，不自动收文件。").font(.footnote).foregroundStyle(.secondary)
+                            Text(client.receiving ? "请保持前台，等待下方的接收状态提示。" : (client.online ? "先点「接收一次」并允许，再从小米端发送。" : "连接后保持在线，不自动收文件。")).font(.footnote).foregroundStyle(.secondary)
                                 .fixedSize(horizontal:false,vertical:true)
                         }
                         Text("传输期间请保持应用在前台。").font(.footnote).foregroundStyle(.secondary)

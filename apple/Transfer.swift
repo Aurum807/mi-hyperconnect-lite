@@ -189,6 +189,7 @@ final class Transfers: ObservableObject {
     private var cancelled = false
     @Published var signed = false
     @Published var busy = false
+    @Published private(set) var receiving = false
     @Published var message = ""
     @Published var hasError = false
     @Published var qr: Data?
@@ -304,6 +305,7 @@ final class Transfers: ObservableObject {
         }
         if let source { args["path"] = source.path }
         let access = source?.startAccessingSecurityScopedResource() ?? false
+        receiving = action == "receive"
         busy = true
         hasError = false
         fraction = nil
@@ -321,6 +323,7 @@ final class Transfers: ObservableObject {
                 } catch {
                     gatt.close()
                     link = nil
+                    receiving = false
                     busy = false
                     report(error.localizedDescription)
                     return
@@ -333,6 +336,7 @@ final class Transfers: ObservableObject {
             if access { source?.stopAccessingSecurityScopedResource() }
             qr = nil
             fraction = nil
+            receiving = false
             busy = false
             if let signed = result.signed {
                 self.signed = signed

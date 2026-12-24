@@ -38,6 +38,8 @@ const INCOMING: &[&str] = &[
     crate::protocol::service::MISHARE_TRANSFER,
     crate::protocol::service::PC_MISHARE_BASIC,
     crate::protocol::service::PC_MISHARE_TRANSFER,
+    #[cfg(target_vendor = "apple")]
+    crate::protocol::service::APPLE_MISHARE_TRANSFER,
     crate::protocol::service::CLIPBOARD_LOCAL,
 ];
 

@@ -247,11 +247,20 @@ impl MiShare {
         context: &TaskContext,
     ) -> Result<TransferSummary> {
         context.emit(TransferEvent::WaitingForIncoming);
+        #[cfg(target_vendor = "apple")]
+        let native = self
+            .session
+            .accept_channel(crate::protocol::service::APPLE_MISHARE_TRANSFER);
+        #[cfg(not(target_vendor = "apple"))]
+        let native = std::future::pending::<Result<Channel>>();
         let channel = tokio::select! {
             value = self.session.accept_channel(PC_TRANSFER_SERVICE) => value?,
             value = self.session.accept_channel(TRANSFER_SERVICE) => value?,
+            value = native => value?,
             _ = context.cancelled() => anyhow::bail!("file receive cancelled"),
         };
+        self.session
+            .report_phase("MiShare receiver claimed channel");
         tracing::info!(
             "[mishare receive] session={} claimed incoming SDK channel: service={} link={} channel={}",
             self.session.log_id(),
@@ -310,10 +319,14 @@ impl MiShare {
             context,
         )
         .await?;
+        self.session.report_phase("MiShare receiver lanes ready");
         let offer = control.wait_message(TAG_REQUEST, context).await?;
         let request = FileSendRequestBody::decode(offer.body())?;
         let request_id = request.request_id();
-        let files: Vec<FileInfo> = request.files.into_iter().map(FileInfo::from).collect();
+        #[cfg(target_vendor = "apple")]
+        let native_offer = (channel.service() == crate::protocol::service::APPLE_MISHARE_TRANSFER)
+            .then_some(&request);
+        let files: Vec<FileInfo> = request.files.iter().cloned().map(FileInfo::from).collect();
         tracing::info!(
             "[mishare receive] incoming offer received: request_id={request_id} files={}",
             files.len()
@@ -324,6 +337,8 @@ impl MiShare {
             &destination,
             flat,
             request_id,
+            #[cfg(target_vendor = "apple")]
+            native_offer,
             &files,
             policy,
             &active_tx,
@@ -336,6 +351,25 @@ impl MiShare {
         }
         result
     }
+}
+
+#[cfg(target_vendor = "apple")]
+fn validate_followup(first: &FileSendRequestBody, next: &FileSendRequestBody) -> Result<()> {
+    // A second message is part of the same offer, never a new authorization.
+    ensure!(first.job_id == next.job_id, "MiShare follow-up job changed");
+    ensure!(
+        first.request_id == next.request_id,
+        "MiShare follow-up request ID changed"
+    );
+    ensure!(
+        first.device_name == next.device_name,
+        "MiShare follow-up sender changed"
+    );
+    ensure!(
+        first.files == next.files,
+        "MiShare follow-up manifest changed"
+    );
+    Ok(())
 }
 
 fn split_filename_parts(filename: &str) -> (&str, Option<&str>) {
@@ -493,6 +527,7 @@ async fn receive_express_task(
     destination: &Path,
     flat: bool,
     request_id: i32,
+    #[cfg(target_vendor = "apple")] native_offer: Option<&FileSendRequestBody>,
     offer_files: &[FileInfo],
     policy: ReceivePolicy,
     transfer_active_tx: &tokio::sync::watch::Sender<bool>,
@@ -560,10 +595,23 @@ async fn receive_express_task(
     let mut files = Vec::with_capacity(count);
     let stream_start = Instant::now();
     while !remaining.is_empty() {
-        let Reply::StreamSend { id, length, tag } = control
-            .next(context, Instant::now() + REPLY_TIMEOUT)
-            .await?
-        else {
+        let deadline = Instant::now() + REPLY_TIMEOUT;
+        let event = control.next(context, deadline).await?;
+        // On the Apple service HyperOS can repeat the same offer after
+        // acceptance. Another ACK starts a duplicate stream. Consume one
+        // matching repeat before the first stream under the same deadline.
+        #[cfg(target_vendor = "apple")]
+        let event = if let (Some(first), Reply::Message(next)) = (native_offer, &event)
+            && files.is_empty()
+            && next.tag() as u64 == TAG_REQUEST
+        {
+            let next = FileSendRequestBody::decode(next.body())?;
+            validate_followup(first, &next)?;
+            control.next(context, deadline).await?
+        } else {
+            event
+        };
+        let Reply::StreamSend { id, length, tag } = event else {
             bail!("phone did not send expected MiExpress file stream");
         };
         let info = remaining
@@ -916,6 +964,122 @@ async fn read_lane(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_vendor = "apple")]
+    #[tokio::test]
+    async fn apple_repeated_offer_gets_one_acceptance_and_one_file() {
+        use tokio::sync::{oneshot, watch};
+        let file = mishare::WireFileInfo {
+            name: Some("a.txt".into()),
+            id: Some("a".into()),
+            size: Some(1),
+            ..Default::default()
+        };
+        let offer =
+            mishare::request_envelope(19, "tablet".into(), "job".into(), vec![file.clone()]);
+        let envelope = mishare::FileSendEnvelope::decode(offer.as_slice()).unwrap();
+        let first = FileSendRequestBody::decode(envelope.body()).unwrap();
+        let (channel, peer) = Channel::scripted_peer(vec![
+            (
+                express::bytes(0, &mishare::request_response(19)),
+                vec![
+                    ChannelEvent::Data(express::bytes(1, &offer)),
+                    ChannelEvent::Data(express::stream_send(2, 7, -1, "a.txt", "a")),
+                ],
+            ),
+            (express::stream_begin(1, 7, 2), vec![]),
+            (
+                express::stream_end(2, 7),
+                vec![ChannelEvent::Data(express::bytes(
+                    3,
+                    &mishare::complete_request(19, None),
+                ))],
+            ),
+            (
+                express::bytes(3, &mishare::complete_response(19)),
+                vec![ChannelEvent::Closed("done".into())],
+            ),
+        ]);
+        let (tx, chunks) = mpsc::channel(2);
+        for (offset, data) in [(0, vec![42]), (1, vec![])] {
+            tx.try_send(Ok(FileChunk {
+                id: 7,
+                offset,
+                data,
+            }))
+            .unwrap();
+        }
+        let mut lanes = ReceiveLanes {
+            chunks,
+            _readers: JoinSet::new(),
+        };
+        let (_stop, cancel) = watch::channel(false);
+        let ctx = TaskContext {
+            events: broadcast::channel(8).0,
+            state: watch::channel(TransferEvent::Preparing).0,
+            cancel,
+        };
+        let (active, _) = watch::channel(false);
+        let confirmed = std::sync::atomic::AtomicBool::new(false);
+        let policy = ReceivePolicy::Confirm(std::sync::Arc::new(move |_| {
+            assert!(!confirmed.swap(true, std::sync::atomic::Ordering::SeqCst));
+            let (tx, rx) = oneshot::channel();
+            tx.send(true).unwrap();
+            rx
+        }));
+        let dir = std::env::temp_dir().join(format!("mishare-{}", Uuid::new_v4()));
+        let result = timeout(
+            Duration::from_secs(5),
+            receive_express_task(
+                &mut Control::new(channel),
+                &mut lanes,
+                &dir,
+                true,
+                19,
+                Some(&first),
+                &[FileInfo::from(file)],
+                policy,
+                &active,
+                &ctx,
+            ),
+        )
+        .await;
+        let data = fs::read(dir.join("a.txt")).await;
+        let _ = fs::remove_dir_all(dir).await;
+        let result = result.unwrap().unwrap();
+        peer.await.unwrap();
+        assert_eq!(result.files.len(), 1);
+        assert_eq!(data.unwrap(), vec![42]);
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn native_preflight_cannot_replace_the_approved_transfer() {
+        let first = FileSendRequestBody {
+            request_id: Some(19),
+            job_id: Some("job".into()),
+            files: vec![mishare::WireFileInfo {
+                id: Some("file".into()),
+                name: Some("a.txt".into()),
+                size: Some(109),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(validate_followup(&first, &first).is_ok());
+        for change in 0..6 {
+            let mut changed = first.clone();
+            match change {
+                0 => changed.job_id = Some("new".into()),
+                1 => changed.request_id = Some(20),
+                2 => changed.files[0].name = Some("b.txt".into()),
+                3 => changed.files[0].id = Some("another".into()),
+                4 => changed.files[0].size = Some(110),
+                _ => changed.files.push(Default::default()),
+            }
+            assert!(validate_followup(&first, &changed).is_err());
+        }
+    }
 
     #[tokio::test]
     async fn finalize_received_file_deduplicates_without_overwriting() {

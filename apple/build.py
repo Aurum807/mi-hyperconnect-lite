@@ -62,7 +62,7 @@ def build(sdk, library, skip_ipa=False):
     info = dict(CFBundleDevelopmentRegion="zh_CN", CFBundleDisplayName="小米互传",
         CFBundleName="MiTransfer", CFBundleIdentifier="io.local.mitransfer.apple",
         CFBundlePackageType="APPL",CFBundleExecutable="MiTransfer",CFBundleInfoDictionaryVersion="6.0",
-        CFBundleVersion="10",
+        CFBundleVersion="11",
         CFBundleShortVersionString=tomllib.loads((ROOT/"Cargo.toml").read_text())["workspace"]["package"]["version"],
         NSBluetoothAlwaysUsageDescription="通过蓝牙发现附近的小米设备，核实同账号身份并获取最新的 Wi-Fi 地址。不会自动收发文件。",
         NSLocalNetworkUsageDescription="发现小米设备，核验上次连接过的设备，按你的选择收发文件。",
