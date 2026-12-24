@@ -290,6 +290,7 @@ fn open_gui(
         saved_pos.and_then(|p| win32_window::clamp_pos_to_virtual_screen(p, ui::WIN_W, win_h));
     let (rgba, iw, ih) = icon::build_brand_rgba(64);
     let mut viewport = egui::ViewportBuilder::default()
+        .with_app_id("mi-hyperconnect")
         .with_inner_size([ui::WIN_W, win_h])
         .with_resizable(false)
         .with_decorations(false)
@@ -300,6 +301,13 @@ fn open_gui(
             height: ih,
         })
         .with_title(title);
+    #[cfg(not(target_os = "windows"))]
+    {
+        // 同步初始 min/max，使 egui_winit 在首帧 commit 前随真实缩放比修正 xdg_toplevel 尺寸约束
+        viewport = viewport
+            .with_min_inner_size([ui::WIN_W, win_h])
+            .with_max_inner_size([ui::WIN_W, win_h]);
+    }
     if let Some([x, y]) = valid_pos {
         viewport = viewport.with_position([x, y]);
     }
