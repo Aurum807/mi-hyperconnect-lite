@@ -2296,7 +2296,7 @@ dependencies = [
 
 [[package]]
 name = "mi-core"
-version = "2.4.1"
+version = "2.4.2"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -2335,7 +2335,7 @@ dependencies = [
 
 [[package]]
 name = "mi-hyperconnect"
-version = "2.4.1"
+version = "2.4.2"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -2363,7 +2363,7 @@ dependencies = [
 
 [[package]]
 name = "mi-proto"
-version = "2.4.1"
+version = "2.4.2"
 dependencies = [
  "aes-gcm",
  "anyhow",
