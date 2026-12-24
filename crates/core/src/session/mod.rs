@@ -145,6 +145,8 @@ struct SessionInner {
     commands: mpsc::Sender<Command>,
     events: broadcast::Sender<SessionEvent>,
     peer_short: Mutex<String>,
+    peer_pin: Mutex<Option<String>>,
+    peer_label: Mutex<Option<(String, u32)>>,
     peer_lan: Mutex<Option<PeerLanInfo>>,
     peer_lan_port: Mutex<Option<u16>>,
     peer_services: Mutex<BTreeMap<String, Vec<u8>>>,

@@ -164,7 +164,8 @@ pub(crate) fn disable_udp_connreset(socket: &UdpSocket) {
 pub(crate) fn disable_udp_connreset(_socket: &UdpSocket) {}
 
 /// Socket handles for one UDP/KCP peer. `incoming` is set on the listen side,
-/// where a shared listener socket already owns the receive path.
+/// where a shared listener socket already owns the receive path. Outbound
+/// sockets without a dispatcher are connected to their single peer.
 pub struct PhysicalIo {
     pub socket: Arc<UdpSocket>,
     pub peer: SocketAddr,
@@ -211,6 +212,7 @@ pub struct LanLink {
     close_tx: tokio::sync::watch::Sender<bool>,
     socket: Arc<UdpSocket>,
     peer: SocketAddr,
+    connected: bool,
     last_received: Mutex<Instant>,
     pending: Mutex<PendingQueue>,
     kcp: Mutex<Kcp>,
@@ -243,6 +245,7 @@ impl LanLink {
             medium,
             closed: AtomicBool::new(false),
             close_tx,
+            connected: io.socket.peer_addr().ok() == Some(io.peer),
             socket: io.socket,
             peer: io.peer,
             last_received: Mutex::new(started),
@@ -372,7 +375,14 @@ impl Link for LanLink {
                 out
             };
             for packet in output {
-                match self.socket.send_to(&packet, self.peer).await {
+                // Darwin returns EISCONN if send_to supplies the address again.
+                // Preserve send_to for unconnected listener sockets.
+                let result = if self.connected {
+                    self.socket.send(&packet).await
+                } else {
+                    self.socket.send_to(&packet, self.peer).await
+                };
+                match result {
                     Ok(_) => {
                         self.transient_send_errors.store(0, Ordering::Relaxed);
                     }
@@ -381,7 +391,7 @@ impl Link for LanLink {
                         if count == 1 || count.is_multiple_of(100) {
                             tracing::warn!(
                                 target: "session",
-                                "[lan] transient UDP send_to error to {} (count={count}): {err}",
+                                "[lan] transient UDP send error to {} (count={count}): {err}",
                                 self.peer
                             );
                         }
@@ -565,5 +575,41 @@ mod tests {
             .expect("close must wake blocked recv")
             .expect("recv task must not panic");
         assert!(result.is_err());
+    }
+
+    use crate::{discovery::DeviceEndpoint, transport::link::open_lan};
+    use std::net::Ipv4Addr;
+
+    #[tokio::test]
+    async fn first_datagram_round_trip() -> Result<()> {
+        let ip = Ipv4Addr::LOCALHOST;
+        let listener = Arc::new(UdpSocket::bind((ip, 0)).await?);
+        let peer = DeviceEndpoint::new(ip, ip, listener.local_addr()?.port());
+        let mut client = open_lan(&peer).await?;
+        client.queue(b"first message")?;
+        client.flush().await?;
+        let mut buf = [0; 2048];
+        let (n, src) =
+            tokio::time::timeout(Duration::from_secs(2), listener.recv_from(&mut buf)).await??;
+        assert_eq!(Some(src.port()), client.local_port());
+        let (tx, rx) = mpsc::channel(1);
+        let mut server = LanLink::new(PhysicalIo {
+            socket: listener,
+            peer: src,
+            incoming: Some(rx),
+        })?;
+        tx.send(buf[..n].to_vec()).await?;
+        let timeout = Duration::from_secs(2);
+        assert_eq!(
+            tokio::time::timeout(timeout, server.recv()).await??,
+            b"first message"
+        );
+        server.queue(b"reply")?;
+        server.flush().await?;
+        assert_eq!(
+            tokio::time::timeout(timeout, client.recv()).await??,
+            b"reply"
+        );
+        Ok(())
     }
 }

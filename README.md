@@ -15,6 +15,7 @@
   <a href="#核心亮点">核心亮点</a> ·
   <a href="#架构与性能基准">性能基准</a> ·
   <a href="#快速安装推荐">快速安装</a> ·
+  <a href="apple/README.md">macOS、iOS 与 iPadOS 实验版</a> ·
   <a href="#常见问题排查">常见问题</a> ·
   <a href="CHANGELOG.md">更新日志</a>
 </p>

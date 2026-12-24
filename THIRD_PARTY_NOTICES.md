@@ -8,6 +8,8 @@ This project includes protocol definitions, framing codecs, and core interoperab
 - Copyright (c) 2026 linglitel
 
 Modifications made for Mi HyperConnect Lite (Rust Edition):
+- The Apple GATT transport adapts the BLE fragment format and BLE-to-LAN bootstrap from HyperClix 94b9a26. CoreBluetooth handles characteristic discovery, writes and notifications, with the verified device key pinned across the two connections.
+- The Apple client uses the Lyra advertisement format and account hint from HyperClix's BLE scanner, adapted to Swift and CoreBluetooth. The hint alone never authorizes a transfer.
 - Replaced OpenSSL bindings with RustCrypto crates (`aes-gcm`, `p256`, `ecdsa`, `x509-cert`, `der`, `sha1`, `sha2`, `hkdf`, `subtle`) to support OpenSSL-free cross-platform builds on Windows and Linux (only `skywind3000/kcp`'s single-file C implementation `ikcp.c` is compiled via `cc`).
 - Scoped `crates/core` to cross-platform LAN discovery (`mdns-sd`), KCP transport, QR account login + `usersCard` avatar lookup, Lyra session management, MiShare/MiExpress bidirectional file transfer, and Universal Clipboard protocol sync.
 - Built a native Light-Mode `eframe`/`egui` + `tray-icon` + CLI cross-platform frontend (`crates/app`) implementing the 3-step setup wizard and customizable feature hub.

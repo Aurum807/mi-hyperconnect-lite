@@ -195,6 +195,21 @@ impl PhysicalActor {
                 }
             };
             if payload.module == 0 {
+                // Bind the subsequent LAN session to the verified GATT device
+                // key, not to a short advertisement tag or its display name.
+                if let Some(key) = &c.auth.peer_key {
+                    use sha2::{Digest, Sha256};
+                    let digest = hex::encode(Sha256::digest(key.to_sec1_point(true).as_bytes()));
+                    let mut pin = crate::common::lock_or_recover(
+                        &self.session.inner.peer_pin,
+                        "session.peer_pin",
+                    );
+                    anyhow::ensure!(
+                        pin.as_ref().is_none_or(|p| p == &digest),
+                        "Networking peer changed"
+                    );
+                    *pin = Some(digest);
+                }
                 let message = match NetworkingMessage::decode(&payload.body) {
                     Ok(message) => message,
                     Err(error) => {

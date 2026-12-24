@@ -71,6 +71,7 @@ fn is_excluded_lan_interface_name(name: &str) -> bool {
         || lower.starts_with("br-")
         || lower.starts_with("virbr")
         || lower.starts_with("veth")
+        || lower.starts_with("utun")
         || lower.starts_with("tun")
         || lower.starts_with("tap")
         || lower.starts_with("wg")
@@ -806,6 +807,38 @@ pub async fn discover_all(duration: Duration) -> Result<Vec<DeviceEndpoint>> {
         return Err(err);
     }
     Ok(by_peer.into_values().collect())
+}
+
+/// Resolve a native Bonjour result using the same Lyra TXT decoder as desktop.
+pub fn apple_endpoint(ip: Ipv4Addr, app_data: &[u8]) -> Option<DeviceEndpoint> {
+    if app_data.len() > 4096 {
+        return None;
+    }
+    let parsed = parse_app_data(app_data)?;
+    apple_lan_route(ip, parsed.port, &parsed.name, parsed.device_type)
+}
+
+pub fn apple_lan_route(
+    ip: Ipv4Addr,
+    port: u16,
+    name: &str,
+    device_type: u32,
+) -> Option<DeviceEndpoint> {
+    if !is_usable_lan_ipv4(ip) || port == 0 {
+        return None;
+    }
+    let local_ip = find_local_ip_in_subnet(ip, None).ok()??;
+    if ip == local_ip {
+        return None;
+    }
+    Some(DeviceEndpoint {
+        ip,
+        local_ip,
+        port,
+        device_type,
+        name: name.chars().filter(|c| !c.is_control()).take(80).collect(),
+        instance: String::new(),
+    })
 }
 
 fn resolve_service_info(info: &mdns_sd::ServiceInfo, local_ip: Ipv4Addr) -> Option<DeviceEndpoint> {

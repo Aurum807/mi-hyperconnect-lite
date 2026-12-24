@@ -138,13 +138,17 @@ pub(crate) fn build_csr_pem(cn: &str, signing_key: &SigningKey) -> Result<String
     Ok(csr.to_pem(LineEnding::LF)?)
 }
 
-/// Supported local PC identity profiles (`PC(4)` and `OTHER_PC(21)` coexist equally).
+/// Each profile must be certified for its own device type.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeviceProfile {
     #[default]
     Pc,
     OtherPc,
+    #[serde(rename = "ipad")]
+    Ipad,
+    #[serde(rename = "macbook")]
+    MacBook,
 }
 
 impl DeviceProfile {
@@ -152,6 +156,8 @@ impl DeviceProfile {
         match self {
             Self::Pc => Account::PC_DEVICE_TYPE,
             Self::OtherPc => Account::OTHER_PC_DEVICE_TYPE,
+            Self::Ipad => 12,
+            Self::MacBook => 14,
         }
     }
 
@@ -159,6 +165,8 @@ impl DeviceProfile {
         match device_type {
             Account::PC_DEVICE_TYPE => Some(Self::Pc),
             Account::OTHER_PC_DEVICE_TYPE => Some(Self::OtherPc),
+            12 => Some(Self::Ipad),
+            14 => Some(Self::MacBook),
             _ => None,
         }
     }
@@ -167,6 +175,8 @@ impl DeviceProfile {
         match self {
             Self::Pc => "pc",
             Self::OtherPc => "other-pc",
+            Self::Ipad => "ipad",
+            Self::MacBook => "macbook",
         }
     }
 
@@ -174,6 +184,8 @@ impl DeviceProfile {
         match raw.trim().to_ascii_lowercase().as_str() {
             "pc" | "4" => Some(Self::Pc),
             "other_pc" | "other-pc" | "21" => Some(Self::OtherPc),
+            "ipad" | "12" => Some(Self::Ipad),
+            "macbook" | "14" => Some(Self::MacBook),
             _ => None,
         }
     }
@@ -182,6 +194,8 @@ impl DeviceProfile {
         match self {
             Self::Pc => "PC (4)",
             Self::OtherPc => "OTHER_PC (21)",
+            Self::Ipad => "iPad (12)",
+            Self::MacBook => "MacBook (14)",
         }
     }
 }
@@ -391,15 +405,14 @@ impl Account {
         let device: serde_json::Value =
             serde_json::from_slice(&tokio::fs::read(directory.join("device.json")).await?)?;
         let device_id = required(&device, "device_id")?.to_string();
-        let device_type = device["device_type"]
-            .as_u64()
-            .context("missing device_type")? as u32;
+        let device_type = u32::try_from(
+            device["device_type"]
+                .as_u64()
+                .context("missing device_type")?,
+        )?;
         ensure!(
-            matches!(
-                device_type,
-                Self::PC_DEVICE_TYPE | Self::OTHER_PC_DEVICE_TYPE
-            ),
-            "local profile must be PC (4) or OTHER_PC (21)"
+            DeviceProfile::from_device_type(device_type).is_some(),
+            "unsupported device profile"
         );
         let key_pem = String::from_utf8(load_secret(&directory.join("device-key.pem")).await?)
             .context("device private key is not valid UTF-8")?;
@@ -551,9 +564,11 @@ impl Account {
         if device_path.exists() {
             let existing: serde_json::Value =
                 serde_json::from_slice(&tokio::fs::read(&device_path).await?)?;
-            let existing_type = existing["device_type"]
-                .as_u64()
-                .context("missing device_type")? as u32;
+            let existing_type = u32::try_from(
+                existing["device_type"]
+                    .as_u64()
+                    .context("missing device_type")?,
+            )?;
             ensure!(
                 existing_type == profile.device_type(),
                 "directory is already registered as device type {existing_type}"
@@ -572,7 +587,12 @@ impl Account {
             .context("invalid lv2Cert PEM returned by Xiaomi server")?;
         validate_dates(&parsed_cert2)?;
         if !device_path.exists() {
-            let prefix = if cfg!(windows) { "win" } else { "linux" };
+            let prefix = match profile {
+                DeviceProfile::MacBook => "macos",
+                DeviceProfile::Ipad => "ipad",
+                _ if cfg!(windows) => "win",
+                _ => "linux",
+            };
             let value = serde_json::json!({
                 "device_id": format!("{prefix}-{}", uuid::Uuid::new_v4().simple()),
                 "device_type": profile.device_type(),
@@ -583,15 +603,14 @@ impl Account {
         let device: serde_json::Value =
             serde_json::from_slice(&tokio::fs::read(&device_path).await?)?;
         let device_id = required(&device, "device_id")?;
-        let device_type = device["device_type"]
-            .as_u64()
-            .context("missing device_type")? as u32;
+        let device_type = u32::try_from(
+            device["device_type"]
+                .as_u64()
+                .context("missing device_type")?,
+        )?;
         ensure!(
-            matches!(
-                device_type,
-                Self::PC_DEVICE_TYPE | Self::OTHER_PC_DEVICE_TYPE
-            ),
-            "local profile must be PC (4) or OTHER_PC (21)"
+            device_type == profile.device_type(),
+            "device type does not match requested profile"
         );
         let pkey = load_or_regenerate_device_key(directory).await?;
         let csr = build_csr_pem(
@@ -1060,6 +1079,16 @@ mod tests {
         assert_eq!(ServiceRegion::parse_slug("eu"), Some(ServiceRegion::De));
         assert_eq!(DeviceProfile::Pc.device_type(), 4);
         assert_eq!(DeviceProfile::OtherPc.device_type(), 21);
+        for (p, id) in [(DeviceProfile::Ipad, 12), (DeviceProfile::MacBook, 14)] {
+            assert_eq!(p.device_type(), id);
+            assert_eq!(DeviceProfile::from_device_type(id), Some(p));
+            assert_eq!(DeviceProfile::parse_slug(p.slug()), Some(p));
+            assert_eq!(
+                serde_json::from_str::<DeviceProfile>(&serde_json::to_string(&p).unwrap()).unwrap(),
+                p
+            );
+        }
+        assert_eq!(DeviceProfile::from_device_type(0), None);
     }
 
     #[test]
