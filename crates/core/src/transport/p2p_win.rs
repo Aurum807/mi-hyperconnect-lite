@@ -1271,11 +1271,15 @@ mod imp {
                                 tracing::debug!(
                                     "[p2p] triggered WlanScan before connect on {iface} (rc={scan_rc})"
                                 );
-                                scanned_once = true;
-                                std::thread::sleep(Duration::from_millis(120));
-                                if cancelled.load(std::sync::atomic::Ordering::Acquire) {
-                                    guard.cleanup();
-                                    bail!("P2P join cancelled because session closed");
+                                if scan_rc == 0 {
+                                    scanned_once = true;
+                                }
+                                for _ in 0..7 {
+                                    if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                                        guard.cleanup();
+                                        bail!("P2P join cancelled because session closed");
+                                    }
+                                    std::thread::sleep(Duration::from_millis(50));
                                 }
                             }
                             let rc = wlan.connect_profile(&profile_name);
@@ -1356,6 +1360,10 @@ mod imp {
         let mut logged_settle = false;
         let is_standard_p2p = kcp_ip.octets()[..3] == [192, 168, 49];
         while Instant::now() < deadline {
+            if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                guard.cleanup();
+                bail!("P2P join cancelled because session closed");
+            }
             let candidate_ip = if is_standard_p2p || connected_issued {
                 find_p2p_local_ip(iface, kcp_ip, client_ip)
             } else {

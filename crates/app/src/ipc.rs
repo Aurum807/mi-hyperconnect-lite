@@ -916,7 +916,7 @@ fn list_other_running_exe_paths(current_exe: &Path) -> Vec<(u32, PathBuf)> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let current_pid = std::process::id();
-    let script = "Get-Process -Name 'mi-hyperconnect' -ErrorAction SilentlyContinue | ForEach-Object { try { if ($_.Path) { Write-Output ($_.Id.ToString() + '|' + $_.Path) } } catch {} }";
+    let script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-Process -Name 'mi-hyperconnect' -ErrorAction SilentlyContinue | ForEach-Object { try { if ($_.Path) { Write-Output ($_.Id.ToString() + '|' + $_.Path) } } catch {} }";
     let Ok(out) = std::process::Command::new("powershell")
         .args([
             "-NoProfile",
@@ -949,48 +949,101 @@ fn list_other_running_exe_paths(current_exe: &Path) -> Vec<(u32, PathBuf)> {
     found
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn encode_utf8_base64_for_ps(s: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod force_stop_tests {
+    use super::*;
+
+    #[test]
+    fn build_force_stop_script_handles_single_target_and_special_quotes() {
+        let path = PathBuf::from(r"C:\Users\O'Brien\’小米\mi-hyperconnect.exe");
+        let script = build_force_stop_script(&[(1234, path.clone()), (9999, path.clone())], 9999)
+            .expect("script");
+        assert!(!script.contains("@(@("));
+        assert!(script.contains("FromBase64String('"));
+        assert!(script.contains("Get-Process -Id 1234"));
+        assert!(!script.contains("Get-Process -Id 9999"));
+        assert!(script.contains("Stop-Process -Id 1234 -Force -ErrorAction Stop"));
+        assert_eq!(encode_utf8_base64_for_ps("abc"), "YWJj");
+        assert_eq!(encode_utf8_base64_for_ps("ab"), "YWI=");
+        assert_eq!(encode_utf8_base64_for_ps("a"), "YQ==");
+        assert!(build_force_stop_script(&[(9999, path)], 9999).is_none());
+    }
+}
+
+/// Build a PowerShell script that re-verifies each target PID's executable path
+/// right before stopping it. Emits one standalone statement per target (never
+/// nested `@(@(...))` arrays, which PowerShell flattens when `targets.len() == 1`,
+/// I3-1) and passes paths as UTF-8 Base64 so quotes/Unicode cannot break parsing (I3-2).
+#[cfg(any(target_os = "windows", test))]
+fn build_force_stop_script(targets: &[(u32, PathBuf)], current_pid: u32) -> Option<String> {
+    let stmts: Vec<String> = targets
+        .iter()
+        .filter(|(pid, _)| *pid != current_pid)
+        .map(|(pid, path)| {
+            let b64 = encode_utf8_base64_for_ps(&path.to_string_lossy());
+            format!(
+                "try {{ \
+                   $exp = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{b64}')); \
+                   $p = Get-Process -Id {pid} -ErrorAction Stop; \
+                   if (-not $p.Path) {{ Write-Output ('NOPATH|{pid}') }} \
+                   elseif ([string]::Equals($p.Path, $exp, [System.StringComparison]::OrdinalIgnoreCase)) {{ \
+                     Stop-Process -Id {pid} -Force -ErrorAction Stop; \
+                     Write-Output ('STOPPED|{pid}|' + $p.Path) \
+                   }} else {{ \
+                     Write-Output ('MISMATCH|{pid}|' + $p.Path + '|expected=' + $exp) \
+                   }} \
+                 }} catch {{ Write-Output ('ERR|{pid}|' + $_.Exception.Message) }}"
+            )
+        })
+        .collect();
+    if stmts.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $ErrorActionPreference='Stop'; {}",
+        stmts.join("; ")
+    ))
+}
+
 #[cfg(target_os = "windows")]
 fn force_stop_windows_pids(targets: &[(u32, PathBuf)]) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    if targets.is_empty() {
+    let Some(script) = build_force_stop_script(targets, std::process::id()) else {
         return;
-    }
-    let current_pid = std::process::id();
-    let pairs: Vec<String> = targets
-        .iter()
-        .filter(|(pid, _)| *pid != current_pid)
-        .map(|(pid, path)| {
-            let escaped = path.to_string_lossy().replace('\'', "''");
-            format!("@({pid}, '{escaped}')")
-        })
-        .collect();
-    if pairs.is_empty() {
-        return;
-    }
+    };
     tracing::info!(
-        count = pairs.len(),
+        count = targets.len(),
         targets = ?targets,
         "verifying identity before stopping older mi-hyperconnect processes"
     );
-    // Re-verify each target process's executable path right before stopping it
-    // so PID reuse can never kill an unrelated process.
-    let script = format!(
-        "$ErrorActionPreference='SilentlyContinue'; \
-         foreach ($t in @({})) {{ \
-           $pidVal = [int]$t[0]; $exp = [string]$t[1]; \
-           $p = Get-Process -Id $pidVal; \
-           if (-not $p -or -not $p.Path) {{ continue }}; \
-           if ([string]::Equals($p.Path, $exp, [System.StringComparison]::OrdinalIgnoreCase)) {{ \
-             Stop-Process -Id $pidVal -Force; \
-             Write-Output ('STOPPED|' + $pidVal + '|' + $p.Path) \
-           }} else {{ \
-             Write-Output ('MISMATCH|' + $pidVal + '|' + $p.Path + '|expected=' + $exp) \
-           }} \
-         }}",
-        pairs.join(",")
-    );
-    if let Ok(out) = std::process::Command::new("powershell")
+    match std::process::Command::new("powershell")
         .args([
             "-NoProfile",
             "-ExecutionPolicy",
@@ -1001,12 +1054,28 @@ fn force_stop_windows_pids(targets: &[(u32, PathBuf)]) {
         .creation_flags(CREATE_NO_WINDOW)
         .output()
     {
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            if let Some(rest) = line.strip_prefix("STOPPED|") {
-                tracing::info!("stopped superseded process: {rest}");
-            } else if let Some(rest) = line.strip_prefix("MISMATCH|") {
-                tracing::warn!("skipped stopping PID due to exe path mismatch: {rest}");
+        Ok(out) => {
+            if !out.status.success() {
+                tracing::warn!(
+                    status = ?out.status.code(),
+                    stderr = %String::from_utf8_lossy(&out.stderr).trim(),
+                    "force_stop_windows_pids powershell exited non-zero"
+                );
             }
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if let Some(rest) = line.strip_prefix("STOPPED|") {
+                    tracing::info!("stopped superseded process: {rest}");
+                } else if let Some(rest) = line.strip_prefix("MISMATCH|") {
+                    tracing::warn!("skipped stopping PID due to exe path mismatch: {rest}");
+                } else if let Some(rest) = line.strip_prefix("NOPATH|") {
+                    tracing::warn!("skipped stopping PID with unreadable exe path: {rest}");
+                } else if let Some(rest) = line.strip_prefix("ERR|") {
+                    tracing::warn!("failed inspecting/stopping PID: {rest}");
+                }
+            }
+        }
+        Err(err) => {
+            tracing::warn!("failed to spawn powershell for force_stop_windows_pids: {err}");
         }
     }
 }
@@ -1062,14 +1131,20 @@ pub fn takeover_older_daemon_if_needed() -> bool {
     #[cfg(target_os = "windows")]
     if !released {
         other_procs = list_other_running_exe_paths(&current_exe);
-        let mut targets: Vec<(u32, PathBuf)> = other_procs.clone();
+        // Prefer the UTF-8 JSON `daemon.ipc` endpoint path over process enum
+        // when deduplicating by PID (prevents mangled non-ASCII paths from winning).
+        let mut targets: Vec<(u32, PathBuf)> = Vec::new();
         if let Some(pid) = ep.pid
             && pid != std::process::id()
-            && !targets.iter().any(|(p, _)| *p == pid)
             && let Some(ref exe_path) = ep.exe_path
             && !paths_refer_to_same_exe(exe_path, &current_exe)
         {
             targets.push((pid, exe_path.clone()));
+        }
+        for (pid, path) in other_procs {
+            if !targets.iter().any(|(p, _)| *p == pid) {
+                targets.push((pid, path));
+            }
         }
         force_stop_windows_pids(&targets);
         for _ in 0..20 {

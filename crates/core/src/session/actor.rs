@@ -268,6 +268,7 @@ pub(super) struct PhysicalActor {
     closing: Option<(Instant, oneshot::Sender<Result<()>>, bool)>,
     error_tracker: LinkErrorTracker,
     next_channel_generation: u64,
+    fallback_grace_until: Option<Instant>,
     heartbeat_queue_failures: [u64; 2],
     last_mesh_clamp_count: u64,
 }
@@ -312,6 +313,7 @@ impl PhysicalActor {
             closing: None,
             error_tracker: LinkErrorTracker::default(),
             next_channel_generation: 1,
+            fallback_grace_until: None,
             heartbeat_queue_failures: [0, 0],
             last_mesh_clamp_count: crate::protocol::wire::mesh_clamp_count(),
         })
@@ -417,15 +419,30 @@ impl PhysicalActor {
                         if let Some(last) = self.transport.last_received()
                             && last.elapsed() >= self.session.inner.options.idle_timeout
                         {
-                            if self.upgrade.is_some() {
-                                // Grace period while a P2P join/attach is actively in flight
-                                // (bounded by `upgrade.deadline` right below).
-                                tracing::debug!(
-                                    target: "session",
-                                    "[session] session={} deferring primary {} idle timeout while P2P upgrade is pending",
-                                    self.session.log_id(),
-                                    self.transport.kind()
-                                );
+                            let pending_upgrade = self.upgrade.is_some()
+                                || self
+                                    .connections
+                                    .values()
+                                    .any(|c| matches!(c.upgrade, UpgradeState::Client { .. }))
+                                || self
+                                    .fallback_grace_until
+                                    .is_some_and(|until| Instant::now() < until);
+                            if pending_upgrade {
+                                // Grace period while a P2P join or attach is actively in flight
+                                // (bounded by `UpgradeState::Client` / `upgrade.deadline`).
+                                let over_ms = last
+                                    .elapsed()
+                                    .saturating_sub(self.session.inner.options.idle_timeout)
+                                    .as_millis();
+                                if over_ms % 5000 < 60 {
+                                    tracing::debug!(
+                                        target: "session",
+                                        "[session] session={} deferring primary {} idle timeout while P2P upgrade is pending (over={}ms)",
+                                        self.session.log_id(),
+                                        self.transport.kind(),
+                                        over_ms
+                                    );
+                                }
                             } else if self.secondary_ready && self.physical_active(1) {
                                 tracing::warn!(
                                     target: "session",
@@ -447,6 +464,8 @@ impl PhysicalActor {
                                 full,
                                 "P2P Physical attachment timed out or cancelled".into(),
                             );
+                            self.fallback_grace_until =
+                                Some(Instant::now() + Duration::from_secs(10));
                             self.fallback_quick_peer_port_to_lan(full).await;
                         }
                         self.reap_stale_logicals().await;

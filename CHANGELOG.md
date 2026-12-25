@@ -1,5 +1,26 @@
 # Changelog
 
+## v2.4.4 (2026-12-25)
+
+**修复 takeover 单目标强杀失效与中文路径乱码（I3-1/I3-2）· 补齐密钥更新 FIFO 双向一致与 P2P/LAN 10049–10051/10065 退避宽限（#22/#26）· 增强入站 UDP/TCP 超时与 `36018` 纯有线环境诊断提示（持续包含 PR #28 / Issue #23）**
+
+### 稳定性、并发与网络修复
+- **修复旧版本接管（takeover）单目标强杀失效与编码问题（`crates/app/src/ipc.rs`）**：弃用易被 PowerShell 单元素拍平的 `@(@(...))` 嵌套数组，改为逐目标独立 `try/catch` 语句，路径以 UTF-8 Base64 传递避免单引号/智能引号/中文解析异常；枚举进程时设置 UTF-8 输出编码并在按 PID 去重时优先保留 `daemon.ipc` 中的路径；`Stop-Process` 使用 `-ErrorAction Stop` 并区分日志输出 `STOPPED` / `MISMATCH` / `NOPATH` / `ERR`。
+- **补齐密钥同步 FIFO 顺序保证与防忙转（`crates/core/src/session/actor/sdk.rs`）**：`MediaActor::run` 启用 `biased;` 优先消费 `key_rx` 并用 `key_rx_open` 防止发送端关闭后忙转；在 `MediaCommand::Send`、心跳加密前以及 `kcp.receive()` 入站解密前均主动应用待处理密钥更新。
+- **扩展 UDP 瞬态错误容错并防止忙转（`crates/core/src/transport/lan.rs`、`crates/core/src/session/actor/sdk.rs`）**：`lan.rs` 与 `sdk.rs` 统一容错 `AddrNotAvailable` 与 `10049..=10051 | 10065`（收发端），并在 `recv` 瞬态错误分支增加短暂退避（前 5 次 `2ms`，之后 `15ms`）防止持续报错饿死 actor。
+- **补齐 P2P 升级宽限、fallback 保护与 `netsh` 取消（`crates/core/src/session/actor.rs`、`crates/core/src/transport/p2p_win.rs`）**：`idle_timeout` 宽限覆盖 `UpgradeState::Client`（join 阶段）并对推迟日志限频；新增 `fallback_grace_until`（10s）防止回退旧 LAN 后下一 tick 即超时退出；`netsh` 回退循环同步支持 `cancelled` 退出并优化 `WlanScan` 等待切片。
+
+### 诊断与体验改进
+- **入站 UDP 源 IP 丢包限频告警与超时精准提示（`crates/core/src/session/actor/sdk.rs`、`crates/app/src/daemon.rs`）**：严格保留 `peer_ip` 安全校验的同时新增限频 `warn` 记录预期与实际来源地址；区分提示入站 UDP（含可能为密钥不匹配）与入站 MiExpress TCP 连接超时排查项（防火墙、公用网络、AP 隔离、代理 TUN）。
+- **增强 `36018` 纯有线环境说明（`crates/app/src/diagnostics.rs`）**：明确提示若本机仅插有线以太网且无可用 Wi-Fi 网卡/无线开关已关，部分 HyperOS 机型会直接返回 `36018`。
+- **细节与脚本安全（`crates/app/src/ui.rs`、`scripts/windows-dist/scripts/config-firewall.ps1`）**：断连自动关窗增加 `daemon_close_requested` 锁存避免每帧重复触发；防火墙脚本非 `-Remove` 模式下先检查 `mi-hyperconnect.exe` 存在再删除旧规则。
+- **已包含合并的 PR #28（Issue #23，感谢 @SavingPot）**：Linux 下通过 `fontconfig` 加载 CJK 字体并校验 face index。
+
+### 测试补充
+- 新增 `ipc::force_stop_tests::build_force_stop_script_handles_single_target_and_special_quotes` 与 `session::actor::sdk::tests::should_accept_udp_source_filters_wrong_ip_and_port`，并扩展 `daemon::tests` 超时提示单测。
+
+---
+
 ## v2.4.3 (2026-12-25)
 
 **合并 PR #28 修复 Linux 中文方框（Issue #23）· 修复托盘退出残留窗口（#25）、`update_key` 背压死锁、P2P 升级宽限与 `WlanScan`（#22/#26）· 补齐防火墙热点规则、稳定设备 ID（#21）、自安装原子回滚与多项审查修复**

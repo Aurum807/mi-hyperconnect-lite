@@ -589,6 +589,10 @@ fn incoming_offer_declined_message(peer: &str) -> String {
 /// Produced in core (`session/actor/sdk.rs`); the daemon only annotates it
 /// at the status/error-text layer.
 const SDK_MEDIA_ASSOCIATION_TIMEOUT: &str = "SDK media association timed out";
+/// Produced in core (`features/mishare/receive.rs`) when KCP succeeds but the
+/// phone cannot open any inbound MiExpress TCP lane back to the PC.
+const MIEXPRESS_TCP_CONNECT_TIMEOUT: &str =
+    "timed out waiting for phone to connect MiExpress TCP channel";
 
 fn append_high_speed_transfer_hint(
     err: &str,
@@ -605,21 +609,49 @@ fn append_high_speed_transfer_hint(
     format!("{err}。如与手机在同一路由器下，可尝试在设置中开启「高速传输（Wi-Fi 直连）」后重试")
 }
 
-/// Annotate an SDK association timeout with the high-speed-transfer hint
-/// (#15/#18) when it is currently off and the peer is not the default
-/// gateway (i.e. not a phone personal hotspot, where the hint is useless).
-/// The gateway lookup only runs for this specific error.
+/// Annotate inbound UDP/TCP timeouts with actionable direction-specific
+/// triage guidance while preserving the existing high-speed-transfer hint.
+fn append_inbound_timeout_hint(
+    err: &str,
+    high_speed_transfer: bool,
+    peer_is_default_gateway: bool,
+) -> String {
+    if err.contains(MIEXPRESS_TCP_CONNECT_TIMEOUT) && !err.contains("入站 TCP") {
+        return format!(
+            "{err}。控制通道已连通但手机无法连入电脑入站 TCP，请运行防火墙放行脚本、确认网络为专用网络，并关闭路由器 AP 隔离或代理 TUN 后重试"
+        );
+    }
+    if err.contains(SDK_MEDIA_ASSOCIATION_TIMEOUT) {
+        let base =
+            append_high_speed_transfer_hint(err, high_speed_transfer, peer_is_default_gateway);
+        if !base.contains("入站 UDP") {
+            return format!(
+                "{base}（可能为入站 UDP 未到达或密钥不匹配：请同时检查 Windows 防火墙入站规则、公用网络配置及代理 TUN）"
+            );
+        }
+        return base;
+    }
+    err.to_owned()
+}
+
+/// Annotate an SDK association or MiExpress TCP timeout with actionable
+/// inbound troubleshooting hints (#15/#18/#20). The gateway lookup only runs
+/// for `SDK media association timed out` when high-speed transfer is off.
 fn error_with_high_speed_transfer_hint(
     err: &str,
     high_speed_transfer: bool,
     local_ip: Ipv4Addr,
     peer_ip: Ipv4Addr,
 ) -> String {
-    if high_speed_transfer || !err.contains(SDK_MEDIA_ASSOCIATION_TIMEOUT) {
+    if err.contains(MIEXPRESS_TCP_CONNECT_TIMEOUT) {
+        return append_inbound_timeout_hint(err, high_speed_transfer, false);
+    }
+    if !err.contains(SDK_MEDIA_ASSOCIATION_TIMEOUT) {
         return err.to_owned();
     }
-    let peer_is_gateway = discovery::is_peer_default_gateway(local_ip, peer_ip);
-    append_high_speed_transfer_hint(err, false, peer_is_gateway)
+    let peer_is_gateway =
+        !high_speed_transfer && discovery::is_peer_default_gateway(local_ip, peer_ip);
+    append_inbound_timeout_hint(err, high_speed_transfer, peer_is_gateway)
 }
 
 /// How one enabled period of a per-peer clipboard task ended.
@@ -4581,5 +4613,15 @@ mod tests {
             append_high_speed_transfer_hint(&hinted, false, false),
             hinted
         );
+        let udp_hint = append_inbound_timeout_hint(err, false, false);
+        assert!(udp_hint.contains("高速传输"));
+        assert!(udp_hint.contains("入站 UDP"));
+        assert_eq!(
+            append_inbound_timeout_hint(&udp_hint, false, false),
+            udp_hint
+        );
+        let tcp_hint = append_inbound_timeout_hint(MIEXPRESS_TCP_CONNECT_TIMEOUT, false, false);
+        assert!(tcp_hint.contains("入站 TCP"));
+        assert!(tcp_hint.contains("AP 隔离"));
     }
 }

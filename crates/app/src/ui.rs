@@ -192,6 +192,7 @@ pub struct MiApp {
     tray: Option<AppTray>,
     tray_state_mode: TrayOpenMode,
     allow_quit: bool,
+    daemon_close_requested: bool,
     native_titlebar: bool,
     last_window_w: f32,
     last_window_h: f32,
@@ -405,6 +406,7 @@ impl MiApp {
             tray,
             tray_state_mode,
             allow_quit: false,
+            daemon_close_requested: false,
             native_titlebar,
             last_window_w: initial_w,
             last_window_h: initial_h,
@@ -776,8 +778,12 @@ impl MiApp {
             }
         }
         if daemon_disconnected {
-            if self.daemon.as_ref().is_some_and(|d| d.is_remote_ipc) && !self.preview_mode {
+            if self.daemon.as_ref().is_some_and(|d| d.is_remote_ipc)
+                && !self.preview_mode
+                && !self.daemon_close_requested
+            {
                 tracing::info!("daemon IPC disconnected; closing idle GUI window");
+                self.daemon_close_requested = true;
                 self.allow_quit = true;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }

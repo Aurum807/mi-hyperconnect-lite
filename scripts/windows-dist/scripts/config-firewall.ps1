@@ -14,13 +14,16 @@ if (-not $isAdmin) {
     exit 0
 }
 
+if (-not $Remove -and -not (Test-Path $exe)) {
+    throw "未找到 $exe"
+}
+
 Remove-NetFirewallRule -DisplayName $ruleInTcp -ErrorAction SilentlyContinue
 Remove-NetFirewallRule -DisplayName $ruleInUdp -ErrorAction SilentlyContinue
 Remove-NetFirewallRule -DisplayName $ruleInP2pTcp -ErrorAction SilentlyContinue
 Remove-NetFirewallRule -DisplayName $ruleInP2pUdp -ErrorAction SilentlyContinue
 
 if (-not $Remove) {
-    if (-not (Test-Path $exe)) { throw "未找到 $exe" }
     New-NetFirewallRule -DisplayName $ruleInTcp -Direction Inbound -Action Allow -Protocol TCP -Program $exe -Profile Private -RemoteAddress LocalSubnet | Out-Null
     New-NetFirewallRule -DisplayName $ruleInUdp -Direction Inbound -Action Allow -Protocol UDP -Program $exe -Profile Private -RemoteAddress LocalSubnet | Out-Null
     New-NetFirewallRule -DisplayName $ruleInP2pTcp -Direction Inbound -Action Allow -Protocol TCP -Program $exe -Profile Public -RemoteAddress LocalSubnet | Out-Null
