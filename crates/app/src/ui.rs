@@ -306,12 +306,41 @@ impl MiApp {
                 Err(e) => {
                     tracing::warn!("IPC unavailable, falling back to in-process daemon: {e:#}");
                     let popup_tx = crate::popup_win32::spawn_popup_thread();
+                    let popup_sink = popup_tx.clone();
                     let confirm_fn = crate::popup_win32::make_confirm_offer_fn(popup_tx);
-                    // Non-primary fallback: skip destructive P2P/partial startup cleanup.
+                    // Non-primary fallback: skip destructive P2P/partial startup cleanup,
+                    // but still forward transfer & clipboard popups like `main.rs` (M-26).
                     let h = crate::daemon::spawn_daemon_with_sink(
                         config.clone(),
                         false,
-                        |_| {},
+                        move |ev: &DaemonEvent| match ev {
+                            DaemonEvent::TransferUpdated(snap) => {
+                                if snap.as_ref().is_none_or(|s| s.show_popup) {
+                                    let _ = popup_sink.send(
+                                        crate::popup_win32::PopupUpdate::Transfer(snap.clone()),
+                                    );
+                                }
+                            }
+                            DaemonEvent::ClipboardToast {
+                                direction,
+                                preview,
+                                kind,
+                                meta,
+                                thumb_path,
+                            } => {
+                                let _ =
+                                    popup_sink.send(crate::popup_win32::PopupUpdate::Clipboard(
+                                        crate::popup_win32::ClipboardToastPayload {
+                                            direction: direction.clone(),
+                                            preview: preview.clone(),
+                                            kind: kind.clone(),
+                                            meta: meta.clone(),
+                                            thumb_path: thumb_path.clone(),
+                                        },
+                                    ));
+                            }
+                            _ => {}
+                        },
                         Some((cc.egui_ctx.clone(), window_visible.clone())),
                         Some(confirm_fn),
                     );
@@ -534,8 +563,15 @@ impl MiApp {
         {
             let is_send = self.screen == Screen::SendFiles;
             if let Some(d) = &self.daemon {
-                let _ =
-                    d.tx.try_send(DaemonCommand::UpdateWindowPos { is_send, pos });
+                if !d.send_reliable(
+                    DaemonCommand::UpdateWindowPos { is_send, pos },
+                    std::time::Duration::from_millis(250),
+                ) {
+                    tracing::warn!(
+                        "UpdateWindowPos IPC enqueue timed out; persisting directly to disk"
+                    );
+                    let _ = AppConfig::save_window_pos(is_send, pos);
+                }
             } else {
                 let _ = AppConfig::save_window_pos(is_send, pos);
             }
@@ -696,10 +732,14 @@ impl MiApp {
             match ev {
                 DaemonEvent::AccountUpdated(rec) => {
                     pending_avatar = rec.as_ref().and_then(|r| r.avatar_path.clone());
-                    handle_account_updated_send_state(
-                        &mut self.send_awaiting_result,
-                        &mut self.send_awaiting_since,
-                    );
+                    let account_changed = self.account.as_ref().map(|a| a.id.as_str())
+                        != rec.as_ref().map(|a| a.id.as_str());
+                    if account_changed {
+                        handle_account_updated_send_state(
+                            &mut self.send_awaiting_result,
+                            &mut self.send_awaiting_since,
+                        );
+                    }
                     if rec.is_some() {
                         self.show_qr_panel = false;
                         // Release QR texture immediately after login (fixes AUDIT 1.3).
@@ -812,8 +852,13 @@ impl MiApp {
     fn save_config(&mut self, ctx: &egui::Context) {
         self.schedule_dir_exists_check(ctx, 0);
         if let Some(d) = &self.daemon {
-            let _ =
-                d.tx.try_send(DaemonCommand::UpdateConfig(self.config.clone()));
+            if !d.send_reliable(
+                DaemonCommand::UpdateConfig(self.config.clone()),
+                std::time::Duration::from_millis(250),
+            ) {
+                self.logs
+                    .push_back("保存设置指令未能入队（IPC 通道繁忙或已断开），请重试。".into());
+            }
         } else if !self.preview_mode {
             let cfg = self.config.clone();
             std::thread::spawn(move || {
@@ -844,6 +889,11 @@ impl MiApp {
         self.persist_window_pos_sync(ctx);
         let is_remote = self.daemon.as_ref().is_some_and(|d| d.is_remote_ipc);
         if is_remote {
+            // Drain recently queued UpdateConfig / StartService commands before
+            // exiting the GUI process so settings are never dropped (H-05).
+            if let Some(d) = &self.daemon {
+                d.flush_pending_before_exit(std::time::Duration::from_millis(300));
+            }
             // Exit GUI child process cleanly so OpenGL/CJK font/textures return to 0 MB!
             self.allow_quit = true;
             ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -1172,6 +1222,7 @@ impl MiApp {
             .clicked()
                 && let Some(d) = &self.daemon
             {
+                self.qr_tex = None;
                 let _ = d.tx.try_send(DaemonCommand::StartQrLogin);
             }
         }
@@ -1182,6 +1233,7 @@ impl MiApp {
         {
             match clicked {
                 0 => {
+                    self.qr_tex = None;
                     self.show_qr_panel = true;
                     if let Some(d) = &self.daemon {
                         let _ = d.tx.try_send(DaemonCommand::StartQrLogin);
@@ -1510,15 +1562,24 @@ impl MiApp {
                     .margin(Margin::symmetric(10, 5));
                 let te_resp = edit_ui.add_sized(Vec2::new(input_w, 30.0), te);
                 if te_resp.changed() {
-                    self.config.receive_dir = PathBuf::from(&self.path_text);
+                    // Do not mutate `self.config.receive_dir` until validated on
+                    // blur so invalid edits never leak into unrelated saves (M-14).
                     self.schedule_dir_exists_check(ctx, 250);
                 }
                 if te_resp.lost_focus() {
-                    let typed = PathBuf::from(&self.path_text);
-                    if self.config.receive_dir != typed {
-                        self.config.receive_dir = typed;
+                    let trimmed = self.path_text.trim();
+                    let candidate = PathBuf::from(trimmed);
+                    if !trimmed.is_empty() && !trimmed.contains('\0') && candidate.is_absolute() {
+                        if self.config.receive_dir != candidate {
+                            self.config.receive_dir = candidate;
+                        }
+                        self.save_config(ctx);
+                    } else {
+                        // Roll back the invalid draft to the last valid directory (M-14).
+                        self.path_text = self.config.receive_dir.display().to_string();
+                        self.logs
+                            .push_back("接收目录无效（须为非空绝对路径），已恢复原目录。".into());
                     }
-                    self.save_config(ctx);
                 }
 
                 let browse_rect = Rect::from_min_size(
@@ -1909,8 +1970,14 @@ impl MiApp {
         if primary_button(ui, "启动服务并关闭窗口", width, 46.0).clicked() {
             self.config.setup_completed = true;
             self.save_config(ctx);
-            if let Some(d) = &self.daemon {
-                let _ = d.tx.try_send(DaemonCommand::StartService);
+            if let Some(d) = &self.daemon
+                && !d.send_reliable(
+                    DaemonCommand::StartService,
+                    std::time::Duration::from_millis(250),
+                )
+            {
+                self.logs
+                    .push_back("启动服务指令未能入队（IPC 通道繁忙或已断开），请重试。".into());
             }
             self.feature_hub_mode = true;
             self.screen = Screen::Settings;
@@ -4312,7 +4379,20 @@ impl eframe::App for MiApp {
                 self.render_header(ui, ctx, frame, width);
                 ui.add_space(10.0);
                 match self.screen {
-                    Screen::Settings => self.render_settings(ui, ctx, width),
+                    Screen::Settings => {
+                        if ui.available_height() < 430.0 {
+                            egui::ScrollArea::vertical()
+                                .id_salt("settings_outer_scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    let width = ui.available_width().max(120.0);
+                                    self.render_settings(ui, ctx, width);
+                                });
+                        } else {
+                            self.render_settings(ui, ctx, width);
+                        }
+                    }
                     // Login / Launch / SendFiles get an outer vertical
                     // scroll area so small logical-height screens (e.g.
                     // 1080p@175%, 768p@125%) can reach the bottom buttons
@@ -4355,8 +4435,10 @@ impl eframe::App for MiApp {
             let is_send = self.screen == Screen::SendFiles;
             let _ = AppConfig::save_window_pos(is_send, pos);
             if let Some(d) = &self.daemon {
-                let _ =
-                    d.tx.try_send(DaemonCommand::UpdateWindowPos { is_send, pos });
+                let _ = d.send_reliable(
+                    DaemonCommand::UpdateWindowPos { is_send, pos },
+                    std::time::Duration::from_millis(150),
+                );
             }
         }
         // Never shut down the background daemon when closing the Settings window!
@@ -4853,6 +4935,10 @@ fn is_supported_font_path(path: &str) -> bool {
         })
 }
 
+const MAX_FONTCONFIG_CJK_CANDIDATES: usize = 32;
+#[cfg(not(target_os = "windows"))]
+const FC_MATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1800);
+
 #[cfg_attr(target_os = "windows", allow(dead_code))]
 fn parse_fc_match_output(output: &str) -> Vec<(String, u32)> {
     let mut seen = std::collections::HashSet::new();
@@ -4871,6 +4957,9 @@ fn parse_fc_match_output(output: &str) -> Vec<(String, u32)> {
         let key = (path.to_owned(), index);
         if seen.insert(key.clone()) {
             out.push(key);
+            if out.len() >= MAX_FONTCONFIG_CJK_CANDIDATES {
+                break;
+            }
         }
     }
     out
@@ -4878,18 +4967,58 @@ fn parse_fc_match_output(output: &str) -> Vec<(String, u32)> {
 
 #[cfg(not(target_os = "windows"))]
 fn query_fontconfig_cjk_candidates() -> Vec<(String, u32)> {
-    let Ok(output) = std::process::Command::new("fc-match")
+    use std::io::Read as _;
+    let Ok(mut child) = std::process::Command::new("fc-match")
         .args(["-s", "-f", "%{file}\t%{index}\n", "sans-serif:lang=zh-cn"])
         .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .output()
+        .spawn()
     else {
         return Vec::new();
     };
-    if !output.status.success() {
+    // Drain stdout on a worker thread so a large font list cannot deadlock the pipe buffer
+    // while polling for exit under `FC_MATCH_TIMEOUT`.
+    let stdout = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + FC_MATCH_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                tracing::warn!(
+                    "fc-match -s timed out after {:?}; falling back to static CJK font paths",
+                    FC_MATCH_TIMEOUT
+                );
+                break None;
+            }
+            Err(err) => {
+                tracing::warn!("fc-match -s wait failed: {err}");
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let raw = reader.join().unwrap_or_default();
+    let Some(status) = status else {
+        return Vec::new();
+    };
+    if !status.success() {
         return Vec::new();
     }
-    let text = String::from_utf8_lossy(&output.stdout);
+    let text = String::from_utf8_lossy(&raw);
     parse_fc_match_output(&text)
 }
 
@@ -5102,11 +5231,13 @@ fn check_send_awaiting_timeout(
         && send_awaiting_since
             .is_some_and(|since| now.saturating_duration_since(since) >= SEND_AWAITING_TIMEOUT)
     {
-        *send_awaiting_result = false;
-        *send_awaiting_since = None;
+        // Do NOT falsely report failure or drop `send_awaiting_result` (H-06):
+        // large file hashing or slow peer confirmation may still succeed in
+        // daemon. Surface a non-terminal status and push the next reminder.
+        *send_awaiting_since = Some(now);
         *send_result_overlay = Some((
-            false,
-            "发送状态等待超时，请检查设备后重试".into(),
+            true,
+            "后台仍在准备或等待设备确认…".into(),
             now + std::time::Duration::from_secs(2),
         ));
         true
@@ -5326,9 +5457,11 @@ mod tests {
             &mut overlay,
             t0 + SEND_AWAITING_TIMEOUT,
         ));
-        assert!(!awaiting);
-        assert!(since.is_none());
-        assert!(matches!(overlay, Some((false, _, _))));
+        // H-06: 60s timeout surfaces a non-terminal status without falsely
+        // failing or clearing `send_awaiting_result`.
+        assert!(awaiting);
+        assert_eq!(since, Some(t0 + SEND_AWAITING_TIMEOUT));
+        assert!(matches!(overlay, Some((true, _, _))));
         assert_eq!(queue.len(), 1);
 
         awaiting = true;
@@ -5492,6 +5625,26 @@ malformed-line
                     1
                 ),
             ]
+        );
+
+        let mut many = String::new();
+        for i in 0..64u32 {
+            many.push_str(&format!("/usr/share/fonts/font-{i}.ttf\t{i}\n"));
+            // Duplicate immediately after to verify dedup runs before the cap.
+            many.push_str(&format!("/usr/share/fonts/font-{i}.ttf\t{i}\n"));
+        }
+        let capped = parse_fc_match_output(&many);
+        assert_eq!(capped.len(), MAX_FONTCONFIG_CJK_CANDIDATES);
+        assert_eq!(capped[0], ("/usr/share/fonts/font-0.ttf".into(), 0));
+        assert_eq!(
+            capped[MAX_FONTCONFIG_CJK_CANDIDATES - 1],
+            (
+                format!(
+                    "/usr/share/fonts/font-{}.ttf",
+                    MAX_FONTCONFIG_CJK_CANDIDATES - 1
+                ),
+                (MAX_FONTCONFIG_CJK_CANDIDATES - 1) as u32
+            )
         );
     }
 

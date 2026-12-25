@@ -209,6 +209,64 @@ fn save_to_path(path: &std::path::Path, cfg: &AppConfig) -> Result<()> {
     write_private_file_sync(path, &json)
 }
 
+/// Cross-process advisory lock file serializing read-modify-write updates to
+/// `config.json` across daemon, Settings, SendFiles, and Update windows (M-21).
+struct CrossProcessConfigLock {
+    path: std::path::PathBuf,
+}
+
+impl CrossProcessConfigLock {
+    fn acquire(config_path: &std::path::Path) -> Result<Self> {
+        let lock_path = config_path.with_extension("json.lock");
+        if let Some(parent) = lock_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(_) => {
+                    return Ok(Self { path: lock_path });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // Break obviously stale locks left behind by crashed processes.
+                    if let Ok(meta) = std::fs::metadata(&lock_path)
+                        && let Ok(modified) = meta.modified()
+                        && std::time::SystemTime::now()
+                            .duration_since(modified)
+                            .is_ok_and(|age| age > std::time::Duration::from_secs(10))
+                    {
+                        let _ = std::fs::remove_file(&lock_path);
+                        continue;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        anyhow::bail!(
+                            "timed out acquiring cross-process config lock {}",
+                            lock_path.display()
+                        );
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(err) => {
+                    return Err(anyhow::Error::new(err).context(format!(
+                        "failed to acquire cross-process config lock {}",
+                        lock_path.display()
+                    )));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for CrossProcessConfigLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 impl AppConfig {
     /// Conservative defaults used when an existing `config.json` cannot be read or parsed,
     /// avoiding silently enabling autostart, clipboard sync, auto-accept, or shell integration.
@@ -239,7 +297,27 @@ impl AppConfig {
 
     pub fn save(&self) -> Result<()> {
         let _guard = crate::common::lock_or_recover(&CONFIG_WRITE_LOCK, "config.write");
-        save_to_path(&paths::config_file(), self)
+        let path = paths::config_file();
+        let _proc_lock = CrossProcessConfigLock::acquire(&path)?;
+        save_to_path(&path, self)
+    }
+
+    /// Re-read `config.json`, apply `merge` against the on-disk snapshot, and
+    /// write the result while holding `CrossProcessConfigLock` across the entire
+    /// read-merge-write critical section (M-21).
+    pub fn save_merging_disk_fields<F>(&self, merge: F) -> Result<Self>
+    where
+        F: FnOnce(Self, Option<&Self>) -> Self,
+    {
+        let _guard = crate::common::lock_or_recover(&CONFIG_WRITE_LOCK, "config.write");
+        let path = paths::config_file();
+        let _proc_lock = CrossProcessConfigLock::acquire(&path)?;
+        let disk = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok());
+        let merged = merge(self.clone(), disk.as_ref());
+        save_to_path(&path, &merged)?;
+        Ok(merged)
     }
 
     /// Persist only one window's saved position without clobbering concurrent changes
@@ -247,6 +325,7 @@ impl AppConfig {
     pub fn save_window_pos(is_send: bool, pos: [f32; 2]) -> Result<()> {
         let _guard = crate::common::lock_or_recover(&CONFIG_WRITE_LOCK, "config.write");
         let path = paths::config_file();
+        let _proc_lock = CrossProcessConfigLock::acquire(&path)?;
         let mut latest = match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<Self>(&bytes) {
                 Ok(cfg) => cfg,
@@ -281,6 +360,7 @@ impl AppConfig {
     pub fn save_update_source(source: UpdateSource) -> Result<()> {
         let _guard = crate::common::lock_or_recover(&CONFIG_WRITE_LOCK, "config.write");
         let path = paths::config_file();
+        let _proc_lock = CrossProcessConfigLock::acquire(&path)?;
         let mut latest = match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<Self>(&bytes) {
                 Ok(cfg) => cfg,
@@ -311,6 +391,7 @@ impl AppConfig {
     pub fn record_send_success() -> Result<(u32, bool)> {
         let _guard = crate::common::lock_or_recover(&CONFIG_WRITE_LOCK, "config.write");
         let path = paths::config_file();
+        let _proc_lock = CrossProcessConfigLock::acquire(&path)?;
         let mut latest = match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<Self>(&bytes) {
                 Ok(cfg) => cfg,
@@ -341,6 +422,7 @@ impl AppConfig {
     pub fn dismiss_star_prompt() -> Result<()> {
         let _guard = crate::common::lock_or_recover(&CONFIG_WRITE_LOCK, "config.write");
         let path = paths::config_file();
+        let _proc_lock = CrossProcessConfigLock::acquire(&path)?;
         let mut latest = match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<Self>(&bytes) {
                 Ok(cfg) => cfg,

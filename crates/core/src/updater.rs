@@ -226,6 +226,28 @@ pub fn apply_source_url(raw_github_url: &str, source: UpdateSource) -> Result<St
     Ok(url)
 }
 
+/// Strictly validate a GitHub Releases HTML URL before exposing it to the UI
+/// "浏览器打开" button, rejecting traversal segments and credentials (N-02).
+fn is_safe_release_html_url(raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw) else {
+        return false;
+    };
+    let lower_raw = raw.to_ascii_lowercase();
+    parsed.scheme() == "https"
+        && parsed.host_str() == Some("github.com")
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.port().is_none()
+        && !raw.contains("..")
+        && !lower_raw.contains("%2e")
+        && !lower_raw.contains("%252e")
+        && !raw.contains('\\')
+        && parsed
+            .path_segments()
+            .is_some_and(|mut segs| !segs.any(|s| s == "." || s == ".."))
+        && parsed.as_str().starts_with(ALLOWED_HTML_PREFIX)
+}
+
 fn parse_release_json(bytes: &[u8], preferred_asset: &str) -> Result<Option<ReleaseInfo>> {
     let dto: GithubReleaseDto =
         serde_json::from_slice(bytes).context("解析 GitHub Release JSON 失败")?;
@@ -239,7 +261,7 @@ fn parse_release_json(bytes: &[u8], preferred_asset: &str) -> Result<Option<Rele
     let tag = format!("v{version}");
     let html_url = dto
         .html_url
-        .filter(|u| u.starts_with(ALLOWED_HTML_PREFIX))
+        .filter(|u| is_safe_release_html_url(u))
         .unwrap_or_else(|| GITHUB_RELEASES_PAGE.to_owned());
 
     let asset = dto
@@ -1070,7 +1092,26 @@ try {
         throw ("新版程序未能成功启动：" + $startError)
     }
 
-    Write-ApplyLog "New version is running; cleaning up backup and stage dir."
+    Write-ApplyLog "New version is running; syncing companion scripts and cleaning up."
+    # Update companion scripts/batch files/docs alongside the exe when present
+    # in the extracted package (M-25). Best-effort so exe upgrade still succeeds.
+    try {
+        $stageRoot = Split-Path -Parent $NewExe
+        $scriptsSrc = Join-Path $stageRoot "scripts"
+        if (Test-Path -LiteralPath $scriptsSrc) {
+            $scriptsDst = Join-Path $TargetDir "scripts"
+            New-Item -ItemType Directory -Path $scriptsDst -Force | Out-Null
+            Copy-Item -Path (Join-Path $scriptsSrc "*") -Destination $scriptsDst -Recurse -Force -ErrorAction SilentlyContinue
+            Write-ApplyLog "Synced scripts directory to $scriptsDst"
+        }
+        foreach ($item in @(Get-ChildItem -LiteralPath $stageRoot -File -ErrorAction SilentlyContinue)) {
+            if ($item.Extension -eq ".bat" -or $item.Name -like "README*.md") {
+                Copy-Item -LiteralPath $item.FullName -Destination (Join-Path $TargetDir $item.Name) -Force -ErrorAction SilentlyContinue
+            }
+        }
+    } catch {
+        Write-ApplyLog "Companion file sync failed (non-fatal): $($_.Exception.Message)"
+    }
     for ($i = 0; $i -lt 5 -and (Test-Path -LiteralPath $BakExe); $i++) {
         Remove-Item -LiteralPath $BakExe -Force -ErrorAction SilentlyContinue
         if (Test-Path -LiteralPath $BakExe) { Start-Sleep -Milliseconds 500 }
