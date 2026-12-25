@@ -162,7 +162,7 @@ jobs:
             Expand-Archive -Path "dist/${{ matrix.artifact }}.zip" -DestinationPath $verifyDir -Force
             $requiredFiles = @(
               "mi-hyperconnect.exe",
-              "MiSend.dll", "MiSend.ico", "MiSend.msix",
+              "MiSend.dll", "MiSend.ico", "MiSend.msix", "MiSend.Install.ps1",
               "LICENSE",
               "THIRD_PARTY_NOTICES.md",
               "CHANGELOG.md",

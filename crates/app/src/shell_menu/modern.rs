@@ -30,8 +30,31 @@ fn supported() -> bool {
     unsafe { RtlGetVersion(&mut version) == 0 && version.build >= 22000 }
 }
 
-fn package(action: &str) -> Result<String> {
-    let output = Command::new(super::imp::system_powershell_exe())
+fn run_with_timeout(
+    mut command: Command,
+    limit: std::time::Duration,
+) -> Result<std::process::ExitStatus> {
+    let mut child = command.spawn()?;
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("Explorer package operation timed out after {limit:?}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+fn package(action: &str) -> Result<bool> {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    let limit = Duration::from_secs(if action == "Status" { 5 } else { 45 });
+    let deadline = (SystemTime::now().duration_since(UNIX_EPOCH)? + limit).as_secs();
+    let mut command = Command::new(super::imp::system_powershell_exe());
+    command
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -39,24 +62,27 @@ fn package(action: &str) -> Result<String> {
             include_str!("package.ps1"),
         ])
         .env("MI_MENU_ACTION", action)
+        .env("MI_MENU_DEADLINE", deadline.to_string())
         .env("MI_MENU_ROOT", std::env::current_exe()?.parent().unwrap())
-        .creation_flags(0x0800_0000)
-        .output()?;
+        .creation_flags(0x0800_0000);
+    let status = run_with_timeout(command, limit)?;
+    if action == "Status" && status.code() == Some(3) {
+        return Ok(false);
+    }
     anyhow::ensure!(
-        output.status.success(),
-        "Explorer package {action} failed: {}",
-        String::from_utf8_lossy(&output.stderr)
+        status.success(),
+        "Explorer package {action} failed: {status}"
     );
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    Ok(true)
 }
 
 pub fn modern_status() -> &'static str {
     if !supported() {
         return "不适用";
     }
-    match package("Status").as_deref() {
-        Ok("Installed") => "已注册",
-        Ok("Missing") => "未注册",
+    match package("Status") {
+        Ok(true) => "已注册",
+        Ok(false) => "未注册",
         _ => "检查失败",
     }
 }
@@ -114,6 +140,17 @@ pub(super) fn menu_icon() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn package_timeout_stops_a_stalled_process() {
+        let mut cmd = Command::new(super::super::imp::system_powershell_exe());
+        cmd.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"])
+            .creation_flags(0x0800_0000);
+        let start = std::time::Instant::now();
+        let err = run_with_timeout(cmd, std::time::Duration::from_millis(300)).unwrap_err();
+        assert!(err.to_string().contains("timed out"));
+        assert!(start.elapsed().as_secs() < 10);
+    }
+
     #[test]
     fn explorer_icon_decodes_as_rgba() -> Result<()> {
         let icon = image::load_from_memory_with_format(&icon_bytes()?, image::ImageFormat::Ico)?;

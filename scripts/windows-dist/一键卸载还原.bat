@@ -6,7 +6,7 @@ taskkill /IM mi-hyperconnect.exe /F >nul 2>&1
 reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v MiHyperConnectLite /f >nul 2>&1
 reg delete "HKCU\Software\Classes\*\shell\MiHyperConnectLiteSend" /f >nul 2>&1
 reg delete "HKCU\Software\Classes\Directory\shell\MiHyperConnectLiteSend" /f >nul 2>&1
-powershell.exe -NoProfile -NonInteractive -Command "Get-AppxPackage -Name MiHyperConnectLite.Explorer | Where-Object Publisher -eq 'CN=MiHyperConnectLite, OID.2.25.311729368913984317654407730594956997722=1' | Remove-AppxPackage"
+powershell.exe -NoProfile -NonInteractive -Command "Get-AppxPackage -ErrorAction SilentlyContinue -Name MiHyperConnectLite.Explorer | Where-Object Publisher -eq 'CN=MiHyperConnectLite, OID.2.25.311729368913984317654407730594956997722=1' | Remove-AppxPackage -ErrorAction SilentlyContinue" >nul 2>&1
 if defined LOCALAPPDATA del /q "%LOCALAPPDATA%\aurum807\mi-hyperconnect-lite\data\shell-menu-v1.ico" >nul 2>&1
 if exist "%APPDATA%\Microsoft\Windows\SendTo\小米互联发送.lnk" del /f /q "%APPDATA%\Microsoft\Windows\SendTo\小米互联发送.lnk" >nul 2>&1
 echo 已停止进程并移除开机自启、右键菜单与「发送到」入口。
