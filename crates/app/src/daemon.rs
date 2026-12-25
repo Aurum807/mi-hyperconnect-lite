@@ -905,6 +905,7 @@ fn emit_send_terminal(
     })));
 }
 
+#[allow(dead_code)]
 fn build_mdns_advertisement(
     acc: &Account,
     device_name: &str,
@@ -1551,11 +1552,8 @@ where
                                 }
                             }
                         });
-                        let dev_name_adv = lock_unpoisoned(&cfg).device_name.clone();
-                        mdns_watcher.set_advertisement(Some(build_mdns_advertisement(
-                            &acc,
-                            &dev_name_adv,
-                        )));
+                        // M-04: Do not advertise an un-listened LAN port until an inbound
+                        // LAN UDP/KCP acceptor is implemented; keep browse-only discovery.
                         active_account = Some((rec, acc));
                     }
                     Ok(None) => emit(DaemonEvent::AccountUpdated(None)),
@@ -1812,11 +1810,6 @@ where
                                     "账号已登录：{} ({})",
                                     rec.display_name(),
                                     acc.short_id()
-                                )));
-                                let dev_name_adv = lock_unpoisoned(&cfg).device_name.clone();
-                                mdns_watcher.set_advertisement(Some(build_mdns_advertisement(
-                                    &acc,
-                                    &dev_name_adv,
                                 )));
                                 active_account = Some((rec, acc.clone()));
                                 connect_backoff.clear();
@@ -2688,11 +2681,6 @@ where
                                         cb_state.reset_baseline();
                                     }
                                     if let Some((prev_name, next_name)) = device_name_change {
-                                        if let Some((_, acc)) = &active_account {
-                                            mdns_watcher.set_advertisement(Some(
-                                                build_mdns_advertisement(acc, &next_name),
-                                            ));
-                                        }
                                         tracing::info!(
                                             "本机设备名称已更新：{prev_name} -> {next_name}；触发设备刷新（已连接会话不断开，新名称将在下次连接或重新发现时生效）"
                                         );

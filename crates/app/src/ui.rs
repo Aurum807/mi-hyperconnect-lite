@@ -2518,8 +2518,8 @@ impl MiApp {
             } else {
                 inner_w
             };
-            let cell_w = (scroll_inner_w / cols as f32).min(126.0);
-            let row_h = 104.0_f32;
+            let cell_w = (scroll_inner_w / cols as f32).min(134.0);
+            let row_h = 118.0_f32;
             let rows = devices.len().div_ceil(cols);
             let grid_h = rows as f32 * row_h;
             let top_pad = if rows == 1 {
@@ -2603,18 +2603,30 @@ impl MiApp {
                                 },
                             );
 
-                            // Clean centered device label below orb
+                            // Clean centered 2-line device label below orb
+                            let label_color = if resp.hovered() && can_send {
+                                BLUE_HOVER
+                            } else {
+                                TEXT_PRIMARY
+                            };
+                            let (line1, line2) = wrap_orb_name_two_lines(&ep.name, 16);
+                            let label_y = orb_center.y + orb_r + 14.0;
                             ui.painter().text(
-                                Pos2::new(cell_rect.center().x, orb_center.y + orb_r + 16.0),
+                                Pos2::new(cell_rect.center().x, label_y),
                                 Align2::CENTER_CENTER,
-                                ellipsize_orb_name(&ep.name, 11),
-                                FontId::proportional(12.0),
-                                if resp.hovered() && can_send {
-                                    BLUE_HOVER
-                                } else {
-                                    TEXT_PRIMARY
-                                },
+                                line1,
+                                FontId::proportional(11.5),
+                                label_color,
                             );
+                            if let Some(l2) = line2 {
+                                ui.painter().text(
+                                    Pos2::new(cell_rect.center().x, label_y + 16.0),
+                                    Align2::CENTER_CENTER,
+                                    l2,
+                                    FontId::proportional(11.5),
+                                    label_color,
+                                );
+                            }
                             if resp.clicked() && can_send {
                                 if let Some(d) = &self.daemon {
                                     // Snapshot exactly what this send carries;
@@ -3422,7 +3434,13 @@ pub fn load_update_payload(path: &std::path::Path) -> Option<ReleaseInfo> {
     let bytes = std::fs::read(&canonical).ok();
     let _ = std::fs::remove_file(&canonical);
     let raw = bytes?;
-    serde_json::from_slice(&raw).ok()
+    let mut info: ReleaseInfo = serde_json::from_slice(&raw).ok()?;
+    // Re-validate `html_url` on payload load so a tampered local JSON file
+    // cannot open an arbitrary URL or local path (X2-2).
+    if !updater::is_safe_release_html_url(&info.html_url) {
+        info.html_url = updater::GITHUB_RELEASES_PAGE.to_owned();
+    }
+    Some(info)
 }
 
 /// Sets the download-done signal on drop, so every download-thread exit path
@@ -4327,9 +4345,15 @@ impl eframe::App for MiApp {
             if check_send_awaiting_timeout(
                 &mut self.send_awaiting_result,
                 &mut self.send_awaiting_since,
-                &mut self.send_result_overlay,
                 now,
             ) {
+                self.logs
+                    .push_back("后台仍在准备文件或等待手机确认，请稍候…".into());
+                if let Some(t) = self.transfer.as_mut()
+                    && !t.done
+                {
+                    t.status = "后台仍在准备或等待设备确认…".into();
+                }
                 ctx.request_repaint_after(std::time::Duration::from_millis(80));
             } else if let Some(since) = self.send_awaiting_since {
                 let rem =
@@ -4826,13 +4850,66 @@ fn draw_device_glyph(ui: &egui::Ui, c: Pos2, device_type: u32, fg: Color32, scal
     }
 }
 
-fn ellipsize_orb_name(s: &str, max_chars: usize) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() <= max_chars {
-        return s.to_string();
+fn char_display_units(ch: char) -> usize {
+    if ch.is_ascii() { 1 } else { 2 }
+}
+
+/// Wraps a device orb label into up to two centered lines using half-width display units
+/// (ASCII = 1, CJK/wide = 2), adding an ellipsis only when the name exceeds two lines.
+fn wrap_orb_name_two_lines(s: &str, max_units_per_line: usize) -> (String, Option<String>) {
+    let trimmed = s.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut line1 = String::new();
+    let mut units1 = 0usize;
+    let mut idx = 0usize;
+    while idx < chars.len() {
+        let w = char_display_units(chars[idx]);
+        if units1 + w > max_units_per_line && !line1.is_empty() {
+            break;
+        }
+        line1.push(chars[idx]);
+        units1 += w;
+        idx += 1;
     }
-    let head: String = chars[..max_chars.saturating_sub(1)].iter().collect();
-    format!("{head}…")
+    if idx < chars.len()
+        && chars[idx].is_ascii_alphanumeric()
+        && let Some(prev_space) = (0..idx).rev().find(|&i| chars[i].is_whitespace())
+        && prev_space > 0
+        && idx - prev_space <= 6
+    {
+        idx = prev_space;
+        line1 = chars[..idx].iter().collect();
+    }
+    let line1 = line1.trim_end().to_owned();
+    if idx >= chars.len() {
+        return (line1, None);
+    }
+    // Skip leading whitespace on the second line for cleaner centering.
+    while idx < chars.len() && chars[idx].is_whitespace() {
+        idx += 1;
+    }
+    if idx >= chars.len() {
+        return (line1, None);
+    }
+    let rest = &chars[idx..];
+    let rest_units: usize = rest.iter().map(|&c| char_display_units(c)).sum();
+    if rest_units <= max_units_per_line {
+        let line2: String = rest.iter().collect();
+        return (line1, Some(line2));
+    }
+    let budget = max_units_per_line.saturating_sub(2);
+    let mut line2 = String::new();
+    let mut units2 = 0usize;
+    for &ch in rest {
+        let w = char_display_units(ch);
+        if units2 + w > budget && !line2.is_empty() {
+            break;
+        }
+        line2.push(ch);
+        units2 += w;
+    }
+    line2.push('…');
+    (line1, Some(line2))
 }
 
 #[allow(dead_code)]
@@ -5251,22 +5328,16 @@ fn handle_send_channel_disconnected(
 fn check_send_awaiting_timeout(
     send_awaiting_result: &mut bool,
     send_awaiting_since: &mut Option<std::time::Instant>,
-    send_result_overlay: &mut Option<(bool, String, std::time::Instant)>,
     now: std::time::Instant,
 ) -> bool {
     if *send_awaiting_result
         && send_awaiting_since
             .is_some_and(|since| now.saturating_duration_since(since) >= SEND_AWAITING_TIMEOUT)
     {
-        // Do NOT falsely report failure or drop `send_awaiting_result` (H-06):
+        // Do NOT falsely report failure or fake success (H-06 / M-15):
         // large file hashing or slow peer confirmation may still succeed in
-        // daemon. Surface a non-terminal status and push the next reminder.
+        // daemon. Push the next reminder window without raising a terminal overlay.
         *send_awaiting_since = Some(now);
-        *send_result_overlay = Some((
-            true,
-            "后台仍在准备或等待设备确认…".into(),
-            now + std::time::Duration::from_secs(2),
-        ));
         true
     } else {
         false
@@ -5504,21 +5575,19 @@ mod tests {
         assert!(!check_send_awaiting_timeout(
             &mut awaiting,
             &mut since,
-            &mut overlay,
             t0 + std::time::Duration::from_secs(59),
         ));
         assert!(awaiting);
         assert!(check_send_awaiting_timeout(
             &mut awaiting,
             &mut since,
-            &mut overlay,
             t0 + SEND_AWAITING_TIMEOUT,
         ));
-        // H-06: 60s timeout surfaces a non-terminal status without falsely
-        // failing or clearing `send_awaiting_result`.
+        // H-06 / M-15: 60s timeout pushes the reminder window without falsely
+        // reporting failure OR fake success (`overlay` stays `None`).
         assert!(awaiting);
         assert_eq!(since, Some(t0 + SEND_AWAITING_TIMEOUT));
-        assert!(matches!(overlay, Some((true, _, _))));
+        assert!(overlay.is_none());
         assert_eq!(queue.len(), 1);
 
         awaiting = true;
@@ -5738,5 +5807,23 @@ malformed-line
             resolve_device_name_ime_state(composing, &[]),
             (false, false)
         );
+    }
+
+    #[test]
+    fn wrap_orb_name_two_lines_splits_long_cjk_and_ascii_cleanly() {
+        assert_eq!(
+            wrap_orb_name_two_lines("Xiaomi 14", 16),
+            ("Xiaomi 14".into(), None)
+        );
+        let (l1, l2) = wrap_orb_name_two_lines("今川金的Xiaomi 17 Pro", 16);
+        assert_eq!(l1, "今川金的Xiaomi");
+        assert_eq!(l2.as_deref(), Some("17 Pro"));
+
+        let (p1, p2) = wrap_orb_name_two_lines("皎月云间梦的平板7S Pro", 16);
+        assert_eq!(p1, "皎月云间梦的平板");
+        assert_eq!(p2.as_deref(), Some("7S Pro"));
+
+        let (_, overflow) = wrap_orb_name_two_lines("这是一台非常非常非常非常长的设备名称测试", 16);
+        assert!(overflow.unwrap().ends_with('…'));
     }
 }

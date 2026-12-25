@@ -257,16 +257,21 @@ fn save_to_path(path: &std::path::Path, cfg: &AppConfig) -> Result<()> {
 
 /// Cross-process advisory lock file serializing read-modify-write updates to
 /// `config.json` across daemon, Settings, SendFiles, and Update windows (M-21).
+/// Carries a per-acquisition unique ownership token so a stalled process waking
+/// after the 10s stale-lock window cannot delete a newer holder's lock on `Drop` (L-03).
 struct CrossProcessConfigLock {
     path: std::path::PathBuf,
+    token: String,
 }
 
 impl CrossProcessConfigLock {
     fn acquire(config_path: &std::path::Path) -> Result<Self> {
+        use std::io::Write as _;
         let lock_path = config_path.with_extension("json.lock");
         if let Some(parent) = lock_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
+        let token = format!("{}:{}\n", std::process::id(), uuid::Uuid::new_v4().simple());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         loop {
             match std::fs::OpenOptions::new()
@@ -274,8 +279,19 @@ impl CrossProcessConfigLock {
                 .create_new(true)
                 .open(&lock_path)
             {
-                Ok(_) => {
-                    return Ok(Self { path: lock_path });
+                Ok(mut file) => {
+                    if let Err(err) = file.write_all(token.as_bytes()).and_then(|()| file.flush()) {
+                        drop(file);
+                        let _ = std::fs::remove_file(&lock_path);
+                        return Err(anyhow::Error::new(err).context(format!(
+                            "failed to write cross-process config lock token {}",
+                            lock_path.display()
+                        )));
+                    }
+                    return Ok(Self {
+                        path: lock_path,
+                        token,
+                    });
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                     // Break obviously stale locks left behind by crashed processes.
@@ -309,7 +325,9 @@ impl CrossProcessConfigLock {
 
 impl Drop for CrossProcessConfigLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        if std::fs::read_to_string(&self.path).ok().as_deref() == Some(self.token.as_str()) {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -522,6 +540,30 @@ mod tests {
         assert!(!is_win10_or_older_version(10, 22000)); // Win11 21H2
         assert!(!is_win10_or_older_version(10, 26300)); // Win11 26H2
         assert!(!is_win10_or_older_version(11, 1));
+    }
+
+    #[test]
+    fn cross_process_config_lock_drop_does_not_remove_replaced_lock() {
+        let dir =
+            std::env::temp_dir().join(format!("mi-hc-cfg-lock-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let lock_path = cfg_path.with_extension("json.lock");
+
+        let lock_a = CrossProcessConfigLock::acquire(&cfg_path).unwrap();
+        assert!(lock_path.exists());
+        // Simulate another process breaking a stale lock and installing its own token.
+        std::fs::write(&lock_path, "99999:otherholder\n").unwrap();
+        drop(lock_a);
+        assert!(
+            lock_path.exists(),
+            "dropping stale holder must not delete a lock replaced by another holder"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&lock_path).unwrap(),
+            "99999:otherholder\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

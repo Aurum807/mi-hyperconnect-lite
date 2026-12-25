@@ -5,10 +5,11 @@
 **全量多轮审查加固（46 项闭环，含 R-01/R-02/N-01～N-05）· 新增 mDNS 服务广播与退出 `Goodbye (TTL=0)` · 密钥更新 FIFO 与 P2P/LAN 10049–10051/10065 退避宽限（#22/#26）· 出站 `AuthExchange.kind` 单调递增（#30）· 持续包含 PR #28 / Issue #23**
 
 ### 新增与优化
-- **mDNS 服务广播与优雅退出 `Goodbye (TTL=0)`（`crates/core/src/transport/discovery.rs`、`crates/app/src/daemon.rs`、`README.md`）**：在可用局域网 IPv4 接口注册 `_lyra-mdns._udp.local.` 服务（携带经 UTF-8 边界与控制字符清洗的 `AppData` TXT 记录，不携带 `uid_feature`）；建立进程级与实例级双层 `self_fullnames` 过滤本机单/多网卡回环实例防止 `MdnsWatcher` 与 `discover_all` 自发现（`D-01`）；在退出登录、修改设备名及进程优雅退出时主动发送 RFC 6762 `Goodbye (TTL=0)` 并保留 250ms 共享有界刷写窗口，帮助对端尽快清理离线缓存。
-- **修复 Windows 应用内自动安装静默闪退（`crates/core/src/updater.rs`、`crates/app/src/ipc.rs`）**：移除 `CreateProcessW` 互斥的 `DETACHED_PROCESS | CREATE_NO_WINDOW` 标志组合，改用合法的 `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` 并显式重定向 `stdin`/`stdout`/`stderr` 至 `Stdio::null()`，同时在拉起安装脚本后增加 `250ms` `try_wait()` 快速启动异常探测，防止脚本尚未执行更新窗口即静默关闭。
-- **Windows 10 自动默认开启系统原生标题栏（`crates/core/src/config.rs`、`crates/app/src/ui.rs`）**：通过 `ntdll!RtlGetVersion` 识别真实系统 Build 号，Windows 10 及更早版本（Build `< 22000`）首次启动或旧配置未显式保存该项时默认自动开启「系统原生标题栏（高 DPI 兼容）」，Windows 11（Build `>= 22000`）及 Linux 保持默认关闭，并尊重用户后续手动切换。
-- **自定义本机名称 IME 输入状态识别（`crates/app/src/ui.rs`）**：编辑本机名称时追踪输入法 `ImeEvent::Preedit` / `Commit` 状态，输入法组合未结束或刚通过回车上屏时按 `Enter` 不提前结束编辑并保持输入框焦点，仅在输入状态结束后按 `Enter` 才提交保存并结束编辑。
+- **发送文件页面两行设备名称显示（`crates/app/src/ui.rs`）**：优化设备球标签排版，按中英文显示宽度自动两行居中换行（含中英文混排词边界断行），完整展示长设备名并更新 GitHub 界面预览图。
+- **修复 Windows 应用内自动安装静默闪退与进程路径复核（`crates/core/src/updater.rs`、`crates/app/src/ipc.rs`）**：移除 `CreateProcessW` 互斥的 `DETACHED_PROCESS | CREATE_NO_WINDOW` 标志组合，改用 `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` + `Stdio::null()` 并增加 `250ms` 启动探测；强杀前二次核对 PID 路径与 `StartTime` 防复用误杀；下载资产与 `SHA256SUMS.txt` 严格绑定 `download/{tag}/{asset}` 防镜像降级，`load_update_payload` 复验 `html_url`。
+- **Windows 10 自动默认开启系统原生标题栏（`crates/core/src/config.rs`、`crates/app/src/ui.rs`）**：通过 `ntdll!RtlGetVersion` 识别真实系统 Build 号，Windows 10 及更早版本（Build `< 22000`）默认自动开启「系统原生标题栏（高 DPI 兼容）」，Windows 11 及 Linux 保持默认关闭，尊重用户后续手动切换；跨进程配置锁增加归属 token 防陈旧 `Drop` 误删新锁。
+- **自定义本机名称 IME 输入状态识别（`crates/app/src/ui.rs`）**：追踪输入法 `Preedit` / `Commit` 状态，输入法组字或刚回车上屏时按 `Enter` 不提前结束编辑，仅在输入状态结束后按 `Enter` 才提交保存。
+- **核心回归与可靠性收敛（`p2p_win.rs`、`fetch.rs`、`logical.rs`、`ui.rs`、`daemon.rs`、`diagnostics.rs`、`package-release.ps1`、`ci-release.yml`）**：修复 P2P drain 吞排队 offer（`M-03`）、剪贴板大文件拉取被 30s 失败分支硬截断（`M-09`）、发送等待 60s 超时误报成功覆盖层（`M-15`）、升级回退 `fallback_grace_until` 无条件有界宽限（`M-02`）；未实现入站 LAN 监听前暂不对外广播未监听端口（`M-04`）；统一 CI 与本地发布包内容及前置校验。
 
 ### 稳定性、并发与安全修复（全量审查 + 三轮复审）
 - **旧版本接管（takeover）安全收敛与编码修复（H-01 / I3-1 / I3-N1，`crates/app/src/ipc.rs`）**：移除 `daemon.ipc` 缺失/损坏时广域强杀其它路径同名进程并删除其 exe 的高风险分支，接管仅针对已验证 `IpcEndpoint` 对应的 PID 与路径；强杀脚本改用逐目标独立 `try/catch` + UTF-8 Base64 路径编码，枚举与强杀均使用无 BOM UTF-8 并在 Rust 侧额外剥离前导 `U+FEFF` 双保险。
@@ -26,7 +27,7 @@
 - **细节修复（`ui.rs`）**：`AccountUpdated` 仅在切换账号/退出时清发送等待；60s 超时改为非终态提醒不误报失败；刷新二维码/切账号立即清旧纹理；断连自动关窗增加锁存防重复触发；进程内回退补齐弹窗转发。
 
 ### 测试补充
-- 累计新增/更新多组单测，全量 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings -W clippy::undocumented_unsafe_blocks` 与 `cargo test --workspace`（`mi-core` **113**、`mi-hyperconnect` **85**、`mi-proto` **13**，共 **211 passed, 0 failed**）全部通过。
+- 累计新增/更新多组单测，全量 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings -W clippy::undocumented_unsafe_blocks` 与 `cargo test --workspace`（`mi-core` **114**、`mi-hyperconnect` **86**、`mi-proto` **13**，共 **213 passed, 0 failed**）全部通过。
 
 ---
 
