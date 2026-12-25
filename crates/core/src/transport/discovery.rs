@@ -26,6 +26,17 @@ const MDNS_GOODBYE_WAIT: Duration = Duration::from_millis(250);
 /// Default advertised SRV / `AppData` port for peer discovery records.
 pub const DEFAULT_ADVERTISE_PORT: u16 = 34886;
 
+/// Process-wide registry of our own active `_lyra-mdns._udp.local.` service fullnames
+/// (lowercased) so both `MdnsWatcher` and one-shot `discover()` / `discover_all()` calls
+/// reject self-advertisements even across dual-NIC / multi-homed hosts (`D-01`).
+static ACTIVE_SELF_FULLNAMES: std::sync::LazyLock<std::sync::Mutex<BTreeSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(BTreeSet::new()));
+
+fn is_active_self_instance(lower_fullname: &str) -> bool {
+    crate::common::lock_or_recover(&ACTIVE_SELF_FULLNAMES, "discovery.active_self_fullnames")
+        .contains(lower_fullname)
+}
+
 /// Local `_lyra-mdns._udp.local.` service advertisement payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MdnsAdvertisement {
@@ -908,6 +919,9 @@ pub async fn discover_all(duration: Duration) -> Result<Vec<DeviceEndpoint>> {
 
 fn resolve_service_info(info: &mdns_sd::ServiceInfo, local_ip: Ipv4Addr) -> Option<DeviceEndpoint> {
     let instance = info.get_fullname().to_lowercase();
+    if is_active_self_instance(&instance) {
+        return None;
+    }
     let encoded: Vec<u8> = info
         .get_properties()
         .iter()
@@ -1112,9 +1126,11 @@ impl MdnsWatcher {
         };
         let fullname = info.get_fullname().to_owned();
         let lower = fullname.to_lowercase();
-        // Insert into `self_fullnames` BEFORE `daemon.register` so any immediate
-        // multicast echo on the same or another NIC is ignored as self-traffic.
+        // Insert into both local and process-wide self registries BEFORE `daemon.register`
+        // so any immediate multicast echo on the same or another NIC is ignored as self-traffic.
         crate::common::lock_or_recover(&self.self_fullnames, "discovery.self_fullnames")
+            .insert(lower.clone());
+        crate::common::lock_or_recover(&ACTIVE_SELF_FULLNAMES, "discovery.active_self_fullnames")
             .insert(lower);
         match daemon.register(info) {
             Ok(()) => {
@@ -1127,16 +1143,23 @@ impl MdnsWatcher {
             }
             Err(err) => {
                 tracing::warn!("mDNS register failed on {local_ip}: {err:#}");
+                self.needs_rebind = true;
                 let still_used = self
                     .registered_services
                     .values()
                     .any(|f| f.eq_ignore_ascii_case(&fullname));
                 if !still_used {
+                    let lower_rm = fullname.to_lowercase();
                     crate::common::lock_or_recover(
                         &self.self_fullnames,
                         "discovery.self_fullnames",
                     )
-                    .remove(&fullname.to_lowercase());
+                    .remove(&lower_rm);
+                    crate::common::lock_or_recover(
+                        &ACTIVE_SELF_FULLNAMES,
+                        "discovery.active_self_fullnames",
+                    )
+                    .remove(&lower_rm);
                 }
             }
         }
@@ -1144,8 +1167,22 @@ impl MdnsWatcher {
 
     fn unregister_all(&mut self) {
         if self.registered_services.is_empty() {
-            crate::common::lock_or_recover(&self.self_fullnames, "discovery.self_fullnames")
-                .clear();
+            let owned: Vec<String> = {
+                let mut g = crate::common::lock_or_recover(
+                    &self.self_fullnames,
+                    "discovery.self_fullnames",
+                );
+                std::mem::take(&mut *g).into_iter().collect()
+            };
+            if !owned.is_empty() {
+                let mut global = crate::common::lock_or_recover(
+                    &ACTIVE_SELF_FULLNAMES,
+                    "discovery.active_self_fullnames",
+                );
+                for name in owned {
+                    global.remove(&name);
+                }
+            }
             return;
         }
         let entries: Vec<(Ipv4Addr, String)> = std::mem::take(&mut self.registered_services)
@@ -1176,7 +1213,20 @@ impl MdnsWatcher {
                 let _ = rx.recv_timeout(remaining);
             }
         }
-        crate::common::lock_or_recover(&self.self_fullnames, "discovery.self_fullnames").clear();
+        let owned: Vec<String> = {
+            let mut g =
+                crate::common::lock_or_recover(&self.self_fullnames, "discovery.self_fullnames");
+            std::mem::take(&mut *g).into_iter().collect()
+        };
+        if !owned.is_empty() {
+            let mut global = crate::common::lock_or_recover(
+                &ACTIVE_SELF_FULLNAMES,
+                "discovery.active_self_fullnames",
+            );
+            for name in owned {
+                global.remove(&name);
+            }
+        }
     }
 
     /// Re-check usable IPv4 interfaces; rebuilds mDNS daemons only if the set changed,
@@ -2133,5 +2183,28 @@ mod tests {
         assert_eq!(parsed.name, "我的电脑");
         assert_eq!(parsed.port, DEFAULT_ADVERTISE_PORT);
         assert_eq!(parsed.device_type, 1);
+    }
+
+    #[test]
+    fn resolve_service_info_skips_active_self_instance_across_dual_nics() {
+        let nic_a = Ipv4Addr::new(192, 168, 5, 7);
+        let nic_b = Ipv4Addr::new(192, 168, 5, 35);
+        let advert = MdnsAdvertisement {
+            instance_id: "mihc-self-dualnic".into(),
+            device_name: "MyPC".into(),
+            device_type: 1,
+            port: DEFAULT_ADVERTISE_PORT,
+        };
+        let info = build_service_info(&advert, nic_b).unwrap();
+        let lower = info.get_fullname().to_lowercase();
+        // Before registering as active self, another NIC sees it.
+        assert!(resolve_service_info(&info, nic_a).is_some());
+        crate::common::lock_or_recover(&ACTIVE_SELF_FULLNAMES, "discovery.active_self_fullnames")
+            .insert(lower.clone());
+        // Once registered as active self, even a different NIC must ignore it (D-01).
+        let rejected = resolve_service_info(&info, nic_a);
+        crate::common::lock_or_recover(&ACTIVE_SELF_FULLNAMES, "discovery.active_self_fullnames")
+            .remove(&lower);
+        assert!(rejected.is_none());
     }
 }

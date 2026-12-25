@@ -737,8 +737,8 @@ pub fn spawn_daemon_detached() -> Result<()> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        // DETACHED_PROCESS | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
-        cmd.creation_flags(0x0000_0008 | 0x0800_0000 | 0x0000_0200);
+        // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP (do not combine with mutually exclusive DETACHED_PROCESS)
+        cmd.creation_flags(0x0800_0000 | 0x0000_0200);
     }
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

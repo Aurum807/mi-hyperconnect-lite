@@ -773,7 +773,7 @@ where
 pub fn launch_self_install(zip_path: &Path, expected_version: &str) -> Result<()> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
     let clean_ver = expected_version.trim().trim_start_matches('v');
     ensure!(
@@ -1150,7 +1150,7 @@ try {
         )
     })?;
     let current_pid = std::process::id().to_string();
-    std::process::Command::new("powershell")
+    let mut child = std::process::Command::new("powershell")
         .args([
             "-NoProfile",
             "-ExecutionPolicy",
@@ -1172,7 +1172,10 @@ try {
             "-ZipPath",
             &zip_path.to_string_lossy(),
         ])
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
         .spawn()
         .with_context(|| {
             format!(
@@ -1180,6 +1183,19 @@ try {
                 stage_dir.display()
             )
         })?;
+    // Catch immediate PowerShell startup failures (e.g. policy/AV/console init)
+    // before the update window closes itself.
+    std::thread::sleep(Duration::from_millis(250));
+    if let Ok(Some(status)) = child.try_wait() {
+        anyhow::bail!(
+            "自动安装脚本启动后立即退出（退出代码：{}），暂存目录已保留：{}，日志：{}",
+            status
+                .code()
+                .map_or_else(|| "unknown".into(), |c| c.to_string()),
+            stage_dir.display(),
+            log_path.display()
+        );
+    }
     Ok(())
 }
 
