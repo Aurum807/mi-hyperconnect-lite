@@ -905,6 +905,18 @@ fn emit_send_terminal(
     })));
 }
 
+fn build_mdns_advertisement(
+    acc: &Account,
+    device_name: &str,
+) -> mi_core::discovery::MdnsAdvertisement {
+    mi_core::discovery::MdnsAdvertisement {
+        instance_id: format!("mihc-{}", acc.short_id()),
+        device_name: device_name.to_owned(),
+        device_type: acc.device_type,
+        port: mi_core::discovery::DEFAULT_ADVERTISE_PORT,
+    }
+}
+
 async fn connect_with_p2p(
     acc: &Account,
     mut ep: DeviceEndpoint,
@@ -1539,6 +1551,11 @@ where
                                 }
                             }
                         });
+                        let dev_name_adv = lock_unpoisoned(&cfg).device_name.clone();
+                        mdns_watcher.set_advertisement(Some(build_mdns_advertisement(
+                            &acc,
+                            &dev_name_adv,
+                        )));
                         active_account = Some((rec, acc));
                     }
                     Ok(None) => emit(DaemonEvent::AccountUpdated(None)),
@@ -1795,6 +1812,11 @@ where
                                     "账号已登录：{} ({})",
                                     rec.display_name(),
                                     acc.short_id()
+                                )));
+                                let dev_name_adv = lock_unpoisoned(&cfg).device_name.clone();
+                                mdns_watcher.set_advertisement(Some(build_mdns_advertisement(
+                                    &acc,
+                                    &dev_name_adv,
                                 )));
                                 active_account = Some((rec, acc.clone()));
                                 connect_backoff.clear();
@@ -2176,6 +2198,7 @@ where
                                     cb_state.reset_baseline();
                                     connecting.clear();
                                     connect_backoff.clear();
+                                    mdns_watcher.set_advertisement(None);
                                     // Remove the account that would auto-online
                                     // on next startup: normally the in-memory
                                     // active account, but if loading it failed
@@ -2665,6 +2688,11 @@ where
                                         cb_state.reset_baseline();
                                     }
                                     if let Some((prev_name, next_name)) = device_name_change {
+                                        if let Some((_, acc)) = &active_account {
+                                            mdns_watcher.set_advertisement(Some(
+                                                build_mdns_advertisement(acc, &next_name),
+                                            ));
+                                        }
                                         tracing::info!(
                                             "本机设备名称已更新：{prev_name} -> {next_name}；触发设备刷新（已连接会话不断开，新名称将在下次连接或重新发现时生效）"
                                         );
@@ -2739,6 +2767,7 @@ where
                                     for h in active_send_aborts.drain(..) {
                                         h.abort();
                                     }
+                                    mdns_watcher.shutdown();
                                     let keys: Vec<PeerKey> = sessions.keys().copied().collect();
                                     for key in keys {
                                         if let Some(peer) = sessions.remove(&key) {

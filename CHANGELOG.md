@@ -2,7 +2,10 @@
 
 ## v2.4.4 (2026-12-25)
 
-**全量多轮审查加固（46 项闭环，含 R-01/R-02/N-01～N-05）· 密钥更新 FIFO 与 P2P/LAN 10049–10051/10065 退避宽限（#22/#26）· 出站 `AuthExchange.kind` 单调递增（#30）· 持续包含 PR #28 / Issue #23**
+**全量多轮审查加固（46 项闭环，含 R-01/R-02/N-01～N-05）· 新增 mDNS 服务广播与退出 `Goodbye (TTL=0)` · 密钥更新 FIFO 与 P2P/LAN 10049–10051/10065 退避宽限（#22/#26）· 出站 `AuthExchange.kind` 单调递增（#30）· 持续包含 PR #28 / Issue #23**
+
+### 新增与优化
+- **mDNS 服务广播与优雅退出 `Goodbye (TTL=0)`（`crates/core/src/transport/discovery.rs`、`crates/app/src/daemon.rs`、`README.md`）**：在可用局域网 IPv4 接口注册 `_lyra-mdns._udp.local.` 服务（携带经 UTF-8 边界与控制字符清洗的 `AppData` TXT 记录，不携带 `uid_feature`）；建立共享 `self_fullnames` 集合过滤本机多网卡回环实例防止自发现；在退出登录、修改设备名及进程优雅退出时主动发送 RFC 6762 `Goodbye (TTL=0)` 并保留 250ms 共享有界刷写窗口，帮助对端尽快清理离线缓存。
 
 ### 稳定性、并发与安全修复（全量审查 + 三轮复审）
 - **旧版本接管（takeover）安全收敛与编码修复（H-01 / I3-1 / I3-N1，`crates/app/src/ipc.rs`）**：移除 `daemon.ipc` 缺失/损坏时广域强杀其它路径同名进程并删除其 exe 的高风险分支，接管仅针对已验证 `IpcEndpoint` 对应的 PID 与路径；强杀脚本改用逐目标独立 `try/catch` + UTF-8 Base64 路径编码，枚举与强杀均使用无 BOM UTF-8 并在 Rust 侧额外剥离前导 `U+FEFF` 双保险。
@@ -20,7 +23,7 @@
 - **细节修复（`ui.rs`）**：`AccountUpdated` 仅在切换账号/退出时清发送等待；60s 超时改为非终态提醒不误报失败；刷新二维码/切账号立即清旧纹理；断连自动关窗增加锁存防重复触发；进程内回退补齐弹窗转发。
 
 ### 测试补充
-- 累计新增/更新多组单测，全量 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings -W clippy::undocumented_unsafe_blocks` 与 `cargo test --workspace`（`mi-core` **108**、`mi-hyperconnect` **83**、`mi-proto` **13**，共 **204 passed, 0 failed**）全部通过。
+- 累计新增/更新多组单测，全量 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings -W clippy::undocumented_unsafe_blocks` 与 `cargo test --workspace`（`mi-core` **111**、`mi-hyperconnect` **84**、`mi-proto` **13**，共 **208 passed, 0 failed**）全部通过。
 
 ---
 
