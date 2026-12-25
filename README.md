@@ -124,6 +124,7 @@ powershell -ExecutionPolicy Bypass -File scripts\bench-memory.ps1 -SampleSeconds
 | 私有文件权限保护 | DPAPI 加密凭证 + 受保护 DACL（`D:P`） | 目录 `0700` / 文件 `0600` |
 | 原生高 DPI 圆角悬浮窗（`MiSans` + `ab_glyph`） | ✅ | —（日志输出） |
 | 资源管理器经典右键菜单 / 发送到入口 | ✅ | — |
+| Win11 新版右键菜单（需另装 Custom Context Menu 商店版） | ✅ | — |
 | 系统托盘交互 | 双击模式带右键菜单（打开/发送/退出）；右键模式直开设置 | 带菜单（支持显示图标） |
 
 ### 分层架构
@@ -164,6 +165,12 @@ cargo build --release
 Linux 用户需先安装 `protobuf-compiler pkg-config libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libwayland-dev libdbus-1-dev libxdo-dev`。
 
 ---
+
+### Windows 11 新版右键菜单
+
+安装 [Custom Context Menu 商店版](https://github.com/ikas-mc/ContextMenuForWindows11/wiki/How-to-install) 后，在设置中心开启「右键菜单与『发送到』入口」，即可在新版菜单中使用「用小米互联发送」。支持单选、多选文件和文件夹。入口位置由该扩展决定。未安装扩展时仍可使用经典菜单和「发送到」。
+
+如果开关已开启，重启本程序的后台服务即可补注册或更新程序路径。关闭开关或运行卸载脚本会移除自动生成的菜单项。手工添加的命令会保留，如有重复可自行移除旧命令。菜单未刷新时，请在 Custom Context Menu 中关闭再开启缓存。
 
 ## 常用启动参数
 

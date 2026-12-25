@@ -1352,9 +1352,10 @@ pub fn run_diagnostics(config: &AppConfig) -> DiagnosticReport {
     {
         let (ctx_ok, sendto_ok) = crate::shell_menu::registration_status();
         env_notes.push(format!(
-            "资源管理器入口：经典右键={} · 发送到={}",
+            "资源管理器入口：经典右键={} · 发送到={} · Win11 新菜单={}",
             if ctx_ok { "已注册" } else { "未注册" },
-            if sendto_ok { "已注册" } else { "未注册" }
+            if sendto_ok { "已注册" } else { "未注册" },
+            crate::shell_menu::modern_status()
         ));
         if let Some(conflicts) = detect_official_services() {
             extra_issues.push(DiagnosticIssue {

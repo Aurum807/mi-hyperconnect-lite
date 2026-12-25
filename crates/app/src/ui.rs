@@ -1854,7 +1854,7 @@ impl MiApp {
                     ),
                     (
                         "右键菜单与「发送到」入口",
-                        "注册资源管理器「发送到」与「显示更多选项」发送项",
+                        "经典菜单与发送到；Win11 新菜单需 Custom Context Menu",
                         &mut self.config.show_shell_menu,
                         "tg_shell_menu",
                     ),

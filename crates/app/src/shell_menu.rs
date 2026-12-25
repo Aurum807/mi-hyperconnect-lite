@@ -1,9 +1,13 @@
 //! Windows Explorer integration:
 //! - Second-layer classic context menu ("显示更多选项" -> "用小米互联发送")
-//! - First-layer "发送到" (`SendTo\小米互联发送.lnk`)
+//! - "发送到" (`SendTo\小米互联发送.lnk`)
+//! - Windows 11 via the optional Custom Context Menu Store app.
 //!
 //! Uses pure Win32 Registry API (`advapi32`) so `*` in `HKCU\Software\Classes\*\shell`
 //! is never misinterpreted as a shell wildcard.
+
+#[cfg(windows)]
+mod modern;
 
 #[cfg(any(target_os = "windows", test))]
 const MAX_LNK_SCAN_BYTES: usize = 64 * 1024;
@@ -133,7 +137,7 @@ mod imp {
     const ERROR_SUCCESS: i32 = 0;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    const MENU_LABEL: &str = "用小米互联发送";
+    pub(super) const MENU_LABEL: &str = "用小米互联发送";
     const STAR_SUBKEY: &str = r"Software\Classes\*\shell\MiHyperConnectLiteSend";
     const DIR_SUBKEY: &str = r"Software\Classes\Directory\shell\MiHyperConnectLiteSend";
     const SENDTO_NAME: &str = "小米互联发送.lnk";
@@ -228,7 +232,9 @@ mod imp {
         Ok(())
     }
 
-    fn read_default_sz(subkey: &str) -> Option<String> {
+    fn read_sz(subkey: &str, name: Option<&str>) -> Option<String> {
+        let name = name.map(to_wide);
+        let value = name.as_ref().map_or(core::ptr::null(), |v| v.as_ptr());
         let sk_w = to_wide(subkey);
         let mut hkey: isize = 0;
         // SAFETY: `sk_w` is NUL-terminated UTF-16 and `hkey` is writable stack storage.
@@ -243,7 +249,7 @@ mod imp {
         let q1 = unsafe {
             RegQueryValueExW(
                 hkey,
-                core::ptr::null(),
+                value,
                 core::ptr::null_mut(),
                 &mut kind,
                 core::ptr::null_mut(),
@@ -262,7 +268,7 @@ mod imp {
         let q2 = unsafe {
             RegQueryValueExW(
                 hkey,
-                core::ptr::null(),
+                value,
                 core::ptr::null_mut(),
                 &mut kind,
                 buf.as_mut_ptr() as *mut u8,
@@ -331,7 +337,7 @@ mod imp {
         super::bytes_contain_exe_path(&buf, exe_str)
     }
 
-    fn create_sendto_shortcut(exe: &str, lnk: &Path) -> Result<()> {
+    fn create_sendto_shortcut(exe: &str, lnk: &Path, icon: &str) -> Result<()> {
         const TIMEOUT: Duration = Duration::from_secs(10);
         if let Some(parent) = lnk.parent() {
             mi_core::warn_on_err!(
@@ -346,7 +352,8 @@ mod imp {
             .unwrap_or_default();
         let lnk_str = lnk.display().to_string();
         let script = format!(
-            "$ws=New-Object -ComObject WScript.Shell; $s=$ws.CreateShortcut('{lnk}'); $s.TargetPath='{exe}'; $s.Arguments='--send-ui'; $s.WorkingDirectory='{wd}'; $s.IconLocation='{exe},0'; $s.Save()",
+            "$ws=New-Object -ComObject WScript.Shell; $s=$ws.CreateShortcut('{lnk}'); $s.TargetPath='{exe}'; $s.Arguments='--send-ui'; $s.WorkingDirectory='{wd}'; $s.IconLocation='{icon}'; $s.Save()",
+            icon = ps_quote(icon),
             lnk = ps_quote(&lnk_str),
             exe = ps_quote(exe),
             wd = ps_quote(&work_dir),
@@ -390,66 +397,79 @@ mod imp {
         Ok(())
     }
 
-    pub fn set_enabled(enabled: bool) -> Result<()> {
-        if enabled {
-            let exe = std::env::current_exe()?;
-            let exe_str = exe.display().to_string();
-            let icon_val = format!("{exe_str},0");
-            let cmd_val = format!("\"{exe_str}\" --send-ui \"%1\"");
-            for base in [STAR_SUBKEY, DIR_SUBKEY] {
-                set_sz(base, None, MENU_LABEL)?;
-                set_sz(base, Some("Icon"), &icon_val)?;
-                set_sz(base, Some("MultiSelectModel"), "Player")?;
-                set_sz(&format!(r"{base}\command"), None, &cmd_val)?;
-            }
-            if let Some(lnk) = sendto_lnk_path() {
-                create_sendto_shortcut(&exe_str, &lnk)?;
-            }
-        } else {
-            for base in [STAR_SUBKEY, DIR_SUBKEY] {
-                let w = to_wide(base);
-                // SAFETY: `w` is a NUL-terminated UTF-16 subkey path under `HKEY_CURRENT_USER`.
-                unsafe {
-                    let _ = RegDeleteTreeW(HKEY_CURRENT_USER, w.as_ptr());
-                }
-            }
-            if let Some(lnk) = sendto_lnk_path()
-                && lnk.exists()
+    fn register_classic(exe_str: &str, icon_val: &str, repair: bool) -> Result<()> {
+        let cmd_val = format!("\"{exe_str}\" --send-ui \"%1\"");
+        let mut changed = false;
+        for base in [STAR_SUBKEY, DIR_SUBKEY] {
+            if repair
+                && read_sz(&format!(r"{base}\command"), None).as_deref() == Some(&cmd_val)
+                && read_sz(base, Some("Icon")).as_deref() == Some(icon_val)
             {
-                let _ = std::fs::remove_file(lnk);
+                continue;
             }
+            changed = true;
+            set_sz(base, None, MENU_LABEL)?;
+            set_sz(base, Some("Icon"), icon_val)?;
+            set_sz(base, Some("MultiSelectModel"), "Player")?;
+            set_sz(&format!(r"{base}\command"), None, &cmd_val)?;
+        }
+        if let Some(lnk) = sendto_lnk_path()
+            && (!repair || changed || !lnk_points_to_exe(&lnk, exe_str))
+        {
+            create_sendto_shortcut(exe_str, &lnk, icon_val)?;
         }
         Ok(())
+    }
+
+    fn register(repair: bool) -> Result<()> {
+        let exe = std::env::current_exe()?;
+        let exe = exe.display().to_string();
+        let icon = super::modern::menu_icon().unwrap_or_else(|e| {
+            tracing::warn!("Cannot cache Explorer icon: {e:#}");
+            format!("{exe},0")
+        });
+        let classic = register_classic(&exe, &icon, repair);
+        if let Err(e) = super::modern::install(&exe, &icon) {
+            tracing::warn!("Custom Context Menu registration failed: {e:#}");
+        }
+        classic
+    }
+
+    pub fn set_enabled(enabled: bool) -> Result<()> {
+        if enabled {
+            return register(false);
+        }
+        for base in [STAR_SUBKEY, DIR_SUBKEY] {
+            let w = to_wide(base);
+            // SAFETY: `w` is a NUL-terminated UTF-16 subkey path under `HKEY_CURRENT_USER`.
+            unsafe {
+                let _ = RegDeleteTreeW(HKEY_CURRENT_USER, w.as_ptr());
+            }
+        }
+        if let Some(lnk) = sendto_lnk_path()
+            && lnk.exists()
+        {
+            let _ = std::fs::remove_file(lnk);
+        }
+        super::modern::remove()
     }
 
     /// Ensure Explorer context menu & SendTo point to the current executable path
     /// (runs fast Registry check and only writes if missing or pointing to an old version).
     pub fn ensure_registered(enabled: bool) {
-        if !enabled {
-            return;
-        }
-        let Ok(exe) = std::env::current_exe() else {
-            return;
+        let result = if enabled {
+            register(true)
+        } else {
+            super::modern::remove()
         };
-        let exe_str = exe.display().to_string();
-        let expected_cmd = format!("\"{exe_str}\" --send-ui \"%1\"");
-        let star_ok = read_default_sz(&format!(r"{STAR_SUBKEY}\command"))
-            .is_some_and(|v| v.eq_ignore_ascii_case(&expected_cmd));
-        let dir_ok = read_default_sz(&format!(r"{DIR_SUBKEY}\command"))
-            .is_some_and(|v| v.eq_ignore_ascii_case(&expected_cmd));
-        let lnk_ok = sendto_lnk_path().is_some_and(|p| lnk_points_to_exe(&p, &exe_str));
-        if !star_ok || !dir_ok || !lnk_ok {
-            if let Err(e) = set_enabled(true) {
-                tracing::warn!("register Explorer shell menu failed: {e:#}");
-            } else {
-                tracing::info!("registered Explorer context menu & SendTo for {exe_str}");
-            }
+        if let Err(e) = result {
+            tracing::warn!("reconcile Explorer shell menu failed: {e:#}");
         }
     }
 
     pub fn registration_status() -> (bool, bool) {
-        let ctx_ok = read_default_sz(&format!(r"{STAR_SUBKEY}\command")).is_some()
-            && read_default_sz(&format!(r"{DIR_SUBKEY}\command")).is_some();
+        let ctx_ok = read_sz(&format!(r"{STAR_SUBKEY}\command"), None).is_some()
+            && read_sz(&format!(r"{DIR_SUBKEY}\command"), None).is_some();
         let sendto_ok = sendto_lnk_path().is_some_and(|p| p.exists());
         (ctx_ok, sendto_ok)
     }
@@ -467,6 +487,8 @@ mod imp {
 #[cfg(target_os = "windows")]
 pub use imp::registration_status;
 pub use imp::{ensure_registered, set_enabled};
+#[cfg(windows)]
+pub use modern::modern_status;
 
 #[cfg(test)]
 mod tests {
