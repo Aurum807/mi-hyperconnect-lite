@@ -2067,4 +2067,28 @@ mod tests {
         assert!(labeled.contains("[ui] INFO hello\n"), "got:\n{labeled}");
         assert!(labeled.contains("[ui] WARN oops\n"), "got:\n{labeled}");
     }
+
+    #[test]
+    fn parse_firewall_inbound_allow_rule_checks_block_fields() {
+        let disabled_or_block = "\
+Rule Name:                            MiHyperConnectLite-Rust-TCP
+Enabled:                              No
+Direction:                            In
+Action:                               Allow
+
+Rule Name:                            MiHyperConnectLite-Rust-UDP
+Enabled:                              Yes
+Direction:                            In
+Action:                               Block
+";
+        assert!(!parse_firewall_inbound_allow_rule(disabled_or_block));
+
+        let valid_in_allow = "\
+Rule Name:                            MiHyperConnectLite-Rust-TCP
+Enabled:                              Yes
+Direction:                            In
+Action:                               Allow
+";
+        assert!(parse_firewall_inbound_allow_rule(valid_in_allow));
+    }
 }
