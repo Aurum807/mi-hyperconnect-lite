@@ -250,7 +250,11 @@ impl PhysicalActor {
         };
         let envelope = LogicalEnvelope {
             local: c.local,
-            remote: c.remote,
+            remote: if c.peer_local != 0 {
+                c.peer_local
+            } else {
+                c.remote
+            },
             full: c.full,
             encrypted,
             body,
@@ -857,7 +861,11 @@ pub(super) fn network_transport(c: &LogicalConnection, module: u8, data: &[u8]) 
     let payload = c.auth.encrypt(&payload)?;
     crate::protocol::messages::data::DataFrame {
         kind: crate::protocol::messages::data::DataKind::Networking,
-        slot: c.remote,
+        slot: if c.peer_local != 0 {
+            c.peer_local
+        } else {
+            c.remote
+        },
         encrypted: true,
         payload,
     }

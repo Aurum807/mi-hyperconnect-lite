@@ -1,5 +1,29 @@
 # Changelog
 
+## v2.4.5 (2026-12-25)
+
+**新增剪贴板定向同步（按设备白名单）· 新增局域网 PC 传 PC（实验性开关，默认关闭）· 新增二级设置页面 · 修复逻辑槽位路由与 `net_bypass` 缓冲区重试（R2-L01）**
+
+### 新增与优化
+- **剪贴板定向同步与二级设置页（`crates/core/src/config.rs`、`crates/app/src/daemon.rs`、`crates/app/src/ui.rs`）**：
+  - 新增 `ClipboardSyncMode`（`All` / `AllowList`）与 `clipboard_target_peers` 配置字段，后台由 `ClipboardSyncPolicy` 实时 `watch` 广播，勾选/取消设备后立即生效，未选设备不收发任何剪贴板内容。
+  - 将剪贴板同步提示与定向设备列表收拢至浅色模式二级页面「剪贴板定向同步与提示」，保持主设置页简洁。
+- **局域网 PC 传 PC（实验性，默认关闭）（`crates/core/src/transport/lan.rs`、`crates/core/src/session/`、`crates/app/src/daemon.rs`、`crates/app/src/ipc.rs`、`crates/app/src/ui.rs`）**：
+  - 新增 `lan_pc_transfer_enabled`（默认 `false`）及二级页面「局域网 PC 互传（实验性）」，关闭时零端口监听、零 mDNS 广播，对现有手机互传零影响。
+  - 新增共享 UDP/KCP `LanListener`（动态端口、私网 IPv4 白名单、并发上限 16）与 `Session::accept_lan`，配合确定性防双连 Tie-breaker 与跳过 P2P 切网；关闭或退出即刻停止监听并发送 RFC 6762 `Goodbye (TTL=0)`。
+  - 补齐 `PhysicalFrame::sync_reply`、入站 `PhysicalSyncRequest` 处理、被动入站 PC 同步至发送页设备列表，并修复 `network_transport` / `send_inner` / `close_frame` 逻辑槽位统一优先使用 `c.peer_local`，通过本地双 `Session` 环回双向（PC-A ↔ PC-B）8 通道 MiExpress 文件互传端到端测试。
+- **修复 `net_bypass::interface_index_for_ipv4` 缓冲区扩容重试（`R2-L01`，`crates/core/src/transport/net_bypass.rs`）**：对齐 `discovery.rs`，增加 `TABLE_GROWTH_SLACK_BYTES = 4096` 增长余量、4 字节对齐 `Vec<u32>` 缓冲与最多 2 次 `ERROR_INSUFFICIENT_BUFFER (122)` 重试，并补充单元测试。
+
+- **多轮全量静态审查闭环（`H-01`、`M-01`～`M-04`、`L-01`～`L-03`、`R-01`、`R3-L01`）**：
+  - 统一入站 PC 会话键提升、剪贴板动态身份与统一锁序原子搬迁，消除周期性 mDNS 冗余刷新及延迟建链键失配；
+  - `LanListener::bind(0.0.0.0, 0)` 按活跃物理局域网网卡逐个绑定共享端口并设置 `IP_UNICAST_IF`，在网络接口变更时自动重绑（失败时清理广播与状态），避免入站 PC KCP 回包在透明代理/TUN 环境下走错虚拟网卡；
+  - `RefreshDevices` 严格按开关过滤 PC、`connect_with_p2p` 对 PC 强制关闭 P2P、防双连 Tie-breaker 统一剥离 mDNS 后缀、剪贴板广播循环逐设备复核白名单且无关白名单变更不误唤醒 `WaitForToggle`。
+
+### 测试验证
+- `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings -W clippy::undocumented_unsafe_blocks` 与 `cargo test --workspace` 全量通过（`mi-core` **119**、`mi-hyperconnect` **89**、`mi-proto` **13**，共 **221 passed, 0 failed**）。
+
+---
+
 ## v2.4.4 (2026-12-25)
 
 **全量多轮审查加固（46 项闭环，含 R-01/R-02/N-01～N-05）· 新增 mDNS 服务广播与退出 `Goodbye (TTL=0)` · 密钥更新 FIFO 与 P2P/LAN 10049–10051/10065 退避宽限（#22/#26）· 出站 `AuthExchange.kind` 单调递增（#30）· 持续包含 PR #28 / Issue #23**

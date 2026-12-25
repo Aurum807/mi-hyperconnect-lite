@@ -20,6 +20,37 @@ pub enum UpdateSource {
     Mirror,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipboardSyncMode {
+    /// Sync clipboard with all connected devices (default).
+    #[default]
+    All,
+    /// Only sync clipboard with devices explicitly selected in `clipboard_target_peers`.
+    AllowList,
+}
+
+/// Stable identifier used to match a peer in `AppConfig::clipboard_target_peers`.
+/// Prefers the mDNS instance label (survives DHCP IP changes) and falls back to
+/// the peer display name for ephemeral inbound endpoints.
+pub fn clipboard_peer_target_key(instance: &str, name: &str) -> String {
+    let inst = instance.trim();
+    if !inst.is_empty() && !inst.starts_with("lan-in:") {
+        inst.to_ascii_lowercase()
+    } else {
+        name.trim().to_owned()
+    }
+}
+
+/// Returns `true` when `device_type` represents a Windows/Linux PC peer
+/// (`Account::PC_DEVICE_TYPE = 4` or `Account::OTHER_PC_DEVICE_TYPE = 21`).
+pub const fn is_pc_device_type(device_type: u32) -> bool {
+    matches!(
+        device_type,
+        crate::identity::Account::PC_DEVICE_TYPE | crate::identity::Account::OTHER_PC_DEVICE_TYPE
+    )
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -32,6 +63,11 @@ pub struct AppConfig {
     pub send_success_count: u32,
     pub star_prompt_dismissed: bool,
     pub clipboard_sync_enabled: bool,
+    pub clipboard_sync_mode: ClipboardSyncMode,
+    pub clipboard_target_peers: Vec<String>,
+    /// Experimental LAN PC-to-PC transfer toggle (default `false` for zero impact
+    /// on existing phone↔PC transfers when disabled).
+    pub lan_pc_transfer_enabled: bool,
     pub auto_accept_incoming: bool,
     pub show_transfer_popup: bool,
     pub show_clipboard_popup: bool,
@@ -111,6 +147,9 @@ impl Default for AppConfig {
             send_success_count: 0,
             star_prompt_dismissed: false,
             clipboard_sync_enabled: true,
+            clipboard_sync_mode: ClipboardSyncMode::All,
+            clipboard_target_peers: Vec::new(),
+            lan_pc_transfer_enabled: false,
             auto_accept_incoming: false,
             show_transfer_popup: true,
             show_clipboard_popup: true,
@@ -338,10 +377,34 @@ impl AppConfig {
         Self {
             auto_start: false,
             clipboard_sync_enabled: false,
+            clipboard_sync_mode: ClipboardSyncMode::All,
+            clipboard_target_peers: Vec::new(),
+            lan_pc_transfer_enabled: false,
             show_clipboard_popup: false,
             auto_accept_incoming: false,
             show_shell_menu: false,
             ..Self::default()
+        }
+    }
+
+    /// Returns `true` when clipboard sync is enabled and the given peer is allowed
+    /// by the current `clipboard_sync_mode` / `clipboard_target_peers` policy.
+    pub fn clipboard_allows_peer(&self, peer_instance: &str, peer_name: &str) -> bool {
+        if !self.clipboard_sync_enabled {
+            return false;
+        }
+        match self.clipboard_sync_mode {
+            ClipboardSyncMode::All => true,
+            ClipboardSyncMode::AllowList => {
+                let key = clipboard_peer_target_key(peer_instance, peer_name);
+                let trimmed_name = peer_name.trim();
+                self.clipboard_target_peers.iter().any(|entry| {
+                    let e = entry.trim();
+                    !e.is_empty()
+                        && (e.eq_ignore_ascii_case(&key)
+                            || (!trimmed_name.is_empty() && e.eq_ignore_ascii_case(trimmed_name)))
+                })
+            }
         }
     }
 
@@ -632,5 +695,25 @@ mod tests {
         assert_eq!(std::fs::read(backups[0].path()).unwrap(), bad_bytes);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn targeted_clipboard_policy_filters_allow_list_and_defaults_safely() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.clipboard_sync_mode, ClipboardSyncMode::All);
+        assert!(!cfg.lan_pc_transfer_enabled);
+        assert!(cfg.clipboard_allows_peer("inst-a", "Xiaomi 17 Pro"));
+
+        cfg.clipboard_sync_mode = ClipboardSyncMode::AllowList;
+        assert!(!cfg.clipboard_allows_peer("inst-a", "Xiaomi 17 Pro"));
+
+        cfg.clipboard_target_peers
+            .push(clipboard_peer_target_key("INST-A", "Xiaomi 17 Pro"));
+        assert!(cfg.clipboard_allows_peer("inst-a", "Xiaomi 17 Pro"));
+        assert!(!cfg.clipboard_allows_peer("inst-b", "Xiaomi Pad"));
+
+        // Global toggle off overrides allow-list.
+        cfg.clipboard_sync_enabled = false;
+        assert!(!cfg.clipboard_allows_peer("inst-a", "Xiaomi 17 Pro"));
     }
 }
