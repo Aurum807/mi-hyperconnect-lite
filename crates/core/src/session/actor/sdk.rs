@@ -363,6 +363,7 @@ impl PhysicalActor {
         let (local_ip, peer_ip) = self.route_for(c.physical);
         let link_kind = self.link_kind_for(c.physical);
         let (commands, receiver) = mpsc::channel(64);
+        let (key_tx, key_rx) = tokio::sync::watch::channel(None);
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         let (events, initial) = broadcast::channel(CHANNEL_EVENTS_CAP);
         let channel = Channel {
@@ -374,6 +375,7 @@ impl PhysicalActor {
                 local_ip,
                 peer_ip,
                 commands,
+                key_tx,
                 stop_tx,
                 control: self.session.inner.commands.clone(),
                 events: events.clone(),
@@ -405,6 +407,7 @@ impl PhysicalActor {
             event_sizes: VecDeque::new(),
             event_bytes: 0,
             commands: receiver,
+            key_rx,
             stop_rx,
             report: self.media_sender.clone(),
             full: c.full,
@@ -462,6 +465,7 @@ struct MediaActor {
     event_sizes: VecDeque<usize>,
     event_bytes: usize,
     commands: mpsc::Receiver<MediaCommand>,
+    key_rx: tokio::sync::watch::Receiver<Option<Zeroizing<Vec<u8>>>>,
     stop_rx: tokio::sync::watch::Receiver<bool>,
     report: mpsc::Sender<MediaEvent>,
     full: u32,
@@ -606,6 +610,14 @@ impl MediaActor {
                     self.flush_now().await?;
                     let _ = self.events.send(ChannelEvent::Closed("service closed".into()));
                     return Ok(());
+                }
+                changed = self.key_rx.changed() => {
+                    if changed.is_ok()
+                        && let Some(new_key) = self.key_rx.borrow_and_update().clone()
+                    {
+                        self.key = new_key;
+                        self.fragments = FragmentBuffer::default();
+                    }
                 }
                 _ = heartbeat.tick() => {
                     if self.associated && self.service == "com.xiaomi.mirror:cast" {
@@ -805,6 +817,7 @@ mod tests {
     #[test]
     fn ready_drop_stops_channel_and_generation_filters_stale_events() {
         let (commands, mut cmd_rx) = mpsc::channel(4);
+        let (key_tx, _key_rx) = tokio::sync::watch::channel(None);
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         let (control, _ctrl_rx) = mpsc::channel(4);
         let (events, mut event_rx) = broadcast::channel(4);
@@ -817,6 +830,7 @@ mod tests {
                 local_ip: Ipv4Addr::LOCALHOST,
                 peer_ip: Ipv4Addr::LOCALHOST,
                 commands,
+                key_tx,
                 stop_tx,
                 control,
                 events,

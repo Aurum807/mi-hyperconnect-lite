@@ -417,7 +417,16 @@ impl PhysicalActor {
                         if let Some(last) = self.transport.last_received()
                             && last.elapsed() >= self.session.inner.options.idle_timeout
                         {
-                            if self.secondary_ready && self.physical_active(1) {
+                            if self.upgrade.is_some() {
+                                // Grace period while a P2P join/attach is actively in flight
+                                // (bounded by `upgrade.deadline` right below).
+                                tracing::debug!(
+                                    target: "session",
+                                    "[session] session={} deferring primary {} idle timeout while P2P upgrade is pending",
+                                    self.session.log_id(),
+                                    self.transport.kind()
+                                );
+                            } else if self.secondary_ready && self.physical_active(1) {
                                 tracing::warn!(
                                     target: "session",
                                     "[session] session={} primary {} link timed out while secondary is active; retiring primary",
@@ -426,8 +435,9 @@ impl PhysicalActor {
                                 );
                                 self.retire_primary().await?;
                                 continue;
+                            } else {
+                                anyhow::bail!("Physical link timed out: peer offline");
                             }
-                            anyhow::bail!("Physical link timed out: peer offline");
                         }
                         if let Some(upgrade) = &self.upgrade
                             && (Instant::now() >= upgrade.deadline || upgrade.reply.is_closed())
