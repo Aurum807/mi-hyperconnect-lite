@@ -44,6 +44,52 @@ pub struct AppConfig {
     pub send_window_pos: Option<[f32; 2]>,
 }
 
+/// Returns `true` when `(major, build)` represents Windows 10 or older
+/// (Windows 11 starts at build `22000`).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn is_win10_or_older_version(major: u32, build: u32) -> bool {
+    major < 10 || (major == 10 && build < 22_000)
+}
+
+/// Default value for `AppConfig::native_titlebar`: automatically enabled on
+/// Windows 10 (and older Windows builds `< 22000`) to avoid DPI cursor offset
+/// under frameless custom titlebars; disabled on Windows 11 (`>= 22000`) and
+/// non-Windows platforms.
+pub fn default_native_titlebar() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        #[repr(C)]
+        struct RtlOsVersionInfoW {
+            dw_os_version_info_size: u32,
+            dw_major_version: u32,
+            dw_minor_version: u32,
+            dw_build_number: u32,
+            dw_platform_id: u32,
+            sz_csd_version: [u16; 128],
+        }
+        #[link(name = "ntdll")]
+        unsafe extern "system" {
+            fn RtlGetVersion(lp_version_information: *mut RtlOsVersionInfoW) -> i32;
+        }
+        let mut info = RtlOsVersionInfoW {
+            dw_os_version_info_size: std::mem::size_of::<RtlOsVersionInfoW>() as u32,
+            dw_major_version: 0,
+            dw_minor_version: 0,
+            dw_build_number: 0,
+            dw_platform_id: 0,
+            sz_csd_version: [0; 128],
+        };
+        // SAFETY: `info` is a valid stack-allocated `RTL_OSVERSIONINFOW` with
+        // `dwOSVersionInfoSize` set to its exact byte size per `ntdll!RtlGetVersion`.
+        let status = unsafe { RtlGetVersion(&mut info) };
+        status == 0 && is_win10_or_older_version(info.dw_major_version, info.dw_build_number)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         let host = std::env::var("COMPUTERNAME")
@@ -70,7 +116,7 @@ impl Default for AppConfig {
             show_clipboard_popup: true,
             auto_open_folder_on_receive: false,
             show_shell_menu: true,
-            native_titlebar: false,
+            native_titlebar: default_native_titlebar(),
             setup_completed: false,
             device_name: host,
             settings_window_pos: None,
@@ -465,6 +511,17 @@ mod tests {
         assert_eq!(cfg.settings_window_pos, None);
         assert_eq!(cfg.send_window_pos, None);
         assert_eq!(cfg.device_name, "TestPC");
+        assert_eq!(cfg.native_titlebar, default_native_titlebar());
+    }
+
+    #[test]
+    fn win10_version_detection_distinguishes_win10_from_win11() {
+        assert!(is_win10_or_older_version(6, 7601)); // Win7
+        assert!(is_win10_or_older_version(10, 19045)); // Win10 22H2
+        assert!(is_win10_or_older_version(10, 21999)); // Pre-Win11
+        assert!(!is_win10_or_older_version(10, 22000)); // Win11 21H2
+        assert!(!is_win10_or_older_version(10, 26300)); // Win11 26H2
+        assert!(!is_win10_or_older_version(11, 1));
     }
 
     #[test]

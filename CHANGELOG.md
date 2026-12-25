@@ -7,6 +7,8 @@
 ### 新增与优化
 - **mDNS 服务广播与优雅退出 `Goodbye (TTL=0)`（`crates/core/src/transport/discovery.rs`、`crates/app/src/daemon.rs`、`README.md`）**：在可用局域网 IPv4 接口注册 `_lyra-mdns._udp.local.` 服务（携带经 UTF-8 边界与控制字符清洗的 `AppData` TXT 记录，不携带 `uid_feature`）；建立进程级与实例级双层 `self_fullnames` 过滤本机单/多网卡回环实例防止 `MdnsWatcher` 与 `discover_all` 自发现（`D-01`）；在退出登录、修改设备名及进程优雅退出时主动发送 RFC 6762 `Goodbye (TTL=0)` 并保留 250ms 共享有界刷写窗口，帮助对端尽快清理离线缓存。
 - **修复 Windows 应用内自动安装静默闪退（`crates/core/src/updater.rs`、`crates/app/src/ipc.rs`）**：移除 `CreateProcessW` 互斥的 `DETACHED_PROCESS | CREATE_NO_WINDOW` 标志组合，改用合法的 `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` 并显式重定向 `stdin`/`stdout`/`stderr` 至 `Stdio::null()`，同时在拉起安装脚本后增加 `250ms` `try_wait()` 快速启动异常探测，防止脚本尚未执行更新窗口即静默关闭。
+- **Windows 10 自动默认开启系统原生标题栏（`crates/core/src/config.rs`、`crates/app/src/ui.rs`）**：通过 `ntdll!RtlGetVersion` 识别真实系统 Build 号，Windows 10 及更早版本（Build `< 22000`）首次启动或旧配置未显式保存该项时默认自动开启「系统原生标题栏（高 DPI 兼容）」，Windows 11（Build `>= 22000`）及 Linux 保持默认关闭，并尊重用户后续手动切换。
+- **自定义本机名称 IME 输入状态识别（`crates/app/src/ui.rs`）**：编辑本机名称时追踪输入法 `ImeEvent::Preedit` / `Commit` 状态，输入法组合未结束或刚通过回车上屏时按 `Enter` 不提前结束编辑并保持输入框焦点，仅在输入状态结束后按 `Enter` 才提交保存并结束编辑。
 
 ### 稳定性、并发与安全修复（全量审查 + 三轮复审）
 - **旧版本接管（takeover）安全收敛与编码修复（H-01 / I3-1 / I3-N1，`crates/app/src/ipc.rs`）**：移除 `daemon.ipc` 缺失/损坏时广域强杀其它路径同名进程并删除其 exe 的高风险分支，接管仅针对已验证 `IpcEndpoint` 对应的 PID 与路径；强杀脚本改用逐目标独立 `try/catch` + UTF-8 Base64 路径编码，枚举与强杀均使用无 BOM UTF-8 并在 Rust 侧额外剥离前导 `U+FEFF` 双保险。
@@ -24,7 +26,7 @@
 - **细节修复（`ui.rs`）**：`AccountUpdated` 仅在切换账号/退出时清发送等待；60s 超时改为非终态提醒不误报失败；刷新二维码/切账号立即清旧纹理；断连自动关窗增加锁存防重复触发；进程内回退补齐弹窗转发。
 
 ### 测试补充
-- 累计新增/更新多组单测，全量 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings -W clippy::undocumented_unsafe_blocks` 与 `cargo test --workspace`（`mi-core` **112**、`mi-hyperconnect` **84**、`mi-proto` **13**，共 **209 passed, 0 failed**）全部通过。
+- 累计新增/更新多组单测，全量 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings -W clippy::undocumented_unsafe_blocks` 与 `cargo test --workspace`（`mi-core` **113**、`mi-hyperconnect` **85**、`mi-proto` **13**，共 **211 passed, 0 failed**）全部通过。
 
 ---
 

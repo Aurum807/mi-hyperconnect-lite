@@ -216,6 +216,7 @@ pub struct MiApp {
     diag_copied: bool,
     path_text: String,
     device_name_text: String,
+    device_name_ime_composing: bool,
     dir_presets: Vec<(&'static str, PathBuf)>,
     dir_exists: bool,
     dir_check_rx: Option<std::sync::mpsc::Receiver<(u64, bool)>>,
@@ -455,6 +456,7 @@ impl MiApp {
             diag_copied: false,
             path_text,
             device_name_text,
+            device_name_ime_composing: false,
             dir_presets,
             dir_exists,
             dir_check_rx,
@@ -1452,8 +1454,28 @@ impl MiApp {
                     .vertical_align(Align::Center)
                     .margin(Margin::symmetric(10, 5));
                 let dev_resp = dev_edit_ui.add_sized(Vec2::new(dev_input_w, 30.0), dev_te);
-                let dev_enter =
-                    dev_resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let (enter_pressed, next_ime_composing, suppress_enter) = ui.input(|i| {
+                    let enter = i.key_pressed(egui::Key::Enter);
+                    let (composing, suppress) =
+                        resolve_device_name_ime_state(self.device_name_ime_composing, &i.events);
+                    (enter, composing, suppress)
+                });
+                if dev_resp.has_focus() || dev_resp.lost_focus() {
+                    self.device_name_ime_composing = next_ime_composing;
+                } else {
+                    self.device_name_ime_composing = false;
+                }
+                // While an IME composition is active (or just committed in this frame),
+                // pressing Enter confirms the IME candidate rather than finishing
+                // device-name editing. Re-focus the TextEdit if egui blurred it on Enter.
+                let ime_enter_consumed = enter_pressed && suppress_enter;
+                if ime_enter_consumed && dev_resp.lost_focus() {
+                    dev_resp.request_focus();
+                }
+                let dev_enter = !suppress_enter
+                    && enter_pressed
+                    && (dev_resp.has_focus() || dev_resp.lost_focus());
+                let dev_finished = (!ime_enter_consumed && dev_resp.lost_focus()) || dev_enter;
                 // Resolve the restore button before the lost-focus save:
                 // clicking it also makes the text field lose focus in the
                 // same frame, and handling lost_focus first would save the
@@ -1470,11 +1492,16 @@ impl MiApp {
                 if restore_clicked {
                     // Skip any same-frame lost_focus/Enter save; the final
                     // (and only) saved value is the hostname.
+                    self.device_name_ime_composing = false;
                     let host = AppConfig::default().device_name;
                     self.device_name_text = host.clone();
                     self.config.device_name = host;
                     self.save_config(ctx);
-                } else if dev_resp.lost_focus() || dev_enter {
+                } else if dev_finished {
+                    self.device_name_ime_composing = false;
+                    if dev_enter && dev_resp.has_focus() {
+                        dev_resp.surrender_focus();
+                    }
                     // Same rule as the daemon's `sanitize_updated_config`:
                     // trim, then reject empty or control-character names
                     // (rolling the text field back to the current config
@@ -1732,7 +1759,7 @@ impl MiApp {
                     ),
                     (
                         "系统原生标题栏（高 DPI 兼容）",
-                        "若 Win10 缩放下光标错位，开启后重开窗口生效",
+                        "Win10 默认自动开启；切换后重开窗口生效",
                         &mut self.config.native_titlebar,
                         "tg_native_titlebar",
                     ),
@@ -5391,6 +5418,36 @@ fn log_ui_size_diag(ctx: &egui::Context, last: &mut Option<String>, window: &'st
     *last = Some(signature);
 }
 
+/// Tracks IME composition state for the custom device-name field across frames.
+/// Returns `(next_is_composing, suppress_enter_commit)`: `suppress_enter_commit`
+/// is `true` while IME preedit is active OR in the exact frame IME commits/ends
+/// composition, so pressing Enter to confirm IME candidates never ends editing.
+fn resolve_device_name_ime_state(was_composing: bool, events: &[egui::Event]) -> (bool, bool) {
+    let mut composing = was_composing;
+    let mut ime_transitioned = false;
+    for ev in events {
+        if let egui::Event::Ime(ime) = ev {
+            match ime {
+                egui::ImeEvent::Preedit(text) => {
+                    composing = !text.is_empty();
+                    ime_transitioned = true;
+                }
+                egui::ImeEvent::Commit(_) => {
+                    composing = false;
+                    ime_transitioned = true;
+                }
+                egui::ImeEvent::Disabled => {
+                    composing = false;
+                    ime_transitioned = true;
+                }
+                egui::ImeEvent::Enabled => {}
+            }
+        }
+    }
+    let suppress_enter = was_composing || composing || ime_transitioned;
+    (composing, suppress_enter)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5652,5 +5709,34 @@ malformed-line
     fn try_load_cjk_font_bytes_rejects_invalid_data() {
         assert!(try_load_cjk_font_bytes(Vec::new(), 0).is_none());
         assert!(try_load_cjk_font_bytes(b"not a font".to_vec(), 0).is_none());
+    }
+
+    #[test]
+    fn device_name_ime_state_suppresses_enter_during_composition_and_commit() {
+        // Plain Enter with no IME: commits immediately.
+        assert_eq!(resolve_device_name_ime_state(false, &[]), (false, false));
+
+        // Active IME preedit: stays composing and suppresses Enter.
+        let (composing, suppress) = resolve_device_name_ime_state(
+            false,
+            &[egui::Event::Ime(egui::ImeEvent::Preedit("xiaomi".into()))],
+        );
+        assert!(composing);
+        assert!(suppress);
+
+        // Same-frame Commit + Enter: composition ends, but Enter is still suppressed
+        // because it confirmed the IME text rather than finishing device-name edit.
+        let (composing, suppress) = resolve_device_name_ime_state(
+            composing,
+            &[egui::Event::Ime(egui::ImeEvent::Commit("小米".into()))],
+        );
+        assert!(!composing);
+        assert!(suppress);
+
+        // Next frame after IME commit: Enter now finishes device-name editing.
+        assert_eq!(
+            resolve_device_name_ime_state(composing, &[]),
+            (false, false)
+        );
     }
 }
