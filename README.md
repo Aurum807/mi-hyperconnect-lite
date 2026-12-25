@@ -124,7 +124,7 @@ powershell -ExecutionPolicy Bypass -File scripts\bench-memory.ps1 -SampleSeconds
 | 私有文件权限保护 | DPAPI 加密凭证 + 受保护 DACL（`D:P`） | 目录 `0700` / 文件 `0600` |
 | 原生高 DPI 圆角悬浮窗（`MiSans` + `ab_glyph`） | ✅ | —（日志输出） |
 | 资源管理器经典右键菜单 / 发送到入口 | ✅ | — |
-| Win11 新版右键菜单（需另装 Custom Context Menu 商店版） | ✅ | — |
+| Win11 原生右键菜单（x64 测试包，注册需管理员确认） | ✅ | — |
 | 系统托盘交互 | 双击模式带右键菜单（打开/发送/退出）；右键模式直开设置 | 带菜单（支持显示图标） |
 
 ### 分层架构
@@ -168,9 +168,11 @@ Linux 用户需先安装 `protobuf-compiler pkg-config libgtk-3-dev libxcb-rende
 
 ### Windows 11 新版右键菜单
 
-安装 [Custom Context Menu 商店版](https://github.com/ikas-mc/ContextMenuForWindows11/wiki/How-to-install) 后，在设置中心开启「右键菜单与『发送到』入口」，即可在新版菜单中使用「用小米互联发送」。支持单选、多选文件和文件夹。入口位置由该扩展决定。未安装扩展时仍可使用经典菜单和「发送到」。
+把 Windows x64 压缩包完整解压到固定目录，保留主程序旁的 `MiSend.dll`、`MiSend.ico` 和 `MiSend.msix`。打开设置中心的「右键菜单与『发送到』入口」。如果开关已经打开，先关闭再开启。接受 Windows 管理员提示后，文件和文件夹的新版菜单将显示「用小米互联发送」。支持多选，点击后由用户选择接收设备。无需第三方菜单工具。
 
-如果开关已开启，重启本程序的后台服务即可补注册或更新程序路径。关闭开关或运行卸载脚本会移除自动生成的菜单项。手工添加的命令会保留，如有重复可自行移除旧命令。菜单未刷新时，请在 Custom Context Menu 中关闭再开启缓存。
+此扩展使用微软的[未签名测试包](https://learn.microsoft.com/windows/msix/package/unsigned-package)机制。仅在主动开启时请求提权，后台启动不会弹出提示。取消授权仍可使用经典菜单和「发送到」。在诊断页可查看当前用户的注册状态。关闭开关或运行卸载脚本会注销扩展。移动程序前请关闭开关，移动后再开启。资源管理器可能需要重新启动才能刷新。手工添加的旧命令需自行移除。
+
+从源码构建扩展需要 Visual Studio C++ x64 工具和 Windows 11 SDK。用 PowerShell 运行 `./scripts/explorer/build.ps1 -Destination target/release`。仅执行 cargo build 不生成扩展。
 
 ## 常用启动参数
 

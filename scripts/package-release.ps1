@@ -169,6 +169,7 @@ Copy-Item -LiteralPath (Join-Path $RepoRoot "CHANGELOG.md") "$pkgDir\CHANGELOG.m
 Copy-Item -LiteralPath (Join-Path $RepoRoot "README.md") "$pkgDir\README.md" -Force
 Assert-NoReparsePointInTree -Path $winDist
 Get-ChildItem -LiteralPath $winDist -Force | Copy-Item -Destination $pkgDir -Recurse -Force
+& "$RepoRoot\scripts\explorer\build.ps1" -Destination $pkgDir
 
 Compress-Archive -Path "$pkgDir\*" -DestinationPath $zipPath -Force
 

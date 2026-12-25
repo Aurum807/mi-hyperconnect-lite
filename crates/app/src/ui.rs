@@ -1854,7 +1854,7 @@ impl MiApp {
                     ),
                     (
                         "右键菜单与「发送到」入口",
-                        "经典菜单与发送到；Win11 新菜单需 Custom Context Menu",
+                        "Win11 原生菜单需管理员确认，已开启请关闭再开启",
                         &mut self.config.show_shell_menu,
                         "tg_shell_menu",
                     ),

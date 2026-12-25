@@ -1,7 +1,7 @@
 //! Windows Explorer integration:
 //! - Second-layer classic context menu ("显示更多选项" -> "用小米互联发送")
 //! - "发送到" (`SendTo\小米互联发送.lnk`)
-//! - Windows 11 via the optional Custom Context Menu Store app.
+//! - Native Windows 11 IExplorerCommand via a sparse MSIX.
 //!
 //! Uses pure Win32 Registry API (`advapi32`) so `*` in `HKCU\Software\Classes\*\shell`
 //! is never misinterpreted as a shell wildcard.
@@ -311,7 +311,7 @@ mod imp {
         out
     }
 
-    fn system_powershell_exe() -> PathBuf {
+    pub(super) fn system_powershell_exe() -> PathBuf {
         let root = std::env::var_os("SystemRoot")
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
@@ -429,8 +429,8 @@ mod imp {
             format!("{exe},0")
         });
         let classic = register_classic(&exe, &icon, repair);
-        if let Err(e) = super::modern::install(&exe, &icon) {
-            tracing::warn!("Custom Context Menu registration failed: {e:#}");
+        if !repair {
+            super::modern::install()?;
         }
         classic
     }
@@ -457,11 +457,7 @@ mod imp {
     /// Ensure Explorer context menu & SendTo point to the current executable path
     /// (runs fast Registry check and only writes if missing or pointing to an old version).
     pub fn ensure_registered(enabled: bool) {
-        let result = if enabled {
-            register(true)
-        } else {
-            super::modern::remove()
-        };
+        let result = if enabled { register(true) } else { Ok(()) };
         if let Err(e) = result {
             tracing::warn!("reconcile Explorer shell menu failed: {e:#}");
         }
