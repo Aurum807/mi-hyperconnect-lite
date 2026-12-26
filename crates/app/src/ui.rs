@@ -255,8 +255,11 @@ pub struct MiApp {
     update_check_rx: Option<std::sync::mpsc::Receiver<Result<CheckOutcome, String>>>,
     update_status_banner: Option<(String, Color32, std::time::Instant)>,
     update_available: Option<ReleaseInfo>,
+    #[cfg(windows)]
     firewall_busy: bool,
+    #[cfg(windows)]
     firewall_status: Option<(bool, String)>,
+    #[cfg(windows)]
     firewall_rx: Option<std::sync::mpsc::Receiver<crate::firewall::FirewallOutcome>>,
 }
 
@@ -505,8 +508,11 @@ impl MiApp {
             update_check_rx: None,
             update_status_banner: None,
             update_available: None,
+            #[cfg(windows)]
             firewall_busy: false,
+            #[cfg(windows)]
             firewall_status: None,
+            #[cfg(windows)]
             firewall_rx: None,
         };
         if !preview_mode && initial_screen != Screen::SendFiles {
@@ -4026,6 +4032,7 @@ impl MiApp {
         }
     }
 
+    #[cfg(windows)]
     fn start_firewall_config(&mut self, ctx: &egui::Context) {
         if self.firewall_busy {
             return;
@@ -4043,6 +4050,7 @@ impl MiApp {
     }
 
     fn poll_updates(&mut self, ctx: &egui::Context) {
+        #[cfg(windows)]
         if let Some(rx) = self.firewall_rx.as_ref() {
             match rx.try_recv() {
                 Ok(outcome) => {

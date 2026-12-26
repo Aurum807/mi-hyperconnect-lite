@@ -9,6 +9,7 @@ use std::path::Path;
 #[cfg(windows)]
 use std::path::PathBuf;
 
+#[cfg(windows)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FirewallOutcome {
     Configured,
@@ -346,11 +347,6 @@ pub fn configure_windows_firewall() -> FirewallOutcome {
         let _ = CloseHandle(info.h_process as isize);
         res
     }
-}
-
-#[cfg(not(windows))]
-pub fn configure_windows_firewall() -> FirewallOutcome {
-    FirewallOutcome::Failed("仅 Windows 系统支持一键配置防火墙".into())
 }
 
 #[cfg(test)]
