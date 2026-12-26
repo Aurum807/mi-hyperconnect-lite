@@ -43,6 +43,20 @@ pub(super) fn physical_sync(
     )
 }
 
+pub(super) fn physical_sync_reply(
+    account: &Account,
+    name: &str,
+    device_type: u32,
+    medium: u64,
+    wifi: Option<&WifiCapabilities>,
+) -> PhysicalFrame {
+    PhysicalFrame::sync_reply(
+        epoch_ms(),
+        physical_device(account, name, device_type, MEDIUM_LAN | medium, wifi),
+        medium,
+    )
+}
+
 pub(super) fn network_device(
     account: &Account,
     o: &ConnectOptions,
@@ -87,7 +101,11 @@ pub(super) fn network_device(
         "publicMetadataVersion",
         vec![0, 0],
     ));
-    services.push(device_service("com.milink.service", "miHandoff", Vec::new()));
+    services.push(device_service(
+        "com.milink.service",
+        "miHandoff",
+        Vec::new(),
+    ));
     Ok(NetworkDevice {
         name: Some(o.device_name.clone()),
         device_type: Some(account.device_type as u64),

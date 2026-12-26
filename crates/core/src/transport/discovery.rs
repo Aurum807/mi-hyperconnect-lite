@@ -5,16 +5,144 @@ use base64::{
     Engine,
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
 };
-use mdns_sd::{IfKind, ServiceDaemon, ServiceEvent};
+use mdns_sd::{IfKind, ServiceDaemon, ServiceEvent, ServiceInfo};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     net::{IpAddr, Ipv4Addr},
     path::Path,
     time::Duration,
 };
 
 const SERVICE: &str = "_lyra-mdns._udp.local.";
+const MAX_DISCOVERED_DEVICES: usize = 128;
+const MAX_WATCHER_EVENTS_PER_SEC: u32 = 64;
+const WATCHER_INSTANCE_TTL: Duration = Duration::from_secs(300);
+const WATCHER_UPSERT_DEDUP: Duration = Duration::from_millis(250);
+const MAX_APP_DATA_NAME_BYTES: usize = 64;
+const MAX_MDNS_INSTANCE_LEN: usize = 48;
+/// Bounded flush window for RFC 6762 `Goodbye (TTL=0)` multicast packets on unregister/shutdown.
+const MDNS_GOODBYE_WAIT: Duration = Duration::from_millis(250);
+/// Default advertised SRV / `AppData` port for peer discovery records.
+pub const DEFAULT_ADVERTISE_PORT: u16 = 34886;
+
+/// Process-wide registry of our own active `_lyra-mdns._udp.local.` service fullnames
+/// (lowercased) so both `MdnsWatcher` and one-shot `discover()` / `discover_all()` calls
+/// reject self-advertisements even across dual-NIC / multi-homed hosts (`D-01`).
+static ACTIVE_SELF_FULLNAMES: std::sync::LazyLock<std::sync::Mutex<BTreeSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(BTreeSet::new()));
+
+fn is_active_self_instance(lower_fullname: &str) -> bool {
+    crate::common::lock_or_recover(&ACTIVE_SELF_FULLNAMES, "discovery.active_self_fullnames")
+        .contains(lower_fullname)
+}
+
+/// Local `_lyra-mdns._udp.local.` service advertisement payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MdnsAdvertisement {
+    /// DNS-safe instance label stem (sanitized to lowercase ASCII `[a-z0-9-]`).
+    pub instance_id: String,
+    /// User-visible PC name encoded into the `AppData` TXT record.
+    pub device_name: String,
+    /// Lyra device type (PC = `1`).
+    pub device_type: u32,
+    /// Advertised SRV / `AppData` port (must be nonzero so peers accept the TXT record).
+    pub port: u16,
+}
+
+fn sanitize_mdns_instance_id(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_MDNS_INSTANCE_LEN));
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if out.len() >= MAX_MDNS_INSTANCE_LEN {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "mi-hyperconnect".to_owned()
+    } else {
+        out
+    }
+}
+
+fn sanitize_app_data_name(raw: &str) -> String {
+    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.len() <= MAX_APP_DATA_NAME_BYTES {
+        return trimmed.to_owned();
+    }
+    let mut end = MAX_APP_DATA_NAME_BYTES;
+    while !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    trimmed[..end].to_owned()
+}
+
+fn encode_app_data(name: &str, port: u16, device_type: u32) -> String {
+    let safe_name = sanitize_app_data_name(name);
+    let name_bytes = safe_name.as_bytes();
+    let mut raw = Vec::with_capacity(7 + 2 + name_bytes.len() + 5);
+    raw.extend_from_slice(&[
+        0x00,
+        0x00,
+        device_type.min(u8::MAX as u32) as u8,
+        0,
+        0,
+        0,
+        0,
+    ]);
+    raw.push(2);
+    raw.push(name_bytes.len() as u8);
+    raw.extend_from_slice(name_bytes);
+    raw.push(10);
+    raw.push(3);
+    raw.push(0x01);
+    raw.extend_from_slice(&port.to_be_bytes());
+    STANDARD.encode(&raw)
+}
+
+fn build_service_info(advert: &MdnsAdvertisement, local_ip: Ipv4Addr) -> Result<ServiceInfo> {
+    if advert.port == 0 {
+        anyhow::bail!("mDNS advertisement port must be nonzero");
+    }
+    let instance = sanitize_mdns_instance_id(&advert.instance_id);
+    let host_name = format!("{instance}.local.");
+    let app_data = encode_app_data(&advert.device_name, advert.port, advert.device_type);
+    ServiceInfo::new(
+        SERVICE,
+        &instance,
+        &host_name,
+        IpAddr::V4(local_ip),
+        advert.port,
+        &[("AppData", app_data.as_str())][..],
+    )
+    .with_context(|| format!("failed to construct mDNS ServiceInfo for {instance} on {local_ip}"))
+}
+
+/// Peer IPv4 check for mDNS discovery: rejects public/non-private targets (blocking spoofed
+/// redirection to public hosts) while permitting RFC 1918 LAN addresses and `198.18.0.0/15`
+/// transparent-proxy fake-IP pools (e.g. Clash/Mihomo/sing-box). Excludes `192.168.49.0/24`
+/// reserved for temporary Wi-Fi Direct upgrades.
+fn is_allowed_discovered_peer_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, ..] = ip.octets();
+    if a == 192 && b == 168 && c == 49 {
+        return false;
+    }
+    if a == 198 && (b == 18 || b == 19) {
+        return true;
+    }
+    ip.is_private()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeviceEndpoint {
@@ -402,6 +530,221 @@ pub fn find_default_gateway_for_lan(
     ))
 }
 
+/// Pure gateway-list decision behind [`is_peer_default_gateway`], split out so
+/// hotspot / multi-NIC cases can be regression-tested without reading the host
+/// routing table. `interface_gateways` holds `(interface local_ip, gateway)`
+/// pairs; `peer_ip` only counts when it is the gateway of the interface that
+/// owns `local_ip`, never when it merely appears as another NIC's (or a VPN
+/// adapter's) gateway.
+fn is_gateway_in_list(
+    local_ip: Ipv4Addr,
+    peer_ip: Ipv4Addr,
+    interface_gateways: &[(Ipv4Addr, Ipv4Addr)],
+) -> bool {
+    if !is_usable_lan_ipv4(local_ip) || !is_usable_lan_ipv4(peer_ip) || local_ip == peer_ip {
+        return false;
+    }
+    interface_gateways
+        .iter()
+        .any(|&(src, gateway)| src == local_ip && gateway == peer_ip)
+}
+
+/// Returns `true` when `peer_ip` is the IPv4 default gateway for the interface
+/// owning `local_ip` (for example, when the PC is connected directly to a phone's
+/// Personal Hotspot). Returns `false` for normal home-router clients where the
+/// router IP differs from the phone IP.
+pub fn is_peer_default_gateway(local_ip: Ipv4Addr, peer_ip: Ipv4Addr) -> bool {
+    if !is_usable_lan_ipv4(local_ip) || !is_usable_lan_ipv4(peer_ip) || local_ip == peer_ip {
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let interface_gateways: Vec<(Ipv4Addr, Ipv4Addr)> =
+            windows_interface_default_gateways(local_ip)
+                .into_iter()
+                .map(|gateway| (local_ip, gateway))
+                .collect();
+        is_gateway_in_list(local_ip, peer_ip, &interface_gateways)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        match find_default_gateway_for_lan(Some(local_ip)).ok().flatten() {
+            Some(pair) => is_gateway_in_list(local_ip, peer_ip, &[pair]),
+            None => false,
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_interface_default_gateways(local_ip: Ipv4Addr) -> Vec<Ipv4Addr> {
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    const MAX_TABLE_BYTES: usize = 1024 * 1024;
+    // P2-4: slack added to the probed table size when allocating, so the
+    // table growing between the size probe and the fill call (new address
+    // or route) does not immediately fail with
+    // `ERROR_INSUFFICIENT_BUFFER`. Allocation stays capped at
+    // `MAX_TABLE_BYTES`.
+    const TABLE_GROWTH_SLACK_BYTES: usize = 4096;
+    // `MIB_IPROUTE_TYPE_INVALID`: route entry is invalid and must not be
+    // treated as a usable default gateway.
+    const MIB_IPROUTE_TYPE_INVALID: u32 = 2;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MibIpAddrRow {
+        dw_addr: u32,
+        dw_index: u32,
+        dw_mask: u32,
+        dw_bcast_addr: u32,
+        dw_reasm_size: u32,
+        unused1: u16,
+        w_type: u16,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MibIpForwardRow {
+        dw_forward_dest: u32,
+        dw_forward_mask: u32,
+        dw_forward_policy: u32,
+        dw_forward_next_hop: u32,
+        dw_forward_if_index: u32,
+        dw_forward_type: u32,
+        dw_forward_proto: u32,
+        dw_forward_age: u32,
+        dw_forward_next_hop_as: u32,
+        dw_forward_metric1: u32,
+        dw_forward_metric2: u32,
+        dw_forward_metric3: u32,
+        dw_forward_metric4: u32,
+        dw_forward_metric5: u32,
+    }
+
+    #[link(name = "iphlpapi")]
+    unsafe extern "system" {
+        fn GetIpAddrTable(p_ip_addr_table: *mut u8, pdw_size: *mut u32, b_order: i32) -> u32;
+        fn GetIpForwardTable(p_ip_forward_table: *mut u8, pdw_size: *mut u32, b_order: i32) -> u32;
+    }
+
+    let local_be = u32::from_ne_bytes(local_ip.octets());
+    let mut if_index: Option<u32> = None;
+
+    let mut addr_size: u32 = 0;
+    // SAFETY: Passing null buffer with `addr_size = 0` queries the required buffer size.
+    let rc = unsafe { GetIpAddrTable(std::ptr::null_mut(), &mut addr_size, 0) };
+    if (rc == ERROR_INSUFFICIENT_BUFFER || rc == 0)
+        && (4..=MAX_TABLE_BYTES).contains(&(addr_size as usize))
+    {
+        for _ in 0..2 {
+            // P2-4: allocate probed size + slack, capped at MAX_TABLE_BYTES.
+            // `saturating_add` keeps a near-`usize::MAX` probed size from
+            // wrapping before the cap is applied.
+            let alloc_bytes = (addr_size as usize)
+                .saturating_add(TABLE_GROWTH_SLACK_BYTES)
+                .min(MAX_TABLE_BYTES);
+            let words = alloc_bytes.div_ceil(4);
+            let mut buf = vec![0u32; words];
+            // Report the full allocation (slack included) so the fill call
+            // can actually use it; `alloc_bytes <= MAX_TABLE_BYTES` fits u32.
+            let mut buf_size = alloc_bytes as u32;
+            // SAFETY: `buf` is 4-byte aligned with at least `buf_size` writable bytes.
+            let rc = unsafe { GetIpAddrTable(buf.as_mut_ptr().cast::<u8>(), &mut buf_size, 0) };
+            if rc == ERROR_INSUFFICIENT_BUFFER {
+                // `buf_size` now holds the newly required size.
+                addr_size = buf_size;
+                if addr_size as usize > MAX_TABLE_BYTES {
+                    break;
+                }
+                continue;
+            }
+            if rc == 0 && (buf_size as usize) >= 4 {
+                let count = buf[0] as usize;
+                let row_size = std::mem::size_of::<MibIpAddrRow>();
+                let max_count = (buf.len().saturating_mul(4).saturating_sub(4)) / row_size;
+                let safe_count = count.min(max_count);
+                // SAFETY: `buf` starts with `u32` count followed by `safe_count` properly
+                // aligned `MibIpAddrRow` entries within `buf`'s allocated bounds.
+                let rows = unsafe {
+                    std::slice::from_raw_parts(
+                        buf.as_ptr().add(1).cast::<MibIpAddrRow>(),
+                        safe_count,
+                    )
+                };
+                if_index = rows
+                    .iter()
+                    .find(|r| r.dw_addr == local_be)
+                    .map(|r| r.dw_index);
+            }
+            break;
+        }
+    }
+
+    let Some(target_if) = if_index else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    let mut fwd_size: u32 = 0;
+    // SAFETY: Passing null buffer with `fwd_size = 0` queries the required buffer size.
+    let rc = unsafe { GetIpForwardTable(std::ptr::null_mut(), &mut fwd_size, 0) };
+    if (rc == ERROR_INSUFFICIENT_BUFFER || rc == 0)
+        && (4..=MAX_TABLE_BYTES).contains(&(fwd_size as usize))
+    {
+        for _ in 0..2 {
+            // P2-4: allocate probed size + slack, capped at MAX_TABLE_BYTES
+            // (see the `GetIpAddrTable` loop above).
+            let alloc_bytes = (fwd_size as usize)
+                .saturating_add(TABLE_GROWTH_SLACK_BYTES)
+                .min(MAX_TABLE_BYTES);
+            let words = alloc_bytes.div_ceil(4);
+            let mut buf = vec![0u32; words];
+            // Report the full allocation (slack included) so the fill call
+            // can actually use it; `alloc_bytes <= MAX_TABLE_BYTES` fits u32.
+            let mut buf_size = alloc_bytes as u32;
+            // SAFETY: `buf` is 4-byte aligned with at least `buf_size` writable bytes.
+            let rc = unsafe { GetIpForwardTable(buf.as_mut_ptr().cast::<u8>(), &mut buf_size, 0) };
+            if rc == ERROR_INSUFFICIENT_BUFFER {
+                // `buf_size` now holds the newly required size.
+                fwd_size = buf_size;
+                if fwd_size as usize > MAX_TABLE_BYTES {
+                    break;
+                }
+                continue;
+            }
+            if rc == 0 && (buf_size as usize) >= 4 {
+                let count = buf[0] as usize;
+                let row_size = std::mem::size_of::<MibIpForwardRow>();
+                let max_count = (buf.len().saturating_mul(4).saturating_sub(4)) / row_size;
+                let safe_count = count.min(max_count);
+                // SAFETY: `buf` starts with `u32` count followed by `safe_count` properly
+                // aligned `MibIpForwardRow` entries within `buf`'s allocated bounds.
+                let rows = unsafe {
+                    std::slice::from_raw_parts(
+                        buf.as_ptr().add(1).cast::<MibIpForwardRow>(),
+                        safe_count,
+                    )
+                };
+                for r in rows {
+                    if r.dw_forward_if_index == target_if
+                        && r.dw_forward_dest == 0
+                        && r.dw_forward_mask == 0
+                        && r.dw_forward_next_hop != 0
+                        // P2-4: skip invalid route entries.
+                        && r.dw_forward_type != MIB_IPROUTE_TYPE_INVALID
+                    {
+                        let gw = Ipv4Addr::from(r.dw_forward_next_hop.to_ne_bytes());
+                        if is_usable_lan_ipv4(gw) && !out.contains(&gw) {
+                            out.push(gw);
+                        }
+                    }
+                }
+            }
+            break;
+        }
+    }
+    out
+}
+
 /// Enumerate physical Wi-Fi interfaces via Linux sysfs (`/sys/class/net/*/phy80211`),
 /// excluding virtual P2P / HyperClix interfaces (`hcp2p*`, `p2p-*`, `xcp*`, `xclab*`).
 pub fn wireless_interfaces() -> Vec<String> {
@@ -451,15 +794,24 @@ pub async fn discover(local_ip: Ipv4Addr, duration: Duration) -> Result<Vec<Devi
         duration.as_millis()
     );
     let daemon = ServiceDaemon::new().context("failed to start mDNS client")?;
-    daemon
-        .disable_interface(IfKind::All)
-        .context("failed to disable default mDNS interfaces")?;
-    daemon
-        .enable_interface(IfKind::Addr(IpAddr::V4(local_ip)))
-        .with_context(|| format!("failed to enable mDNS interface local_ip={local_ip}"))?;
-    let receiver = daemon
-        .browse(SERVICE)
-        .context("failed to start mDNS service browse")?;
+    let receiver = (|| -> Result<_> {
+        daemon
+            .disable_interface(IfKind::All)
+            .context("failed to disable default mDNS interfaces")?;
+        daemon
+            .enable_interface(IfKind::Addr(IpAddr::V4(local_ip)))
+            .with_context(|| format!("failed to enable mDNS interface local_ip={local_ip}"))?;
+        daemon
+            .browse(SERVICE)
+            .context("failed to start mDNS service browse")
+    })();
+    let receiver = match receiver {
+        Ok(receiver) => receiver,
+        Err(err) => {
+            let _ = daemon.shutdown();
+            return Err(err);
+        }
+    };
 
     let deadline = tokio::time::sleep(duration);
     tokio::pin!(deadline);
@@ -478,7 +830,10 @@ pub async fn discover(local_ip: Ipv4Addr, duration: Duration) -> Result<Vec<Devi
             event = receiver.recv_async() => {
                 match event {
                     Ok(ServiceEvent::ServiceResolved(info)) => {
-                        if let Some(ep) = resolve_service_info(&info, local_ip) {
+                        if let Some(ep) = resolve_service_info(&info, local_ip)
+                            && (found.contains_key(&ep.instance)
+                                || found.len() < MAX_DISCOVERED_DEVICES)
+                        {
                             let was_empty = found.is_empty();
                             found.insert(ep.instance.clone(), ep);
                             if was_empty {
@@ -562,11 +917,11 @@ pub async fn discover_all(duration: Duration) -> Result<Vec<DeviceEndpoint>> {
     Ok(by_peer.into_values().collect())
 }
 
-fn resolve_service_info(
-    info: &mdns_sd::ServiceInfo,
-    local_ip: Ipv4Addr,
-) -> Option<DeviceEndpoint> {
+fn resolve_service_info(info: &mdns_sd::ServiceInfo, local_ip: Ipv4Addr) -> Option<DeviceEndpoint> {
     let instance = info.get_fullname().to_lowercase();
+    if is_active_self_instance(&instance) {
+        return None;
+    }
     let encoded: Vec<u8> = info
         .get_properties()
         .iter()
@@ -582,7 +937,10 @@ fn resolve_service_info(
     let ip = info
         .get_addresses_v4()
         .into_iter()
-        .find(|&&ip| ip != local_ip && !ip.is_loopback())?;
+        .find(|&&ip| ip != local_ip && is_allowed_discovered_peer_ipv4(ip))?;
+    if parsed.name.chars().any(char::is_control) {
+        return None;
+    }
     Some(DeviceEndpoint {
         local_ip,
         ip: *ip,
@@ -601,23 +959,118 @@ pub enum MdnsEvent {
     NetworkChanged(Vec<Ipv4Addr>),
 }
 
+struct WatcherLimiter {
+    window_start: std::time::Instant,
+    window_count: u32,
+    instances: BTreeMap<String, (std::time::Instant, DeviceEndpoint)>,
+}
+
+impl WatcherLimiter {
+    fn new() -> Self {
+        Self {
+            window_start: std::time::Instant::now(),
+            window_count: 0,
+            instances: BTreeMap::new(),
+        }
+    }
+
+    fn take_rate_slot(&mut self, now: std::time::Instant) -> bool {
+        if now.duration_since(self.window_start) >= Duration::from_secs(1) {
+            self.window_start = now;
+            self.window_count = 0;
+        }
+        if self.window_count >= MAX_WATCHER_EVENTS_PER_SEC {
+            return false;
+        }
+        self.window_count += 1;
+        true
+    }
+
+    fn allow_upsert(&mut self, ep: &DeviceEndpoint, now: std::time::Instant) -> bool {
+        self.instances
+            .retain(|_, (seen, _)| now.duration_since(*seen) <= WATCHER_INSTANCE_TTL);
+        if let Some((seen, prev)) = self.instances.get(&ep.instance)
+            && prev == ep
+            && now.duration_since(*seen) < WATCHER_UPSERT_DEDUP
+        {
+            return false;
+        }
+        if !self.instances.contains_key(&ep.instance)
+            && self.instances.len() >= MAX_DISCOVERED_DEVICES
+        {
+            return false;
+        }
+        if !self.take_rate_slot(now) {
+            return false;
+        }
+        self.instances
+            .insert(ep.instance.clone(), (now, ep.clone()));
+        true
+    }
+
+    fn allow_removed(&mut self, instance: &str, now: std::time::Instant) -> bool {
+        // Ignore removals for unknown instances so spoofed Goodbye frames cannot drain the
+        // shared global rate budget and starve legitimate peer discovery.
+        if self.instances.remove(instance).is_none() {
+            return false;
+        }
+        self.take_rate_slot(now)
+    }
+
+    fn clear(&mut self) {
+        self.instances.clear();
+    }
+}
+
 /// Persistent single-daemon mDNS watcher eliminating periodic daemon create/destroy churn.
-/// Automatically rebinds when local IPv4 interfaces change (e.g. Wi-Fi switch / wake).
+/// Automatically rebinds when local IPv4 interfaces change (e.g. Wi-Fi switch / wake),
+/// optionally advertises this PC on `_lyra-mdns._udp.local.`, and sends RFC 6762
+/// `Goodbye (TTL=0)` frames when unregistering or shutting down.
 pub struct MdnsWatcher {
     daemons: Vec<(Ipv4Addr, ServiceDaemon)>,
     local_ips: Vec<Ipv4Addr>,
+    registered_services: BTreeMap<Ipv4Addr, String>,
+    advertisement: Option<MdnsAdvertisement>,
+    self_fullnames: std::sync::Arc<std::sync::Mutex<BTreeSet<String>>>,
     forward_tasks: Vec<tokio::task::JoinHandle<()>>,
     tx: tokio::sync::mpsc::Sender<MdnsEvent>,
+    net_tx: tokio::sync::watch::Sender<(u64, Vec<Ipv4Addr>)>,
+    net_seq: u64,
+    net_relay_task: Option<tokio::task::JoinHandle<()>>,
+    limiter: std::sync::Arc<std::sync::Mutex<WatcherLimiter>>,
+    needs_rebind: bool,
 }
 
 impl MdnsWatcher {
     pub fn start() -> (Self, tokio::sync::mpsc::Receiver<MdnsEvent>) {
         let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let (net_tx, mut net_rx) = tokio::sync::watch::channel((0u64, Vec::<Ipv4Addr>::new()));
+        let relay_tx = tx.clone();
+        let net_relay_task = tokio::spawn(async move {
+            while net_rx.changed().await.is_ok() {
+                let (seq, ips) = net_rx.borrow_and_update().clone();
+                if seq == 0 {
+                    continue;
+                }
+                // Deliver `NetworkChanged` reliably with backpressure instead of dropping via `try_send`.
+                if relay_tx.send(MdnsEvent::NetworkChanged(ips)).await.is_err() {
+                    break;
+                }
+            }
+        });
         let mut watcher = Self {
             daemons: Vec::new(),
             local_ips: Vec::new(),
+            registered_services: BTreeMap::new(),
+            advertisement: None,
+            self_fullnames: std::sync::Arc::new(std::sync::Mutex::new(BTreeSet::new())),
             forward_tasks: Vec::new(),
             tx,
+            net_tx,
+            net_seq: 0,
+            net_relay_task: Some(net_relay_task),
+            limiter: std::sync::Arc::new(std::sync::Mutex::new(WatcherLimiter::new())),
+            needs_rebind: false,
         };
         watcher.sync_interfaces(true);
         (watcher, rx)
@@ -627,8 +1080,158 @@ impl MdnsWatcher {
         &self.local_ips
     }
 
-    /// Re-check usable IPv4 interfaces; rebuilds mDNS daemons only if the set changed (or `force`).
-    /// Returns `true` when interfaces changed or a forced rebuild happened.
+    /// Starts, updates, or stops local `_lyra-mdns._udp.local.` service registration.
+    /// Passing `None` or changing the advertisement sends RFC 6762 `Goodbye (TTL=0)`
+    /// for the previous registration before registering the new one.
+    pub fn set_advertisement(&mut self, advert: Option<MdnsAdvertisement>) {
+        let advert = advert.filter(|a| a.port != 0);
+        if self.advertisement == advert {
+            return;
+        }
+        self.unregister_all();
+        self.advertisement = advert;
+        if let Some(adv) = self.advertisement.clone() {
+            let targets: Vec<(Ipv4Addr, ServiceDaemon)> = self
+                .daemons
+                .iter()
+                .map(|(ip, d)| (*ip, d.clone()))
+                .collect();
+            for (ip, daemon) in targets {
+                self.register_on_daemon(ip, &daemon, &adv);
+            }
+        }
+    }
+
+    /// Explicitly stops browsing, unregisters advertised services (`Goodbye TTL=0`),
+    /// waits briefly for multicast flush, and shuts down all mDNS daemons.
+    pub fn shutdown(&mut self) {
+        if let Some(task) = self.net_relay_task.take() {
+            task.abort();
+        }
+        self.stop_all();
+    }
+
+    fn register_on_daemon(
+        &mut self,
+        local_ip: Ipv4Addr,
+        daemon: &ServiceDaemon,
+        advert: &MdnsAdvertisement,
+    ) {
+        let info = match build_service_info(advert, local_ip) {
+            Ok(info) => info,
+            Err(err) => {
+                tracing::warn!("mDNS ServiceInfo build failed on {local_ip}: {err:#}");
+                return;
+            }
+        };
+        let fullname = info.get_fullname().to_owned();
+        let lower = fullname.to_lowercase();
+        // Insert into both local and process-wide self registries BEFORE `daemon.register`
+        // so any immediate multicast echo on the same or another NIC is ignored as self-traffic.
+        crate::common::lock_or_recover(&self.self_fullnames, "discovery.self_fullnames")
+            .insert(lower.clone());
+        crate::common::lock_or_recover(&ACTIVE_SELF_FULLNAMES, "discovery.active_self_fullnames")
+            .insert(lower);
+        match daemon.register(info) {
+            Ok(()) => {
+                self.registered_services.insert(local_ip, fullname.clone());
+                tracing::info!(
+                    "mDNS service registered on {local_ip}: {fullname} (name={:?}, port={})",
+                    advert.device_name,
+                    advert.port
+                );
+            }
+            Err(err) => {
+                tracing::warn!("mDNS register failed on {local_ip}: {err:#}");
+                self.needs_rebind = true;
+                let still_used = self
+                    .registered_services
+                    .values()
+                    .any(|f| f.eq_ignore_ascii_case(&fullname));
+                if !still_used {
+                    let lower_rm = fullname.to_lowercase();
+                    crate::common::lock_or_recover(
+                        &self.self_fullnames,
+                        "discovery.self_fullnames",
+                    )
+                    .remove(&lower_rm);
+                    crate::common::lock_or_recover(
+                        &ACTIVE_SELF_FULLNAMES,
+                        "discovery.active_self_fullnames",
+                    )
+                    .remove(&lower_rm);
+                }
+            }
+        }
+    }
+
+    fn unregister_all(&mut self) {
+        if self.registered_services.is_empty() {
+            let owned: Vec<String> = {
+                let mut g = crate::common::lock_or_recover(
+                    &self.self_fullnames,
+                    "discovery.self_fullnames",
+                );
+                std::mem::take(&mut *g).into_iter().collect()
+            };
+            if !owned.is_empty() {
+                let mut global = crate::common::lock_or_recover(
+                    &ACTIVE_SELF_FULLNAMES,
+                    "discovery.active_self_fullnames",
+                );
+                for name in owned {
+                    global.remove(&name);
+                }
+            }
+            return;
+        }
+        let entries: Vec<(Ipv4Addr, String)> = std::mem::take(&mut self.registered_services)
+            .into_iter()
+            .collect();
+        let mut waiters = Vec::with_capacity(entries.len());
+        for (ip, fullname) in entries {
+            if let Some((_, daemon)) = self.daemons.iter().find(|(d_ip, _)| *d_ip == ip) {
+                match daemon.unregister(&fullname) {
+                    Ok(rx) => {
+                        tracing::info!("mDNS Goodbye (TTL=0) queued on {ip}: {fullname}");
+                        waiters.push((ip, rx));
+                    }
+                    Err(err) => {
+                        tracing::debug!("mDNS unregister failed on {ip}: {err:#}");
+                    }
+                }
+            }
+        }
+        if !waiters.is_empty() {
+            let deadline = std::time::Instant::now() + MDNS_GOODBYE_WAIT;
+            for (ip, rx) in waiters {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    tracing::debug!("mDNS Goodbye wait budget elapsed before {ip} confirmed");
+                    break;
+                }
+                let _ = rx.recv_timeout(remaining);
+            }
+        }
+        let owned: Vec<String> = {
+            let mut g =
+                crate::common::lock_or_recover(&self.self_fullnames, "discovery.self_fullnames");
+            std::mem::take(&mut *g).into_iter().collect()
+        };
+        if !owned.is_empty() {
+            let mut global = crate::common::lock_or_recover(
+                &ACTIVE_SELF_FULLNAMES,
+                "discovery.active_self_fullnames",
+            );
+            for name in owned {
+                global.remove(&name);
+            }
+        }
+    }
+
+    /// Re-check usable IPv4 interfaces; rebuilds mDNS daemons only if the set changed,
+    /// a dead daemon needs rebinding, or `force` is true.
+    /// Returns `true` when interfaces changed or a rebuild happened.
     pub fn sync_interfaces(&mut self, force: bool) -> bool {
         let mut next_ips: Vec<Ipv4Addr> = interfaces()
             .unwrap_or_default()
@@ -637,19 +1240,23 @@ impl MdnsWatcher {
             .collect();
         next_ips.sort();
         next_ips.dedup();
-        if !force && next_ips == self.local_ips {
+        if !force && !self.needs_rebind && next_ips == self.local_ips {
             return false;
         }
         let changed = next_ips != self.local_ips;
         self.stop_all();
         self.local_ips = next_ips.clone();
+        self.needs_rebind = false;
         if changed {
+            crate::common::lock_or_recover(&self.limiter, "discovery.limiter").clear();
             tracing::info!("mDNS network interfaces updated: {next_ips:?}");
-            let _ = self.tx.try_send(MdnsEvent::NetworkChanged(next_ips.clone()));
+            self.net_seq = self.net_seq.wrapping_add(1).max(1);
+            self.net_tx.send_replace((self.net_seq, next_ips.clone()));
         }
         for ip in next_ips {
             if let Err(err) = self.spawn_for_ip(ip) {
                 tracing::warn!("mDNS watcher bind failed on {ip}: {err:#}");
+                self.needs_rebind = true;
             }
         }
         true
@@ -665,40 +1272,93 @@ impl MdnsWatcher {
         for task in self.forward_tasks.drain(..) {
             task.abort();
         }
-        // Re-issuing browse on the live ServiceDaemon sends immediate PTR queries on the wire.
-        let ips: Vec<Ipv4Addr> = self.daemons.iter().map(|(ip, _)| *ip).collect();
-        for (ip, daemon) in &self.daemons {
+        // Re-issuing browse on live ServiceDaemons sends immediate PTR queries on the wire;
+        // shut down and remove any dead daemon whose `browse()` fails so it gets rebuilt.
+        let old = std::mem::take(&mut self.daemons);
+        let mut alive = Vec::with_capacity(old.len());
+        let mut dead_any = false;
+        for (ip, daemon) in old {
             let _ = daemon.stop_browse(SERVICE);
-            if let Ok(receiver) = daemon.browse(SERVICE) {
-                let tx = self.tx.clone();
-                let local_ip = *ip;
-                self.forward_tasks.push(tokio::spawn(async move {
-                    while let Ok(ev) = receiver.recv_async().await {
-                        forward_event(ev, local_ip, &tx).await;
+            match daemon.browse(SERVICE) {
+                Ok(receiver) => {
+                    let tx = self.tx.clone();
+                    let limiter = self.limiter.clone();
+                    let self_fullnames = self.self_fullnames.clone();
+                    self.forward_tasks.push(tokio::spawn(async move {
+                        while let Ok(ev) = receiver.recv_async().await {
+                            forward_event(ev, ip, &tx, &limiter, &self_fullnames).await;
+                        }
+                    }));
+                    alive.push((ip, daemon));
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "mDNS refresh browse failed on {ip}: {err:#}; shutting down daemon"
+                    );
+                    if let Some(fullname) = self.registered_services.remove(&ip) {
+                        let _ = daemon.unregister(&fullname);
                     }
-                }));
+                    let _ = daemon.shutdown();
+                    dead_any = true;
+                }
             }
         }
+        self.daemons = alive;
+        if dead_any {
+            self.needs_rebind = true;
+        }
+        if self.needs_rebind {
+            let active: Vec<Ipv4Addr> = self.daemons.iter().map(|(ip, _)| *ip).collect();
+            let missing: Vec<Ipv4Addr> = self
+                .local_ips
+                .iter()
+                .copied()
+                .filter(|ip| !active.contains(ip))
+                .collect();
+            let mut still_missing = false;
+            for ip in missing {
+                if let Err(err) = self.spawn_for_ip(ip) {
+                    tracing::warn!("mDNS watcher rebind failed on {ip}: {err:#}");
+                    still_missing = true;
+                }
+            }
+            self.needs_rebind = still_missing;
+        }
+        let ips: Vec<Ipv4Addr> = self.daemons.iter().map(|(ip, _)| *ip).collect();
         tracing::debug!("mDNS active refresh sent on {ips:?}");
     }
 
     fn spawn_for_ip(&mut self, local_ip: Ipv4Addr) -> Result<()> {
         let daemon = ServiceDaemon::new().context("failed to start persistent mDNS daemon")?;
-        daemon
-            .disable_interface(IfKind::All)
-            .context("failed to disable default mDNS interfaces")?;
-        daemon
-            .enable_interface(IfKind::Addr(IpAddr::V4(local_ip)))
-            .with_context(|| format!("failed to enable mDNS interface local_ip={local_ip}"))?;
-        let receiver = daemon
-            .browse(SERVICE)
-            .context("failed to browse _lyra-mdns._udp.local.")?;
+        let receiver = (|| -> Result<_> {
+            daemon
+                .disable_interface(IfKind::All)
+                .context("failed to disable default mDNS interfaces")?;
+            daemon
+                .enable_interface(IfKind::Addr(IpAddr::V4(local_ip)))
+                .with_context(|| format!("failed to enable mDNS interface local_ip={local_ip}"))?;
+            daemon
+                .browse(SERVICE)
+                .context("failed to browse _lyra-mdns._udp.local.")
+        })();
+        let receiver = match receiver {
+            Ok(receiver) => receiver,
+            Err(err) => {
+                let _ = daemon.shutdown();
+                return Err(err);
+            }
+        };
         let tx = self.tx.clone();
+        let limiter = self.limiter.clone();
+        let self_fullnames = self.self_fullnames.clone();
         self.forward_tasks.push(tokio::spawn(async move {
             while let Ok(ev) = receiver.recv_async().await {
-                forward_event(ev, local_ip, &tx).await;
+                forward_event(ev, local_ip, &tx, &limiter, &self_fullnames).await;
             }
         }));
+        if let Some(adv) = self.advertisement.clone() {
+            self.register_on_daemon(local_ip, &daemon, &adv);
+        }
         self.daemons.push((local_ip, daemon));
         Ok(())
     }
@@ -707,6 +1367,7 @@ impl MdnsWatcher {
         for task in self.forward_tasks.drain(..) {
             task.abort();
         }
+        self.unregister_all();
         for (_, daemon) in self.daemons.drain(..) {
             let _ = daemon.stop_browse(SERVICE);
             let _ = daemon.shutdown();
@@ -716,7 +1377,7 @@ impl MdnsWatcher {
 
 impl Drop for MdnsWatcher {
     fn drop(&mut self) {
-        self.stop_all();
+        self.shutdown();
     }
 }
 
@@ -724,19 +1385,37 @@ async fn forward_event(
     ev: ServiceEvent,
     local_ip: Ipv4Addr,
     tx: &tokio::sync::mpsc::Sender<MdnsEvent>,
+    limiter: &std::sync::Arc<std::sync::Mutex<WatcherLimiter>>,
+    self_fullnames: &std::sync::Arc<std::sync::Mutex<BTreeSet<String>>>,
 ) {
+    let now = std::time::Instant::now();
     match ev {
         ServiceEvent::ServiceResolved(info) => {
-            if let Some(ep) = resolve_service_info(&info, local_ip) {
+            let lower_fullname = info.get_fullname().to_lowercase();
+            if crate::common::lock_or_recover(self_fullnames, "discovery.self_fullnames")
+                .contains(&lower_fullname)
+            {
+                return;
+            }
+            if let Some(ep) = resolve_service_info(&info, local_ip)
+                && crate::common::lock_or_recover(limiter, "discovery.limiter")
+                    .allow_upsert(&ep, now)
+            {
                 let _ = tx.send(MdnsEvent::Upsert(ep)).await;
             }
         }
         ServiceEvent::ServiceRemoved(_, fullname) => {
-            let _ = tx
-                .send(MdnsEvent::Removed {
-                    instance: fullname.to_lowercase(),
-                })
-                .await;
+            let instance = fullname.to_lowercase();
+            if crate::common::lock_or_recover(self_fullnames, "discovery.self_fullnames")
+                .contains(&instance)
+            {
+                return;
+            }
+            if crate::common::lock_or_recover(limiter, "discovery.limiter")
+                .allow_removed(&instance, now)
+            {
+                let _ = tx.send(MdnsEvent::Removed { instance }).await;
+            }
         }
         _ => {}
     }
@@ -1273,5 +1952,259 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gateway_in_list_matches_common_personal_hotspot_subnets() {
+        // (PC address on the hotspot interface, phone acting as gateway)
+        let hotspots = [
+            // Android personal hotspot.
+            (
+                Ipv4Addr::new(192, 168, 43, 100),
+                Ipv4Addr::new(192, 168, 43, 1),
+            ),
+            // Windows Internet Connection Sharing / mobile hotspot host.
+            (
+                Ipv4Addr::new(192, 168, 137, 100),
+                Ipv4Addr::new(192, 168, 137, 1),
+            ),
+            // iPhone personal hotspot (172.20.10.0/28, clients .2-.14).
+            (Ipv4Addr::new(172, 20, 10, 2), Ipv4Addr::new(172, 20, 10, 1)),
+            // Xiaomi hotspot / router-style 192.168.x.1 gateways.
+            (
+                Ipv4Addr::new(192, 168, 31, 100),
+                Ipv4Addr::new(192, 168, 31, 1),
+            ),
+            (
+                Ipv4Addr::new(192, 168, 123, 100),
+                Ipv4Addr::new(192, 168, 123, 1),
+            ),
+        ];
+        for (local_ip, gateway) in hotspots {
+            assert!(
+                is_gateway_in_list(local_ip, gateway, &[(local_ip, gateway)]),
+                "hotspot gateway {gateway} for local {local_ip} must match"
+            );
+            // A neighbouring hotspot client is not the gateway.
+            let mut client = gateway.octets();
+            client[3] = client[3].saturating_add(50);
+            assert!(!is_gateway_in_list(
+                local_ip,
+                Ipv4Addr::from(client),
+                &[(local_ip, gateway)]
+            ));
+        }
+    }
+
+    #[test]
+    fn gateway_in_list_requires_gateway_on_the_same_interface() {
+        // Ethernet + WLAN hotspot + VPN virtual adapter coexisting, each with
+        // its own default gateway record.
+        let eth_local = Ipv4Addr::new(192, 168, 1, 10);
+        let eth_gateway = Ipv4Addr::new(192, 168, 1, 1);
+        let wlan_local = Ipv4Addr::new(192, 168, 43, 100);
+        let wlan_gateway = Ipv4Addr::new(192, 168, 43, 1);
+        let vpn_local = Ipv4Addr::new(10, 8, 0, 2);
+        let vpn_gateway = Ipv4Addr::new(10, 8, 0, 1);
+        let gateways = [
+            (vpn_local, vpn_gateway),
+            (eth_local, eth_gateway),
+            (wlan_local, wlan_gateway),
+        ];
+
+        // Hit: peer is the gateway of the interface owning local_ip, even
+        // when it is not the first / lowest-metric record in the list.
+        assert!(is_gateway_in_list(wlan_local, wlan_gateway, &gateways));
+        assert!(is_gateway_in_list(eth_local, eth_gateway, &gateways));
+
+        // Miss: the same gateway IP belongs to a different interface, so a
+        // phone reachable via Ethernet is not that interface's gateway.
+        assert!(!is_gateway_in_list(eth_local, wlan_gateway, &gateways));
+        assert!(!is_gateway_in_list(wlan_local, vpn_gateway, &gateways));
+        assert!(!is_gateway_in_list(vpn_local, eth_gateway, &gateways));
+
+        // Miss: peer is an ordinary LAN client, not any recorded gateway.
+        assert!(!is_gateway_in_list(
+            eth_local,
+            Ipv4Addr::new(192, 168, 1, 50),
+            &gateways
+        ));
+        assert!(!is_gateway_in_list(
+            wlan_local,
+            Ipv4Addr::new(192, 168, 43, 2),
+            &gateways
+        ));
+
+        // Miss: no gateway records at all (e.g. route table unreadable).
+        assert!(!is_gateway_in_list(wlan_local, wlan_gateway, &[]));
+    }
+
+    #[test]
+    fn gateway_in_list_rejects_self_and_unusable_addresses() {
+        let local_ip = Ipv4Addr::new(192, 168, 43, 100);
+        let gateway = Ipv4Addr::new(192, 168, 43, 1);
+        // Peer == local address never counts, even if listed as a gateway.
+        assert!(!is_gateway_in_list(
+            local_ip,
+            local_ip,
+            &[(local_ip, local_ip)]
+        ));
+        // Loopback / unspecified peers never count.
+        assert!(!is_gateway_in_list(
+            local_ip,
+            Ipv4Addr::LOCALHOST,
+            &[(local_ip, Ipv4Addr::LOCALHOST)]
+        ));
+        assert!(!is_gateway_in_list(
+            local_ip,
+            Ipv4Addr::UNSPECIFIED,
+            &[(local_ip, Ipv4Addr::UNSPECIFIED)]
+        ));
+        // The temporary Wi-Fi Direct subnet (192.168.49.0/24) is excluded.
+        let p2p_local = Ipv4Addr::new(192, 168, 49, 2);
+        let p2p_gateway = Ipv4Addr::new(192, 168, 49, 1);
+        assert!(!is_gateway_in_list(
+            p2p_local,
+            p2p_gateway,
+            &[(p2p_local, p2p_gateway)]
+        ));
+        // Sanity: the ordinary hotspot pair still matches.
+        assert!(is_gateway_in_list(
+            local_ip,
+            gateway,
+            &[(local_ip, gateway)]
+        ));
+    }
+
+    #[test]
+    fn discovered_peer_ip_rejects_public_and_allows_rfc1918_and_fake_ip() {
+        assert!(is_allowed_discovered_peer_ipv4(Ipv4Addr::new(
+            192, 168, 1, 5
+        )));
+        assert!(is_allowed_discovered_peer_ipv4(Ipv4Addr::new(10, 0, 0, 5)));
+        assert!(is_allowed_discovered_peer_ipv4(Ipv4Addr::new(
+            172, 16, 5, 1
+        )));
+        assert!(is_allowed_discovered_peer_ipv4(Ipv4Addr::new(
+            198, 18, 0, 4
+        )));
+        assert!(!is_allowed_discovered_peer_ipv4(Ipv4Addr::new(
+            192, 168, 49, 1
+        )));
+        assert!(!is_allowed_discovered_peer_ipv4(Ipv4Addr::new(8, 8, 8, 8)));
+        assert!(!is_allowed_discovered_peer_ipv4(Ipv4Addr::new(1, 1, 1, 1)));
+        assert!(!is_allowed_discovered_peer_ipv4(Ipv4Addr::LOCALHOST));
+    }
+
+    #[test]
+    fn watcher_limiter_dedups_and_caps_instances_and_rate() {
+        let mut limiter = WatcherLimiter::new();
+        let now = std::time::Instant::now();
+        let ep0 = DeviceEndpoint::new(
+            Ipv4Addr::new(192, 168, 1, 2),
+            Ipv4Addr::new(192, 168, 1, 10),
+            34886,
+        );
+        let mut first = ep0.clone();
+        first.instance = "dev-0".into();
+        assert!(limiter.allow_upsert(&first, now));
+        // Duplicate upsert within dedup window is suppressed.
+        assert!(!limiter.allow_upsert(&first, now + Duration::from_millis(50)));
+        // After dedup window it passes.
+        assert!(limiter.allow_upsert(&first, now + Duration::from_millis(300)));
+
+        // Fill up to MAX_DISCOVERED_DEVICES across multiple seconds, then ensure new instance is rejected.
+        for i in 1..MAX_DISCOVERED_DEVICES {
+            let mut ep = ep0.clone();
+            ep.instance = format!("dev-{i}");
+            let t = now + Duration::from_secs(2 + (i as u64 / 32));
+            assert!(limiter.allow_upsert(&ep, t));
+        }
+        let mut overflow = ep0;
+        overflow.instance = "dev-overflow".into();
+        assert!(!limiter.allow_upsert(&overflow, now + Duration::from_secs(20)));
+    }
+
+    #[test]
+    fn encode_and_parse_app_data_round_trip_with_utf8_truncation() {
+        let encoded = encode_app_data("我的电脑\n\tPC", DEFAULT_ADVERTISE_PORT, 1);
+        let parsed = parse_app_data(encoded.as_bytes()).unwrap();
+        assert_eq!(parsed.name, "我的电脑PC");
+        assert_eq!(parsed.port, DEFAULT_ADVERTISE_PORT);
+        assert_eq!(parsed.device_type, 1);
+
+        // Long UTF-8 string must truncate cleanly on a char boundary <= 64 bytes.
+        let long_name = "小米".repeat(30);
+        let encoded_long = encode_app_data(&long_name, 34886, 1);
+        let parsed_long = parse_app_data(encoded_long.as_bytes()).unwrap();
+        assert!(parsed_long.name.len() <= MAX_APP_DATA_NAME_BYTES);
+        assert_eq!(parsed_long.port, 34886);
+    }
+
+    #[test]
+    fn sanitize_mdns_instance_id_produces_valid_dns_label() {
+        assert_eq!(
+            sanitize_mdns_instance_id("MIHC_Alice.PC!! 2026--"),
+            "mihc-alice-pc-2026"
+        );
+        assert_eq!(sanitize_mdns_instance_id("...   "), "mi-hyperconnect");
+        let very_long = "A".repeat(120);
+        assert_eq!(
+            sanitize_mdns_instance_id(&very_long).len(),
+            MAX_MDNS_INSTANCE_LEN
+        );
+    }
+
+    #[test]
+    fn build_service_info_rejects_zero_port_and_embeds_app_data() {
+        let ip = Ipv4Addr::new(192, 168, 1, 20);
+        let zero = MdnsAdvertisement {
+            instance_id: "mihc-test".into(),
+            device_name: "TestPC".into(),
+            device_type: 1,
+            port: 0,
+        };
+        assert!(build_service_info(&zero, ip).is_err());
+
+        let valid = MdnsAdvertisement {
+            instance_id: "mihc-Test_1".into(),
+            device_name: "我的电脑".into(),
+            device_type: 1,
+            port: DEFAULT_ADVERTISE_PORT,
+        };
+        let info = build_service_info(&valid, ip).unwrap();
+        assert_eq!(info.get_fullname(), "mihc-test-1._lyra-mdns._udp.local.");
+        assert_eq!(info.get_port(), DEFAULT_ADVERTISE_PORT);
+        let app_data = info
+            .get_properties()
+            .get_property_val_str("AppData")
+            .expect("AppData TXT property missing");
+        let parsed = parse_app_data(app_data.as_bytes()).unwrap();
+        assert_eq!(parsed.name, "我的电脑");
+        assert_eq!(parsed.port, DEFAULT_ADVERTISE_PORT);
+        assert_eq!(parsed.device_type, 1);
+    }
+
+    #[test]
+    fn resolve_service_info_skips_active_self_instance_across_dual_nics() {
+        let nic_a = Ipv4Addr::new(192, 168, 5, 7);
+        let nic_b = Ipv4Addr::new(192, 168, 5, 35);
+        let advert = MdnsAdvertisement {
+            instance_id: "mihc-self-dualnic".into(),
+            device_name: "MyPC".into(),
+            device_type: 1,
+            port: DEFAULT_ADVERTISE_PORT,
+        };
+        let info = build_service_info(&advert, nic_b).unwrap();
+        let lower = info.get_fullname().to_lowercase();
+        // Before registering as active self, another NIC sees it.
+        assert!(resolve_service_info(&info, nic_a).is_some());
+        crate::common::lock_or_recover(&ACTIVE_SELF_FULLNAMES, "discovery.active_self_fullnames")
+            .insert(lower.clone());
+        // Once registered as active self, even a different NIC must ignore it (D-01).
+        let rejected = resolve_service_info(&info, nic_a);
+        crate::common::lock_or_recover(&ACTIVE_SELF_FULLNAMES, "discovery.active_self_fullnames")
+            .remove(&lower);
+        assert!(rejected.is_none());
     }
 }

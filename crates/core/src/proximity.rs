@@ -62,7 +62,8 @@ mod tests {
         let cap = WifiCapabilities::gc_capable();
         assert!(cap.supports_gc());
         let raw = cap.physical_proto();
-        let decoded = crate::protocol::wire::lyra::WifiCapabilities::decode(raw.as_slice()).unwrap();
+        let decoded =
+            crate::protocol::wire::lyra::WifiCapabilities::decode(raw.as_slice()).unwrap();
         assert_eq!(decoded.flags, Some(0x0060_1840));
     }
 }

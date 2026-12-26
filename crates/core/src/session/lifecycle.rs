@@ -118,10 +118,12 @@ impl Lifecycle {
         })
     }
     pub fn state(&self) -> SessionState {
-        self.inner.lock().unwrap().state.clone()
+        crate::common::lock_or_recover(&self.inner, "session.lifecycle")
+            .state
+            .clone()
     }
     pub fn link_kind(&self) -> Option<LinkKind> {
-        self.inner.lock().unwrap().link_kind
+        crate::common::lock_or_recover(&self.inner, "session.lifecycle").link_kind
     }
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
@@ -132,7 +134,7 @@ impl Lifecycle {
         self.generation.fetch_add(1, Ordering::AcqRel) + 1
     }
     pub fn transition(&self, next: SessionState) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = crate::common::lock_or_recover(&self.inner, "session.lifecycle");
         if guard.state == next {
             return;
         }
@@ -143,6 +145,14 @@ impl Lifecycle {
                 guard.state.describe(),
                 next.describe()
             );
+            // `Closing` and `Closed` are monotonic terminal states: never let
+            // a late upgrade/secondary error flip them back to `Active` (M-05).
+            if matches!(
+                guard.state,
+                SessionState::Closing { .. } | SessionState::Closed
+            ) {
+                return;
+            }
         }
         tracing::info!(
             target: "session",

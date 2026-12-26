@@ -55,6 +55,9 @@ pub struct ConnectOptions {
     pub wifi_capabilities: Option<WifiCapabilities>,
     /// Local P2P device MAC advertised in inbound GC-only `SERVER_QUERY` replies.
     pub p2p_device_address: Option<String>,
+    /// Allow upgrading an active LAN file transfer to Wi-Fi Direct / P2P SoftAP.
+    /// Defaults to `false` so LAN/personal-hotspot links remain primary unless opted in.
+    pub prefer_p2p_upgrade: bool,
     pub publish_mishare: bool,
     /// Publish the notification service used by the phone's device-info filter.
     pub publish_notifications: bool,
@@ -75,6 +78,7 @@ impl Default for ConnectOptions {
             },
             wifi_capabilities: None,
             p2p_device_address: None,
+            prefer_p2p_upgrade: false,
             publish_mishare: true,
             publish_notifications: true,
             build_region: None,
@@ -133,8 +137,10 @@ struct SessionInner {
     endpoint: DeviceEndpoint,
     route: Mutex<(Ipv4Addr, Ipv4Addr)>,
     p2p_link: Mutex<Option<DirectGroup>>,
+    prefer_p2p_upgrade: AtomicBool,
     lifecycle: Arc<Lifecycle>,
     close: tokio::sync::Mutex<()>,
+    actor_abort: Mutex<Option<tokio::task::AbortHandle>>,
     options: ConnectOptions,
     commands: mpsc::Sender<Command>,
     events: broadcast::Sender<SessionEvent>,
@@ -143,7 +149,9 @@ struct SessionInner {
     peer_lan_port: Mutex<Option<u16>>,
     peer_services: Mutex<BTreeMap<String, Vec<u8>>>,
     region: Mutex<String>,
+    #[allow(dead_code)]
     cast: Arc<CastPool>,
+    #[allow(dead_code)]
     extensions: Mutex<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
 }
 
@@ -154,6 +162,7 @@ pub struct Channel {
 }
 #[derive(Default)]
 struct CastPool {
+    #[allow(dead_code)]
     current: tokio::sync::Mutex<Option<Arc<CastShared>>>,
 }
 struct CastShared {
@@ -169,15 +178,32 @@ struct CastLease {
 
 struct ChannelInner {
     id: u32,
+    generation: u64,
     service: String,
     link_kind: LinkKind,
     local_ip: Ipv4Addr,
     peer_ip: Ipv4Addr,
     commands: mpsc::Sender<MediaCommand>,
+    key_tx: tokio::sync::watch::Sender<Option<zeroize::Zeroizing<Vec<u8>>>>,
+    stop_tx: tokio::sync::watch::Sender<bool>,
     control: mpsc::Sender<Command>,
     events: broadcast::Sender<ChannelEvent>,
     initial: Mutex<Option<broadcast::Receiver<ChannelEvent>>>,
     closed: AtomicBool,
+    pending_bytes: Arc<AtomicUsize>,
+    last_activity: Mutex<std::time::Instant>,
+}
+
+struct PendingBytesGuard {
+    counter: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl Drop for PendingBytesGuard {
+    fn drop(&mut self) {
+        self.counter
+            .fetch_sub(self.bytes, std::sync::atomic::Ordering::AcqRel);
+    }
 }
 
 pub(crate) struct UpgradePhysicalParams {
@@ -192,18 +218,22 @@ pub(crate) struct UpgradePhysicalParams {
 }
 
 enum Command {
+    #[allow(dead_code)]
     BeginLinkUpgrade {
         query: Vec<u8>,
         timeout: Duration,
         reply: oneshot::Sender<Result<u32>>,
     },
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     CancelLinkUpgrade {
         full: u32,
         reply: oneshot::Sender<Result<()>>,
     },
+    #[allow(dead_code)]
     CancelActiveLinkUpgrade {
         reply: oneshot::Sender<Result<()>>,
     },
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     UpgradePhysical {
         params: UpgradePhysicalParams,
         reply: oneshot::Sender<Result<()>>,
@@ -241,12 +271,20 @@ enum Command {
     Close(oneshot::Sender<Result<()>>),
 }
 enum MediaCommand {
-    Send(Vec<u8>, oneshot::Sender<Result<()>>),
+    Send(Vec<u8>, PendingBytesGuard, oneshot::Sender<Result<()>>),
     Stop,
 }
 enum MediaEvent {
-    Ready { full: u32, channel: Channel },
-    Failed { full: u32, reason: String },
+    Ready {
+        full: u32,
+        generation: u64,
+        channel: Channel,
+    },
+    Failed {
+        full: u32,
+        generation: u64,
+        reason: String,
+    },
 }
 
 fn random_id() -> u32 {

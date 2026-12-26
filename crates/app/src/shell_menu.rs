@@ -1,17 +1,129 @@
 //! Windows Explorer integration:
 //! - Second-layer classic context menu ("显示更多选项" -> "用小米互联发送")
 //! - First-layer "发送到" (`SendTo\小米互联发送.lnk`)
+//!
 //! Uses pure Win32 Registry API (`advapi32`) so `*` in `HKCU\Software\Classes\*\shell`
 //! is never misinterpreted as a shell wildcard.
+
+#[cfg(any(target_os = "windows", test))]
+const MAX_LNK_SCAN_BYTES: usize = 64 * 1024;
+
+#[cfg(any(target_os = "windows", test))]
+fn u16_ascii_lower(u: u16) -> u16 {
+    if (u16::from(b'A')..=u16::from(b'Z')).contains(&u) {
+        u + 32
+    } else {
+        u
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn is_ascii_path_boundary(b: u8) -> bool {
+    b == 0 || b.is_ascii_whitespace() || b == b'"'
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn is_utf16_path_boundary(u: u16) -> bool {
+    if u <= 0x7f {
+        is_ascii_path_boundary(u as u8)
+    } else {
+        char::from_u32(u32::from(u)).is_some_and(char::is_whitespace)
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn contains_subslice_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    let max_start = haystack.len() - needle.len();
+    for start in 0..=max_start {
+        let end = start + needle.len();
+        let start_ok = start == 0 || is_ascii_path_boundary(haystack[start - 1]);
+        let end_ok = end == haystack.len() || is_ascii_path_boundary(haystack[end]);
+        if start_ok && end_ok && haystack[start..end].eq_ignore_ascii_case(needle) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn contains_utf16le_ci(haystack: &[u8], needle_utf16: &[u16]) -> bool {
+    let needle_bytes = needle_utf16.len().saturating_mul(2);
+    if needle_utf16.is_empty() || haystack.len() < needle_bytes {
+        return false;
+    }
+    for offset in [0usize, 1usize] {
+        if haystack.len() < offset + needle_bytes {
+            continue;
+        }
+        let aligned = &haystack[offset..];
+        let units = aligned.len() / 2;
+        if units < needle_utf16.len() {
+            continue;
+        }
+        let max_start = units - needle_utf16.len();
+        for start in 0..=max_start {
+            let start_ok = if start == 0 {
+                offset == 0 || (offset == 1 && is_ascii_path_boundary(haystack[0]))
+            } else {
+                let sp = (start - 1) * 2;
+                let prev_u16 = u16::from_le_bytes([aligned[sp], aligned[sp + 1]]);
+                is_utf16_path_boundary(prev_u16)
+            };
+            if !start_ok {
+                continue;
+            }
+            let base = start * 2;
+            let matched = needle_utf16.iter().enumerate().all(|(idx, &want)| {
+                let p = base + idx * 2;
+                let got = u16::from_le_bytes([aligned[p], aligned[p + 1]]);
+                u16_ascii_lower(got) == u16_ascii_lower(want)
+            });
+            if matched {
+                let end_idx = start + needle_utf16.len();
+                let end_ok = if end_idx == units {
+                    end_idx * 2 == aligned.len()
+                } else {
+                    let ep = end_idx * 2;
+                    let next_u16 = u16::from_le_bytes([aligned[ep], aligned[ep + 1]]);
+                    is_utf16_path_boundary(next_u16)
+                };
+                if end_ok {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Checks whether the first 64 KiB of a `.lnk` buffer contains `exe_str`
+/// as ASCII or UTF-16LE (case-insensitively on ASCII letters).
+#[cfg(any(target_os = "windows", test))]
+fn bytes_contain_exe_path(bytes: &[u8], exe_str: &str) -> bool {
+    if exe_str.is_empty() {
+        return false;
+    }
+    let data = &bytes[..bytes.len().min(MAX_LNK_SCAN_BYTES)];
+    if exe_str.is_ascii() && contains_subslice_ascii_ci(data, exe_str.as_bytes()) {
+        return true;
+    }
+    let needle_utf16: Vec<u16> = exe_str.encode_utf16().collect();
+    contains_utf16le_ci(data, &needle_utf16)
+}
 
 #[cfg(target_os = "windows")]
 mod imp {
     use anyhow::Result;
     use std::{
         ffi::OsStr,
+        io::Read,
         os::windows::{ffi::OsStrExt, process::CommandExt},
-        path::PathBuf,
-        process::Command,
+        path::{Path, PathBuf},
+        process::{Command, Stdio},
+        time::{Duration, Instant},
     };
 
     const HKEY_CURRENT_USER: isize = -2147483647; // 0x80000001
@@ -67,12 +179,16 @@ mod imp {
     }
 
     fn to_wide(s: &str) -> Vec<u16> {
-        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
     }
 
     fn set_sz(subkey: &str, name: Option<&str>, val: &str) -> Result<()> {
         let sk_w = to_wide(subkey);
         let mut hkey: isize = 0;
+        // SAFETY: `sk_w` is NUL-terminated UTF-16 and `hkey` points to writable stack storage.
         let rc = unsafe {
             RegCreateKeyExW(
                 HKEY_CURRENT_USER,
@@ -91,6 +207,7 @@ mod imp {
         }
         let name_w = name.map(to_wide);
         let val_w = to_wide(val);
+        // SAFETY: `hkey` is open; `name_w` (if any) and `val_w` are NUL-terminated UTF-16 buffers.
         let rc2 = unsafe {
             RegSetValueExW(
                 hkey,
@@ -101,6 +218,7 @@ mod imp {
                 (val_w.len() * 2) as u32,
             )
         };
+        // SAFETY: `hkey` was created/opened above and is closed once.
         unsafe {
             let _ = RegCloseKey(hkey);
         }
@@ -113,6 +231,7 @@ mod imp {
     fn read_default_sz(subkey: &str) -> Option<String> {
         let sk_w = to_wide(subkey);
         let mut hkey: isize = 0;
+        // SAFETY: `sk_w` is NUL-terminated UTF-16 and `hkey` is writable stack storage.
         if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sk_w.as_ptr(), 0, KEY_READ, &mut hkey) }
             != ERROR_SUCCESS
         {
@@ -120,6 +239,7 @@ mod imp {
         }
         let mut len: u32 = 0;
         let mut kind: u32 = 0;
+        // SAFETY: Null data buffer queries required byte length without writing.
         let q1 = unsafe {
             RegQueryValueExW(
                 hkey,
@@ -130,13 +250,15 @@ mod imp {
                 &mut len,
             )
         };
-        if q1 != ERROR_SUCCESS || kind != REG_SZ || len < 2 || len > 8192 {
+        if q1 != ERROR_SUCCESS || kind != REG_SZ || !(2..=8192).contains(&len) {
+            // SAFETY: `hkey` was opened by `RegOpenKeyExW` above.
             unsafe {
                 let _ = RegCloseKey(hkey);
             }
             return None;
         }
         let mut buf = vec![0u16; (len as usize).div_ceil(2)];
+        // SAFETY: `buf` holds at least `len` writable bytes matching `len` passed to Win32.
         let q2 = unsafe {
             RegQueryValueExW(
                 hkey,
@@ -147,6 +269,7 @@ mod imp {
                 &mut len,
             )
         };
+        // SAFETY: `hkey` was opened by `RegOpenKeyExW` above and is closed once.
         unsafe {
             let _ = RegCloseKey(hkey);
         }
@@ -169,14 +292,55 @@ mod imp {
     }
 
     fn ps_quote(s: &str) -> String {
-        s.replace('\'', "''")
+        let mut out = String::with_capacity(s.len());
+        for ch in s.chars() {
+            match ch {
+                '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => {
+                    out.push(ch);
+                    out.push(ch);
+                }
+                c => out.push(c),
+            }
+        }
+        out
     }
 
-    fn create_sendto_shortcut(exe: &str, lnk: &std::path::Path) -> Result<()> {
-        if let Some(parent) = lnk.parent() {
-            let _ = std::fs::create_dir_all(parent);
+    fn system_powershell_exe() -> PathBuf {
+        let root = std::env::var_os("SystemRoot")
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
+        PathBuf::from(root)
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe")
+    }
+
+    fn lnk_points_to_exe(lnk: &Path, exe_str: &str) -> bool {
+        let Ok(file) = std::fs::File::open(lnk) else {
+            return false;
+        };
+        let mut buf = Vec::new();
+        if file
+            .take(super::MAX_LNK_SCAN_BYTES as u64)
+            .read_to_end(&mut buf)
+            .is_err()
+        {
+            return false;
         }
-        let work_dir = std::path::Path::new(exe)
+        super::bytes_contain_exe_path(&buf, exe_str)
+    }
+
+    fn create_sendto_shortcut(exe: &str, lnk: &Path) -> Result<()> {
+        const TIMEOUT: Duration = Duration::from_secs(10);
+        if let Some(parent) = lnk.parent() {
+            mi_core::warn_on_err!(
+                std::fs::create_dir_all(parent),
+                "failed to create SendTo directory {}",
+                parent.display()
+            );
+        }
+        let work_dir = Path::new(exe)
             .parent()
             .map(|p| p.display().to_string())
             .unwrap_or_default();
@@ -187,7 +351,7 @@ mod imp {
             exe = ps_quote(exe),
             wd = ps_quote(&work_dir),
         );
-        let status = Command::new("powershell")
+        let mut child = Command::new(system_powershell_exe())
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -196,8 +360,30 @@ mod imp {
                 "-Command",
                 &script,
             ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
-            .status()?;
+            .spawn()?;
+        let deadline = Instant::now() + TIMEOUT;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        anyhow::bail!("powershell shortcut creation timed out after 10s");
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(err.into());
+                }
+            }
+        };
         if !status.success() {
             anyhow::bail!("failed to create SendTo shortcut: {status}");
         }
@@ -222,6 +408,7 @@ mod imp {
         } else {
             for base in [STAR_SUBKEY, DIR_SUBKEY] {
                 let w = to_wide(base);
+                // SAFETY: `w` is a NUL-terminated UTF-16 subkey path under `HKEY_CURRENT_USER`.
                 unsafe {
                     let _ = RegDeleteTreeW(HKEY_CURRENT_USER, w.as_ptr());
                 }
@@ -250,7 +437,7 @@ mod imp {
             .is_some_and(|v| v.eq_ignore_ascii_case(&expected_cmd));
         let dir_ok = read_default_sz(&format!(r"{DIR_SUBKEY}\command"))
             .is_some_and(|v| v.eq_ignore_ascii_case(&expected_cmd));
-        let lnk_ok = sendto_lnk_path().is_some_and(|p| p.exists());
+        let lnk_ok = sendto_lnk_path().is_some_and(|p| lnk_points_to_exe(&p, &exe_str));
         if !star_ok || !dir_ok || !lnk_ok {
             if let Err(e) = set_enabled(true) {
                 tracing::warn!("register Explorer shell menu failed: {e:#}");
@@ -275,9 +462,120 @@ mod imp {
         Ok(())
     }
     pub fn ensure_registered(_enabled: bool) {}
-    pub fn registration_status() -> (bool, bool) {
-        (false, false)
-    }
 }
 
-pub use imp::{ensure_registered, registration_status, set_enabled};
+#[cfg(target_os = "windows")]
+pub use imp::registration_status;
+pub use imp::{ensure_registered, set_enabled};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn to_utf16le_bytes(s: &str) -> Vec<u8> {
+        s.encode_utf16().flat_map(u16::to_le_bytes).collect()
+    }
+
+    #[test]
+    fn bytes_contain_exe_path_matches_ascii_case_insensitively() {
+        let exe = r"C:\Apps\MiHyperConnect\mi-hyperconnect.exe";
+        let mut buf = vec![0u8; 32];
+        buf.extend_from_slice(br"c:\apps\mihyperconnect\MI-HYPERCONNECT.EXE");
+        buf.push(0);
+        assert!(bytes_contain_exe_path(&buf, exe));
+    }
+
+    #[test]
+    fn bytes_contain_exe_path_matches_utf16le_even_and_odd_alignment() {
+        let exe = r"C:\Users\张三\App\mi-hyperconnect.exe";
+        let upper_ascii = r"c:\users\张三\app\MI-HYPERCONNECT.EXE";
+        let mut even = vec![0u8; 16];
+        even.extend_from_slice(&to_utf16le_bytes(upper_ascii));
+        assert!(bytes_contain_exe_path(&even, exe));
+
+        let mut odd = vec![0u8; 17];
+        odd.extend_from_slice(&to_utf16le_bytes(upper_ascii));
+        assert!(bytes_contain_exe_path(&odd, exe));
+    }
+
+    #[test]
+    fn bytes_contain_exe_path_rejects_non_match_empty_and_past_cap() {
+        let exe = r"C:\Apps\v2.2.3\mi-hyperconnect.exe";
+        let old = to_utf16le_bytes(r"C:\Apps\v2.2.2\mi-hyperconnect.exe");
+        assert!(!bytes_contain_exe_path(&old, exe));
+        assert!(!bytes_contain_exe_path(&old, ""));
+
+        let mut beyond_cap = vec![0u8; MAX_LNK_SCAN_BYTES];
+        beyond_cap.extend_from_slice(exe.as_bytes());
+        assert!(!bytes_contain_exe_path(&beyond_cap, exe));
+    }
+
+    #[test]
+    fn bytes_contain_exe_path_rejects_prefix_spoofs_and_requires_boundary() {
+        let exe = r"C:\Apps\v2.2.3\mi-hyperconnect.exe";
+        for spoof in [
+            r"C:\Apps\v2.2.3\mi-hyperconnect.exe.bak",
+            r"C:\Apps\v2.2.3\mi-hyperconnect.exe2",
+            r"C:\Apps\v2.2.3\mi-hyperconnect.exe,evil.exe",
+        ] {
+            assert!(
+                !bytes_contain_exe_path(spoof.as_bytes(), exe),
+                "ASCII spoof should fail: {spoof}"
+            );
+            assert!(
+                !bytes_contain_exe_path(&to_utf16le_bytes(spoof), exe),
+                "UTF-16LE spoof should fail: {spoof}"
+            );
+        }
+        let mut trailing_dot = to_utf16le_bytes(exe);
+        trailing_dot.push(b'.');
+        assert!(!bytes_contain_exe_path(&trailing_dot, exe));
+
+        for valid in [
+            exe.to_string(),
+            format!("{exe}\0rest"),
+            format!("{exe} --send-ui"),
+            format!("\"{exe}\" --send-ui"),
+        ] {
+            assert!(
+                bytes_contain_exe_path(valid.as_bytes(), exe),
+                "ASCII valid boundary should match: {valid:?}"
+            );
+            assert!(
+                bytes_contain_exe_path(&to_utf16le_bytes(&valid), exe),
+                "UTF-16LE valid boundary should match: {valid:?}"
+            );
+        }
+
+        // Later valid occurrence still matches after an earlier prefix spoof.
+        let combined = format!("{exe}.bak\0{exe}\0");
+        assert!(bytes_contain_exe_path(combined.as_bytes(), exe));
+        assert!(bytes_contain_exe_path(&to_utf16le_bytes(&combined), exe));
+    }
+
+    #[test]
+    fn bytes_contain_exe_path_rejects_start_boundary_spoofs() {
+        let exe = r"C:\Apps\v2.2.3\mi-hyperconnect.exe";
+        for spoof in [
+            format!(r"\\server\{exe}"),
+            format!(r"evil{exe}"),
+            format!(r"X:\fake\{exe}"),
+        ] {
+            assert!(
+                !bytes_contain_exe_path(spoof.as_bytes(), exe),
+                "ASCII start spoof should fail: {spoof}"
+            );
+            assert!(
+                !bytes_contain_exe_path(&to_utf16le_bytes(&spoof), exe),
+                "UTF-16LE start spoof should fail: {spoof}"
+            );
+        }
+        let mut odd_spoof = vec![b'x'];
+        odd_spoof.extend_from_slice(&to_utf16le_bytes(exe));
+        assert!(!bytes_contain_exe_path(&odd_spoof, exe));
+
+        let mut odd_valid = vec![0u8];
+        odd_valid.extend_from_slice(&to_utf16le_bytes(exe));
+        assert!(bytes_contain_exe_path(&odd_valid, exe));
+    }
+}

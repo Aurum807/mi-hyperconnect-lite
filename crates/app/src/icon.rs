@@ -31,7 +31,8 @@ pub fn build_brand_rgba(size: u32) -> (Vec<u8>, u32, u32) {
             // Rounded rect centered at (64, 64), width/height 116, rx 30
             let qx = (px - 64.0).abs() - (half - r);
             let qy = (py - 64.0).abs() - (half - r);
-            let sdf_bg = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r;
+            let sdf_bg =
+                (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r;
             let bg_alpha = (0.8 - sdf_bg / scale).clamp(0.0, 1.0);
             if bg_alpha <= 0.0 {
                 continue;

@@ -3,10 +3,7 @@ use crate::protocol::messages::auth::{AuthFrame, Credential, EncryptionSuite, ma
 use crate::{
     Result,
     common::{aes_decrypt, aes_encrypt},
-    identity::{
-        Account,
-        account::extract_verifying_key,
-    },
+    identity::{Account, account::extract_verifying_key},
 };
 use anyhow::{Context, ensure};
 use der::Encode;
@@ -15,13 +12,14 @@ use p256::{
     PublicKey,
     ecdh::EphemeralSecret,
     ecdsa::{DerSignature, VerifyingKey},
-    elliptic_curve::sec1::ToEncodedPoint,
+    elliptic_curve::{Generate, sec1::ToSec1Point},
 };
 use prost::Message as _;
 use rand::RngCore;
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use x509_cert::{Certificate, der::Decode};
+use zeroize::Zeroizing;
 
 const PAIR_SALT: &str = "329bfc53393655d75ab08398ca9191effaa337f2e0beb573b1f9a3d015576480";
 const AUTH_SALT: &str = "5ed5a3f836f6b54f7b1efad02714d5177b8a1f0f19e369cc0be8d98ba6297317";
@@ -46,10 +44,10 @@ pub struct Auth {
     nonce: Vec<u8>,
     peer_point: Vec<u8>,
     peer_nonce: Vec<u8>,
-    shared: Vec<u8>,
-    pending: Vec<u8>,
-    private_data: Option<Vec<u8>>,
-    pub key: Option<Vec<u8>>,
+    shared: Zeroizing<Vec<u8>>,
+    pending: Zeroizing<Vec<u8>>,
+    private_data: Option<Zeroizing<Vec<u8>>>,
+    pub key: Option<Zeroizing<Vec<u8>>>,
     pub peer_key: Option<VerifyingKey>,
     pub peer_short_id: String,
     expected_short: Option<String>,
@@ -63,9 +61,9 @@ impl Auth {
         peer_type: u32,
         expected_short: Option<String>,
     ) -> Result<Self> {
-        let ephemeral = EphemeralSecret::random(&mut rand::rngs::OsRng);
+        let ephemeral = EphemeralSecret::generate();
         let point = PublicKey::from(&ephemeral)
-            .to_encoded_point(false)
+            .to_sec1_point(false)
             .as_bytes()
             .to_vec();
         let mut nonce = vec![0; 32];
@@ -79,8 +77,8 @@ impl Auth {
             nonce,
             peer_point: Vec::new(),
             peer_nonce: Vec::new(),
-            shared: Vec::new(),
-            pending: Vec::new(),
+            shared: Zeroizing::new(Vec::new()),
+            pending: Zeroizing::new(Vec::new()),
             private_data: None,
             key: None,
             peer_key: None,
@@ -88,6 +86,15 @@ impl Auth {
             expected_short,
             peer_type,
         })
+    }
+
+    pub fn client_with_expected(
+        account: &Account,
+        peer_type: u32,
+        expected_short: Option<String>,
+    ) -> Result<Self> {
+        let expected = expected_short.filter(|s| !s.is_empty());
+        Self::new(account, Mode::PairClient, peer_type, expected)
     }
 
     pub fn client(account: &Account, peer_type: u32) -> Result<Self> {
@@ -124,7 +131,9 @@ impl Auth {
     }
 
     pub fn take_private_data(&mut self) -> Option<Vec<u8>> {
-        self.private_data.take()
+        self.private_data
+            .take()
+            .map(|mut v| std::mem::take(&mut *v))
     }
 
     pub fn encrypt(&self, data: &[u8]) -> Result<Vec<u8>> {
@@ -177,7 +186,7 @@ impl Auth {
             .ephemeral
             .take()
             .context("ECDH ephemeral key already consumed")?;
-        self.shared = ephemeral.diffie_hellman(&peer).raw_secret_bytes().to_vec();
+        self.shared = Zeroizing::new(ephemeral.diffie_hellman(&peer).raw_secret_bytes().to_vec());
         Ok(())
     }
 
@@ -261,11 +270,11 @@ impl Auth {
                 self.exchange(suite, PAIR_CAPABILITY, PAIR_CIPHER)?;
                 let credential = aes_decrypt(&self.shared, &encrypted_credential)?;
                 self.verify_credential(&credential)?;
-                self.pending = derive(
+                self.pending = Zeroizing::new(derive(
                     &self.shared,
                     &joined(&[&self.nonce, &self.peer_nonce]),
                     PAIR_SALT,
-                )?;
+                )?);
                 self.state = 1;
                 Ok(Some(
                     AuthFrame::PairClientFinished {
@@ -288,11 +297,11 @@ impl Auth {
             }
             (Mode::PairServer, 0, AuthFrame::PairClientNotify { suite }) => {
                 self.exchange(suite, PAIR_CAPABILITY, PAIR_CIPHER)?;
-                self.pending = derive(
+                self.pending = Zeroizing::new(derive(
                     &self.shared,
                     &joined(&[&self.peer_nonce, &self.nonce]),
                     PAIR_SALT,
-                )?;
+                )?);
                 self.state = 1;
                 Ok(Some(
                     AuthFrame::PairServerNotify {
@@ -313,7 +322,8 @@ impl Auth {
                 let credential = aes_decrypt(&self.shared, &encrypted_credential)?;
                 self.verify_credential(&credential)?;
                 if let Some(private_data) = encrypted_private_data {
-                    self.private_data = Some(aes_decrypt(&self.pending, &private_data)?);
+                    self.private_data =
+                        Some(Zeroizing::new(aes_decrypt(&self.pending, &private_data)?));
                 }
                 self.key = Some(self.pending.clone());
                 self.state = 2;
@@ -367,13 +377,14 @@ impl Auth {
                     &signature,
                     &joined(&[&self.peer_point, &self.point]),
                 )?;
-                self.pending = derive(
+                self.pending = Zeroizing::new(derive(
                     &self.shared,
                     &joined(&[&self.peer_nonce, &self.nonce]),
                     AUTH_SALT,
-                )?;
+                )?);
                 if let Some(private_data) = private_data {
-                    self.private_data = Some(aes_decrypt(&self.pending, &private_data)?);
+                    self.private_data =
+                        Some(Zeroizing::new(aes_decrypt(&self.pending, &private_data)?));
                 }
                 self.key = Some(self.pending.clone());
                 self.state = 2;
@@ -427,12 +438,18 @@ mod tests {
 
     #[test]
     fn p256_ecdh_and_aes_gcm_roundtrip() {
-        let a = EphemeralSecret::random(&mut rand::rngs::OsRng);
-        let b = EphemeralSecret::random(&mut rand::rngs::OsRng);
-        let pa = PublicKey::from(&a).to_encoded_point(false).as_bytes().to_vec();
-        let pb = PublicKey::from(&b).to_encoded_point(false).as_bytes().to_vec();
-        let sa = a.diffie_hellman(&PublicKey::from_sec1_bytes(&pb).unwrap()).raw_secret_bytes().to_vec();
-        let sb = b.diffie_hellman(&PublicKey::from_sec1_bytes(&pa).unwrap()).raw_secret_bytes().to_vec();
+        let a = EphemeralSecret::generate();
+        let b = EphemeralSecret::generate();
+        let pa = PublicKey::from(&a).to_sec1_point(false).as_bytes().to_vec();
+        let pb = PublicKey::from(&b).to_sec1_point(false).as_bytes().to_vec();
+        let sa = a
+            .diffie_hellman(&PublicKey::from_sec1_bytes(&pb).unwrap())
+            .raw_secret_bytes()
+            .to_vec();
+        let sb = b
+            .diffie_hellman(&PublicKey::from_sec1_bytes(&pa).unwrap())
+            .raw_secret_bytes()
+            .to_vec();
         assert_eq!(sa, sb);
         let key = derive(&sa, b"info", PAIR_SALT).unwrap();
         let enc = aes_encrypt(&key, b"hello-hyperconnect").unwrap();

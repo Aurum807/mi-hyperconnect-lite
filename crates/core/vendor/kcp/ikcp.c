@@ -489,7 +489,6 @@ int ikcp_send(ikcpcb *kcp, const char *buffer, int len)
 				int capacity = kcp->mss - old->len;
 				int extend = (len < capacity)? len : capacity;
 				seg = ikcp_segment_new(kcp, old->len + extend);
-				assert(seg);
 				if (seg == NULL) {
 					return -2;
 				}
@@ -527,7 +526,6 @@ int ikcp_send(ikcpcb *kcp, const char *buffer, int len)
 	for (i = 0; i < count; i++) {
 		int size = len > (int)kcp->mss ? (int)kcp->mss : len;
 		seg = ikcp_segment_new(kcp, size);
-		assert(seg);
 		if (seg == NULL) {
 			return -2;
 		}
@@ -667,19 +665,27 @@ static void ikcp_parse_fastack(ikcpcb *kcp, IUINT32 sn, IUINT32 ts)
 //---------------------------------------------------------------------
 static void ikcp_ack_push(ikcpcb *kcp, IUINT32 sn, IUINT32 ts)
 {
-	IUINT32 newsize = kcp->ackcount + 1;
+	const IUINT32 IKCP_MAX_ACK_COUNT = 65536;
+	IUINT32 newsize;
 	IUINT32 *ptr;
+
+	if (kcp->ackcount >= IKCP_MAX_ACK_COUNT) {
+		return;
+	}
+	newsize = kcp->ackcount + 1;
 
 	if (newsize > kcp->ackblock) {
 		IUINT32 *acklist;
 		IUINT32 newblock;
 
-		for (newblock = 8; newblock < newsize; newblock <<= 1);
-		acklist = (IUINT32*)ikcp_malloc(newblock * sizeof(IUINT32) * 2);
+		for (newblock = 8; newblock < newsize && newblock < IKCP_MAX_ACK_COUNT; newblock <<= 1);
+		if (newblock < newsize) {
+			return;
+		}
+		acklist = (IUINT32*)ikcp_malloc((size_t)newblock * sizeof(IUINT32) * 2);
 
 		if (acklist == NULL) {
-			assert(acklist != NULL);
-			abort();
+			return;
 		}
 
 		if (kcp->acklist != NULL) {
@@ -863,6 +869,9 @@ int ikcp_input(ikcpcb *kcp, const char *data, long size)
 				ikcp_ack_push(kcp, sn, ts);
 				if (_itimediff(sn, kcp->rcv_nxt) >= 0) {
 					seg = ikcp_segment_new(kcp, len);
+					if (seg == NULL) {
+						return -4;
+					}
 					seg->conv = conv;
 					seg->cmd = cmd;
 					seg->frg = frg;

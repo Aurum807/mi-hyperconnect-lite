@@ -8,9 +8,7 @@ use crate::transport::{
     link::{self, Link},
     upgrade::DirectGroup,
 };
-use crate::{
-    Result, discovery::DeviceEndpoint, identity::Account,
-};
+use crate::{Result, discovery::DeviceEndpoint, identity::Account};
 use anyhow::{Context, ensure};
 use std::{
     any::{Any, TypeId},
@@ -60,8 +58,14 @@ impl Session {
                 anyhow::bail!("connection cancelled");
             }
             result = tokio::time::timeout(timeout, waiting) => match result {
-                Ok(Ok(result)) => {
-                    result?;
+                Ok(Ok(Err(err))) => {
+                    // Networking was rejected: the actor still holds a Session
+                    // clone, so close it before returning or the actor/session
+                    // cycle leaks and accumulates across reconnect retries.
+                    let _ = session.close().await;
+                    Err(err)
+                }
+                Ok(Ok(Ok(()))) => {
                     if *cancelled.borrow() {
                         let _ = session.close().await;
                         anyhow::bail!("connection cancelled");
@@ -78,7 +82,10 @@ impl Session {
                     }
                     Ok(session)
                 }
-                Ok(Err(_)) => anyhow::bail!("connection ended before Networking came online"),
+                Ok(Err(_)) => {
+                    let _ = session.close().await;
+                    anyhow::bail!("connection ended before Networking came online")
+                }
                 Err(_) => {
                     let _ = session.close().await;
                     anyhow::bail!("connection timed out: no Networking success response received");
@@ -87,11 +94,104 @@ impl Session {
         }
     }
 
+    /// Opens an authenticated Lyra session over BLE GATT to `device`.
+    pub async fn connect_ble(
+        account: &Account,
+        device: &crate::ble::BleDevice,
+        options: ConnectOptions,
+    ) -> Result<Self> {
+        let timeout = options.timeout;
+        let channel = crate::transport::ble::connect_gatt(device.bt_address, timeout)
+            .await
+            .with_context(|| format!("connect BLE GATT to {} ({})", device.name, device.address))?;
+        let link = crate::transport::ble::BleLink::new(device.address.clone(), channel);
+        let endpoint = DeviceEndpoint {
+            local_ip: Ipv4Addr::UNSPECIFIED,
+            ip: Ipv4Addr::UNSPECIFIED,
+            port: 0,
+            name: device.name.clone(),
+            device_type: u32::from(device.advertisement.device_type),
+            instance: format!("ble:{}", device.address),
+        };
+        let (session, waiting) = Self::start_link(account, &endpoint, options, Box::new(link))?;
+        match tokio::time::timeout(timeout, waiting).await {
+            Ok(Ok(Ok(()))) => Ok(session),
+            Ok(Ok(Err(err))) => {
+                let _ = session.close().await;
+                Err(err)
+            }
+            Ok(Err(_)) => {
+                let _ = session.close().await;
+                anyhow::bail!("BLE connection ended before Networking came online")
+            }
+            Err(_) => {
+                let _ = session.close().await;
+                anyhow::bail!("BLE connection timed out waiting for Networking response");
+            }
+        }
+    }
+
+    /// Accepts an inbound authenticated Lyra session over an already-open BLE GATT server channel.
+    pub fn accept_ble(
+        account: &Account,
+        peer_address: String,
+        peer_name: String,
+        channel: crate::transport::ble::BleChannel,
+        options: ConnectOptions,
+    ) -> Result<(Self, oneshot::Receiver<Result<()>>)> {
+        let link = crate::transport::ble::BleLink::new(peer_address.clone(), channel);
+        let endpoint = DeviceEndpoint {
+            local_ip: Ipv4Addr::UNSPECIFIED,
+            ip: Ipv4Addr::UNSPECIFIED,
+            port: 0,
+            name: peer_name,
+            device_type: 1,
+            instance: format!("ble-in:{peer_address}"),
+        };
+        Self::start_link_with_role(account, &endpoint, options, Box::new(link), true)
+    }
+
+    /// Accepts an inbound authenticated Lyra session over an already-accepted LAN KCP link
+    /// (used for experimental LAN PC-to-PC transfers).
+    pub fn accept_lan(
+        account: &Account,
+        local_ip: Ipv4Addr,
+        peer_addr: std::net::SocketAddr,
+        peer_name: String,
+        peer_device_type: u32,
+        link: crate::transport::lan::LanLink,
+        options: ConnectOptions,
+    ) -> Result<(Self, oneshot::Receiver<Result<()>>)> {
+        let peer_ip = match peer_addr.ip() {
+            std::net::IpAddr::V4(v4) => v4,
+            std::net::IpAddr::V6(_) => anyhow::bail!("LAN session accept requires IPv4 peer"),
+        };
+        let endpoint = DeviceEndpoint {
+            local_ip,
+            ip: peer_ip,
+            port: peer_addr.port(),
+            name: peer_name,
+            device_type: peer_device_type,
+            instance: format!("lan-in:{peer_ip}"),
+        };
+        Self::start_link_with_role(account, &endpoint, options, Box::new(link), true)
+    }
+
     pub(crate) fn start_link(
         account: &Account,
         endpoint: &DeviceEndpoint,
         options: ConnectOptions,
         link: Box<dyn Link>,
+    ) -> Result<(Self, oneshot::Receiver<Result<()>>)> {
+        Self::start_link_with_role(account, endpoint, options, link, false)
+    }
+
+    fn start_link_with_role(
+        account: &Account,
+        endpoint: &DeviceEndpoint,
+        options: ConnectOptions,
+        link: Box<dyn Link>,
+        inbound: bool,
     ) -> Result<(Self, oneshot::Receiver<Result<()>>)> {
         let (commands, receiver) = mpsc::channel(64);
         let (events, _) = broadcast::channel(256);
@@ -109,6 +209,7 @@ impl Session {
             endpoint.ip
         );
         let region = options.build_region.clone().unwrap_or_default();
+        let prefer_p2p_upgrade = options.prefer_p2p_upgrade;
         let session = Self {
             inner: Arc::new(SessionInner {
                 log_id,
@@ -116,8 +217,10 @@ impl Session {
                 endpoint: endpoint.clone(),
                 route: Mutex::new((endpoint.local_ip, endpoint.ip)),
                 p2p_link: Mutex::new(None),
+                prefer_p2p_upgrade: AtomicBool::new(prefer_p2p_upgrade),
                 lifecycle,
                 close: tokio::sync::Mutex::new(()),
+                actor_abort: Mutex::new(None),
                 options,
                 commands,
                 events,
@@ -134,9 +237,10 @@ impl Session {
             .lifecycle()
             .transition(crate::session::SessionState::Linking { kind });
         let (ready, waiting) = oneshot::channel();
-        let actor = PhysicalActor::new(session.clone(), link, receiver, ready)?;
+        let mut actor = PhysicalActor::new(session.clone(), link, receiver, ready)?;
+        actor.set_inbound(inbound);
         let task_session = session.clone();
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             if let Err(error) = actor.run().await {
                 let _ = task_session
                     .inner
@@ -144,16 +248,19 @@ impl Session {
                     .send(SessionEvent::Disconnected(error.to_string()));
             }
         });
+        *crate::common::lock_or_recover(&session.inner.actor_abort, "session.actor_abort") =
+            Some(handle.abort_handle());
         Ok((session, waiting))
     }
 
-
     #[cfg(target_os = "linux")]
+    #[allow(dead_code)]
     fn hotspot_endpoint(&self, preferred_local_ip: Option<Ipv4Addr>) -> Option<DeviceEndpoint> {
         if self.state().kind() != Some(super::LinkKind::Ble) {
             return None;
         }
-        let port = (*self.inner.peer_lan_port.lock().unwrap())?;
+        let port =
+            (*crate::common::lock_or_recover(&self.inner.peer_lan_port, "session.peer_lan_port"))?;
         let (local_ip, ip) =
             crate::discovery::find_default_gateway_for_lan(preferred_local_ip).ok()??;
         Some(DeviceEndpoint {
@@ -165,6 +272,7 @@ impl Session {
     }
 
     #[cfg(target_os = "linux")]
+    #[allow(dead_code)]
     async fn probe_hotspot(
         account: &Account,
         endpoint: &DeviceEndpoint,
@@ -235,10 +343,10 @@ impl Session {
         SdkPlatform::Windows
     }
     pub fn local_ip(&self) -> Ipv4Addr {
-        self.inner.route.lock().unwrap().0
+        crate::common::lock_or_recover(&self.inner.route, "session.route").0
     }
     pub fn peer_ip(&self) -> Ipv4Addr {
-        self.inner.route.lock().unwrap().1
+        crate::common::lock_or_recover(&self.inner.route, "session.route").1
     }
     pub fn peer_port(&self) -> Option<u16> {
         (self.inner.endpoint.port != 0).then_some(self.inner.endpoint.port)
@@ -247,10 +355,22 @@ impl Session {
         self.inner.endpoint.ip
     }
     pub(crate) fn set_link_route(&self, local: Ipv4Addr, remote: Ipv4Addr) {
-        *self.inner.route.lock().unwrap() = (local, remote);
+        *crate::common::lock_or_recover(&self.inner.route, "session.route") = (local, remote);
     }
+    /// Returns whether high-speed Wi-Fi Direct / P2P upgrade is currently enabled on LAN.
+    pub fn prefer_p2p_upgrade(&self) -> bool {
+        self.inner.prefer_p2p_upgrade.load(Ordering::Acquire)
+    }
+    /// Dynamically toggles high-speed Wi-Fi Direct / P2P upgrade on this live session.
+    pub fn set_prefer_p2p_upgrade(&self, enabled: bool) {
+        self.inner
+            .prefer_p2p_upgrade
+            .store(enabled, Ordering::Release);
+    }
+    #[allow(dead_code)]
     pub(crate) fn local_ip_for_peer(&self, peer_ip: Ipv4Addr) -> Ipv4Addr {
-        let (route_local, route_peer) = *self.inner.route.lock().unwrap();
+        let (route_local, route_peer) =
+            *crate::common::lock_or_recover(&self.inner.route, "session.route");
         if route_peer == peer_ip && !route_local.is_unspecified() {
             return route_local;
         }
@@ -259,31 +379,34 @@ impl Session {
         }
         Ipv4Addr::UNSPECIFIED
     }
+    #[allow(dead_code)]
     pub(crate) fn retain_p2p_link(&self, link: DirectGroup) {
-        if let Some(previous) = self.inner.p2p_link.lock().unwrap().replace(link) {
+        if let Some(previous) =
+            crate::common::lock_or_recover(&self.inner.p2p_link, "session.p2p_link").replace(link)
+        {
             tokio::spawn(async move {
                 let _ = previous.close().await;
             });
         }
     }
     pub(crate) fn release_p2p_link(&self) {
-        if let Some(link) = self.inner.p2p_link.lock().unwrap().take() {
+        if let Some(link) =
+            crate::common::lock_or_recover(&self.inner.p2p_link, "session.p2p_link").take()
+        {
             tokio::spawn(async move {
                 let _ = link.close().await;
             });
         }
     }
     pub fn peer_short_id(&self) -> String {
-        self.inner.peer_short.lock().unwrap().clone()
+        crate::common::lock_or_recover(&self.inner.peer_short, "session.peer_short").clone()
     }
+    #[allow(dead_code)]
     fn peer_lan_info(&self) -> Option<crate::session::PeerLanInfo> {
-        self.inner.peer_lan.lock().unwrap().clone()
+        crate::common::lock_or_recover(&self.inner.peer_lan, "session.peer_lan").clone()
     }
     pub(crate) fn peer_service_data(&self, unique_name: &str) -> Option<Vec<u8>> {
-        self.inner
-            .peer_services
-            .lock()
-            .unwrap()
+        crate::common::lock_or_recover(&self.inner.peer_services, "session.peer_services")
             .get(unique_name)
             .cloned()
     }
@@ -291,11 +414,13 @@ impl Session {
         self.inner.events.subscribe()
     }
     /// Lazily created per-session state owned by a feature module.
+    #[allow(dead_code)]
     pub(crate) fn extension<T>(&self) -> Arc<T>
     where
         T: Any + Send + Sync + Default + 'static,
     {
-        let mut extensions = self.inner.extensions.lock().unwrap();
+        let mut extensions =
+            crate::common::lock_or_recover(&self.inner.extensions, "session.extensions");
         extensions
             .entry(TypeId::of::<T>())
             .or_insert_with(|| Arc::new(T::default()))
@@ -330,6 +455,7 @@ impl Session {
     /// One CAST SDK connection per session, with an independent lease for each
     /// screen owner. Near-field upgrades retain it until the session closes.
     /// Cloning a Channel preserves its existing lease.
+    #[allow(dead_code)]
     pub(crate) async fn open_cast(&self) -> Result<Channel> {
         let pool = self.inner.cast.clone();
         let mut current = pool.current.lock().await;
@@ -441,6 +567,7 @@ impl Session {
             .context("connection is closed")?;
         wait.await?
     }
+    #[allow(dead_code)]
     pub(crate) async fn begin_link_upgrade(&self, query: &[u8], timeout: Duration) -> Result<u32> {
         let (reply, wait) = oneshot::channel();
         self.inner
@@ -453,6 +580,7 @@ impl Session {
             .await?;
         wait.await?
     }
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub(crate) async fn cancel_link_upgrade(&self, full: u32) -> Result<()> {
         let (reply, wait) = oneshot::channel();
         self.inner
@@ -461,6 +589,7 @@ impl Session {
             .await?;
         wait.await?
     }
+    #[allow(dead_code)]
     pub(crate) async fn cancel_active_link_upgrade(&self) -> Result<()> {
         let (reply, wait) = oneshot::channel();
         self.inner
@@ -469,6 +598,7 @@ impl Session {
             .await?;
         wait.await?
     }
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub(crate) async fn upgrade_physical(
         &self,
         params: crate::session::UpgradePhysicalParams,
@@ -526,20 +656,43 @@ impl Session {
     pub async fn close(&self) -> Result<()> {
         let _closing = self.inner.close.lock().await;
         let (reply, wait) = oneshot::channel();
-        let result = if self
-            .inner
-            .commands
-            .send(Command::Close(reply))
-            .await
-            .is_err()
-        {
-            Ok(())
-        } else {
+        let (result, timed_out) = match tokio::time::timeout(Duration::from_secs(3), async {
+            if self
+                .inner
+                .commands
+                .send(Command::Close(reply))
+                .await
+                .is_err()
+            {
+                return Ok(());
+            }
             wait.await
                 .context("session close acknowledgement interrupted")
                 .and_then(|result| result)
+        })
+        .await
+        {
+            Ok(result) => (result, false),
+            Err(_) => (
+                Err(anyhow::anyhow!(
+                    "timed out waiting for session close acknowledgement"
+                )),
+                true,
+            ),
         };
-        let link = self.inner.p2p_link.lock().unwrap().take();
+        // Take the abort handle in a short critical section; the guard is
+        // dropped at the end of this statement, before any `.await` below.
+        let actor_abort =
+            crate::common::lock_or_recover(&self.inner.actor_abort, "session.actor_abort").take();
+        if timed_out {
+            // The actor never acknowledged `Command::Close`; abort it so it
+            // cannot leak. On the normal path the taken handle is simply
+            // dropped, which does not cancel the actor's graceful shutdown.
+            if let Some(actor_abort) = actor_abort {
+                actor_abort.abort();
+            }
+        }
+        let link = crate::common::lock_or_recover(&self.inner.p2p_link, "session.p2p_link").take();
         let released = if let Some(link) = link {
             link.close().await
         } else {

@@ -33,6 +33,209 @@ const TEXT: &str = "text/universal";
 const HTML: &str = "text/universal-html";
 const BOTH: &str = "text/universal-both-text-html";
 const TIMEOUT: Duration = Duration::from_secs(30);
+const HISTORY_TTL_MS: u64 = 60_000;
+const MAX_LOCAL_HISTORY_ITEMS: usize = 3;
+const MAX_CONCURRENT_SERVE_HANDLERS: usize = 4;
+const CACHE_MAX_ENTRIES: usize = 64;
+/// Comfortably above the 64 MiB single-file inbound clipboard cap so a freshly fetched file
+/// is never evicted by its own post-fetch cache prune.
+const CACHE_MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+const CACHE_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
+
+/// Subdirectory under the clipboard cache root reserved for inbound fetched files.
+pub const INBOUND_CACHE_SUBDIR: &str = "files";
+/// Subdirectory under the clipboard cache root reserved for daemon outbound/preview images.
+pub const OUTBOUND_IMAGE_CACHE_SUBDIR: &str = "outbound_images";
+
+static CACHE_PRUNE_LOCK: Mutex<()> = Mutex::new(());
+static ACTIVE_CACHE_PATHS: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
+
+pub(super) struct CachePathGuard(PathBuf);
+
+impl CachePathGuard {
+    pub(super) fn acquire(path: PathBuf) -> Self {
+        let mut active =
+            crate::common::lock_or_recover(&ACTIVE_CACHE_PATHS, "clipboard.active_cache");
+        *active.entry(path.clone()).or_insert(0) += 1;
+        Self(path)
+    }
+}
+
+impl Drop for CachePathGuard {
+    fn drop(&mut self) {
+        let mut active =
+            crate::common::lock_or_recover(&ACTIVE_CACHE_PATHS, "clipboard.active_cache");
+        if let Some(count) = active.get_mut(&self.0) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                active.remove(&self.0);
+            }
+        }
+    }
+}
+
+fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn normalize_cache_path(path: &Path) -> PathBuf {
+    let base = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(target_os = "windows")]
+    {
+        let raw = base.to_string_lossy();
+        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        PathBuf::from(stripped.to_ascii_lowercase())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        base
+    }
+}
+
+fn is_protected_cache_entry(
+    entry_path: &Path,
+    protect: Option<&Path>,
+    active: &BTreeMap<PathBuf, usize>,
+) -> bool {
+    let entry_norm = normalize_cache_path(entry_path);
+    if let Some(target) = protect {
+        let target_norm = normalize_cache_path(target);
+        if entry_norm == target_norm || target_norm.starts_with(&entry_norm) {
+            return true;
+        }
+    }
+    active.keys().any(|active_path| {
+        let active_norm = normalize_cache_path(active_path);
+        entry_norm == active_norm || active_norm.starts_with(&entry_norm)
+    })
+}
+
+fn prune_local_history(map: &mut BTreeMap<u8, LocalData>, now_ms: u64) {
+    map.retain(|_, v| now_ms.saturating_sub(v.timestamp) <= HISTORY_TTL_MS);
+    while map.len() > MAX_LOCAL_HISTORY_ITEMS {
+        let Some(oldest_key) = map.iter().min_by_key(|(_, v)| v.timestamp).map(|(k, _)| *k) else {
+            break;
+        };
+        map.remove(&oldest_key);
+    }
+}
+
+fn dir_size_and_mtime(path: &Path) -> (u64, std::time::SystemTime) {
+    let mut total = 0u64;
+    let mut newest = std::time::UNIX_EPOCH;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(meta) = std::fs::symlink_metadata(&cur) else {
+            continue;
+        };
+        if is_reparse_or_symlink(&meta) {
+            continue;
+        }
+        if let Ok(m) = meta.modified()
+            && m > newest
+        {
+            newest = m;
+        }
+        if meta.is_file() {
+            total = total.saturating_add(meta.len());
+        } else if meta.is_dir()
+            && let Ok(entries) = std::fs::read_dir(&cur)
+        {
+            for entry in entries.flatten() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    (total, newest)
+}
+
+/// Bounds clipboard cache directories/files to 64 entries, 256 MiB total, and 24 hours age
+/// (comfortably above the 64 MiB single-file limit), never deleting `protect` or active fetch dirs.
+pub fn prune_cache_dir(dir: &Path) {
+    prune_cache_dir_with_protect(dir, None);
+}
+
+/// Like [`prune_cache_dir`], additionally protecting `protect` (and any parent dir containing it)
+/// and coordinating with concurrent inbound fetches so files in use are never evicted.
+pub fn prune_cache_dir_with_protect(dir: &Path, protect: Option<&Path>) {
+    let _prune_guard = crate::common::lock_or_recover(&CACHE_PRUNE_LOCK, "clipboard.cache_prune");
+    let active_snapshot =
+        crate::common::lock_or_recover(&ACTIVE_CACHE_PATHS, "clipboard.active_cache").clone();
+    prune_cache_dir_inner(
+        dir,
+        protect,
+        &active_snapshot,
+        CACHE_MAX_ENTRIES,
+        CACHE_MAX_TOTAL_BYTES,
+        CACHE_MAX_AGE,
+    );
+}
+
+fn prune_cache_dir_inner(
+    dir: &Path,
+    protect: Option<&Path>,
+    active: &BTreeMap<PathBuf, usize>,
+    max_entries: usize,
+    max_total_bytes: u64,
+    max_age: Duration,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut items: Vec<(PathBuf, bool, u64, std::time::SystemTime)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_reparse_or_symlink(&meta) {
+            continue;
+        }
+        if meta.is_file() {
+            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            items.push((path, false, meta.len(), mtime));
+        } else if meta.is_dir() {
+            let (size, mtime) = dir_size_and_mtime(&path);
+            items.push((path, true, size, mtime));
+        }
+    }
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(max_age)
+        .unwrap_or(std::time::UNIX_EPOCH);
+    items.sort_by_key(|a| std::cmp::Reverse(a.3));
+    let mut total_bytes: u64 = 0;
+    let mut kept_entries: usize = 0;
+    for (path, is_dir, size, mtime) in items {
+        if is_protected_cache_entry(&path, protect, active) {
+            total_bytes = total_bytes.saturating_add(size);
+            kept_entries = kept_entries.saturating_add(1);
+            continue;
+        }
+        if kept_entries >= max_entries
+            || total_bytes.saturating_add(size) > max_total_bytes
+            || mtime < cutoff
+        {
+            if is_dir {
+                let _ = std::fs::remove_dir_all(&path);
+            } else {
+                let _ = std::fs::remove_file(&path);
+            }
+        } else {
+            total_bytes = total_bytes.saturating_add(size);
+            kept_entries = kept_entries.saturating_add(1);
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClipboardFile {
@@ -134,6 +337,7 @@ struct ContextData {
     updates: watch::Sender<()>,
     stop: watch::Sender<bool>,
     service_enabled: Arc<AtomicBool>,
+    serve_semaphore: Arc<tokio::sync::Semaphore>,
 }
 struct ClipboardInner {
     context: ContextData,
@@ -183,6 +387,7 @@ impl Clipboard {
             updates,
             stop: stop.clone(),
             service_enabled: Arc::new(AtomicBool::new(true)),
+            serve_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SERVE_HANDLERS)),
         };
         let task = tokio::spawn(run(context.clone(), stopped, state_tx, incoming));
         session.report_phase(
@@ -201,10 +406,7 @@ impl Clipboard {
         })
     }
     pub fn subscribe(&self) -> broadcast::Receiver<ClipboardContent> {
-        self.inner
-            .initial
-            .lock()
-            .unwrap()
+        crate::common::lock_or_recover(&self.inner.initial, "clipboard.initial")
             .take()
             .unwrap_or_else(|| self.inner.context.contents.subscribe())
     }
@@ -230,11 +432,22 @@ impl Clipboard {
             self.state() == ClipboardState::Running,
             "UniversalClipboard receiver has ended"
         );
-        // Sequence IDs wrap modulo 127: (previous + 1) % 127.
-        let sequence = self
-            .inner
-            .sequence
-            .update(Ordering::AcqRel, Ordering::Acquire, |n| (n + 1) % 127);
+        // Sequence IDs wrap modulo 127: (previous + 1) % 127 (CAS loop avoids 1.95+ API & deprecation).
+        let sequence = {
+            let mut cur = self.inner.sequence.load(Ordering::Acquire);
+            loop {
+                let next = (cur + 1) % 127;
+                match self.inner.sequence.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break next,
+                    Err(actual) => cur = actual,
+                }
+            }
+        };
         let local = LocalData {
             content: content.clone(),
             timestamp: epoch_ms(),
@@ -255,19 +468,20 @@ impl Clipboard {
             );
         }
         let frame = TopicAdvertisement::encode(&advertisement)?;
-        self.inner
-            .context
-            .local
-            .lock()
-            .unwrap()
-            .insert(sequence, local);
+        {
+            let mut history =
+                crate::common::lock_or_recover(&self.inner.context.local, "clipboard.local");
+            history.insert(sequence, local);
+            prune_local_history(&mut history, epoch_ms());
+        }
+        if let Err(err) = self.inner.context.session.send_networking(1, &frame).await {
+            let mut history =
+                crate::common::lock_or_recover(&self.inner.context.local, "clipboard.local");
+            history.remove(&sequence);
+            return Err(err);
+        }
         self.inner.context.generation.fetch_add(1, Ordering::AcqRel);
         self.inner.context.updates.send_replace(());
-        self.inner
-            .context
-            .session
-            .send_networking(1, &frame)
-            .await?;
         self.inner.context.session.report_phase(format!(
             "clipboard: published sequence={sequence} items={}; retaining content for phone fetch",
             advertisement.mimes.len()
@@ -280,7 +494,7 @@ impl Clipboard {
         }
         let deactivated = deactivate(&self.inner.context).await;
         self.inner.stop.send_replace(true);
-        let task = self.inner.task.lock().unwrap().take();
+        let task = crate::common::lock_or_recover(&self.inner.task, "clipboard.task").take();
         if let Some(task) = task {
             task.await?;
         }
@@ -302,28 +516,36 @@ async fn run(
             _ = stopped.changed() => break "sync stopped".to_owned(),
             event = incoming.recv() => match event {
                 Ok(SessionEvent::Disconnected(reason)) => break reason,
-                Ok(SessionEvent::Networking { module: 1, data }) => match TopicAdvertisement::decode(&data) {
-                    Ok(items) => for metadata in items {
-                        context.session.report_phase(format!("clipboard: phone metadata sequence={} items={} extend={} advanced={}", metadata.sequence, metadata.mimes.len(), metadata.extended.len(), metadata.advanced));
-                        let generation = context.generation.fetch_add(1, Ordering::AcqRel) + 1;
-                        context.updates.send_replace(());
-                        if let Some(content) = inline_content(&metadata) {
-                            let _ = context.contents.send(content);
-                            continue;
-                        }
-                        let next = context.clone(); let stop = stopped.clone(); let updates = context.updates.subscribe();
-                        jobs.spawn(async move {
-                            let content = fetch(&next, &metadata, stop.clone(), generation, updates).await?;
-                            if !*stop.borrow()
-                                && next.generation.load(Ordering::Acquire) == generation
-                                && let Some(content) = content
-                            {
-                                let _ = next.contents.send(content);
+                Ok(SessionEvent::Networking { module: 1, data }) => {
+                    // Double insurance for sync being turned off: once `deactivate` has
+                    // flipped `service_enabled`, never decode/fetch inbound content even
+                    // if an advertisement was already queued on the session channel.
+                    if !context.service_enabled.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    match TopicAdvertisement::decode(&data) {
+                        Ok(items) => for metadata in items {
+                            context.session.report_phase(format!("clipboard: phone metadata sequence={} items={} extend={} advanced={}", metadata.sequence, metadata.mimes.len(), metadata.extended.len(), metadata.advanced));
+                            let generation = context.generation.fetch_add(1, Ordering::AcqRel) + 1;
+                            context.updates.send_replace(());
+                            if let Some(content) = inline_content(&metadata) {
+                                let _ = context.contents.send(content);
+                                continue;
                             }
-                            Ok::<(), anyhow::Error>(())
-                        });
-                    },
-                    Err(error) => context.session.report_phase(format!("clipboard metadata decode failed: {error:#}")),
+                            let next = context.clone(); let stop = stopped.clone(); let updates = context.updates.subscribe();
+                            jobs.spawn(async move {
+                                let content = fetch(&next, &metadata, stop.clone(), generation, updates).await?;
+                                if !*stop.borrow()
+                                    && next.generation.load(Ordering::Acquire) == generation
+                                    && let Some(content) = content
+                                {
+                                    let _ = next.contents.send(content);
+                                }
+                                Ok::<(), anyhow::Error>(())
+                            });
+                        },
+                        Err(error) => context.session.report_phase(format!("clipboard metadata decode failed: {error:#}")),
+                    }
                 },
                 Ok(_) => {}
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
@@ -339,10 +561,25 @@ async fn run(
             channel = &mut acceptance => {
                 match channel {
                     Ok(channel) => {
-                        context.channels.lock().unwrap().push(channel.clone());
-                        let next = context.clone();
-                        let stop = stopped.clone();
-                        jobs.spawn(async move { serve(&next, channel, stop).await });
+                        match context.serve_semaphore.clone().try_acquire_owned() {
+                            Ok(permit) => {
+                                crate::common::lock_or_recover(
+                                    &context.channels,
+                                    "clipboard.channels",
+                                )
+                                .push(channel.clone());
+                                let next = context.clone();
+                                let stop = stopped.clone();
+                                jobs.spawn(async move { serve(&next, channel, stop, permit).await });
+                            }
+                            Err(_) => {
+                                tracing::warn!(
+                                    "[clipboard] concurrent serve limit reached; closing channel {}",
+                                    channel.id()
+                                );
+                                let _ = channel.close().await;
+                            }
+                        }
                     },
                     Err(error) => break format!("UniversalClipboard content receiver ended: {error:#}"),
                 }
@@ -361,7 +598,10 @@ async fn run(
         ));
     }
     context.stop.send_replace(true);
-    let channels = std::mem::take(&mut *context.channels.lock().unwrap());
+    let channels = std::mem::take(&mut *crate::common::lock_or_recover(
+        &context.channels,
+        "clipboard.channels",
+    ));
     for channel in channels {
         let _ = channel.close().await;
     }
@@ -398,15 +638,12 @@ async fn with_channel(
         let _ = channel.close().await;
         return Ok(None);
     }
-    context.channels.lock().unwrap().push(channel.clone());
+    crate::common::lock_or_recover(&context.channels, "clipboard.channels").push(channel.clone());
     Ok(Some(channel))
 }
 async fn release(context: &ContextData, channel: &Channel) {
     let _ = channel.close().await;
-    context
-        .channels
-        .lock()
-        .unwrap()
+    crate::common::lock_or_recover(&context.channels, "clipboard.channels")
         .retain(|value| value.id() != channel.id());
 }
 
@@ -428,5 +665,92 @@ mod tests {
         assert!(clipboard_capability_enabled(&[0x03, 0x00]));
         assert!(!clipboard_capability_enabled(&[0]));
         assert!(!clipboard_capability_enabled(&[0x02, 0x01]));
+    }
+
+    #[test]
+    fn local_history_prunes_by_ttl_and_max_count() {
+        use super::{HISTORY_TTL_MS, LocalData, MAX_LOCAL_HISTORY_ITEMS, prune_local_history};
+        use std::collections::BTreeMap;
+        let now = 200_000u64;
+        let mut map = BTreeMap::new();
+        map.insert(
+            0,
+            LocalData {
+                content: super::ClipboardContent::default(),
+                timestamp: now - HISTORY_TTL_MS - 1,
+            },
+        );
+        for i in 1..=5u8 {
+            map.insert(
+                i,
+                LocalData {
+                    content: super::ClipboardContent::default(),
+                    timestamp: now - (6 - u64::from(i)),
+                },
+            );
+        }
+        prune_local_history(&mut map, now);
+        assert!(!map.contains_key(&0));
+        assert_eq!(map.len(), MAX_LOCAL_HISTORY_ITEMS);
+        assert!(map.contains_key(&5));
+        assert!(map.contains_key(&4));
+        assert!(map.contains_key(&3));
+    }
+
+    #[test]
+    fn cache_limit_exceeds_single_file_cap_and_protects_active_and_explicit_paths() {
+        use super::{
+            CACHE_MAX_TOTAL_BYTES, CachePathGuard, prune_cache_dir_inner,
+            prune_cache_dir_with_protect,
+        };
+        use std::{collections::BTreeMap, time::Duration};
+        const {
+            assert!(CACHE_MAX_TOTAL_BYTES >= 256 * 1024 * 1024);
+            assert!(CACHE_MAX_TOTAL_BYTES > 64 * 1024 * 1024);
+        }
+
+        let dir = std::env::temp_dir().join(format!("mhc-cb-prune-{}", uuid::Uuid::new_v4()));
+        let active_dir = dir.join("active-job");
+        let protected_dir = dir.join("protected-job");
+        let stale_dir = dir.join("stale-job");
+        std::fs::create_dir_all(&active_dir).unwrap();
+        std::fs::create_dir_all(&protected_dir).unwrap();
+        std::fs::create_dir_all(&stale_dir).unwrap();
+        let active_file = active_dir.join("in_flight.bin");
+        let protected_file = protected_dir.join("done.bin");
+        let stale_file = stale_dir.join("old.bin");
+        std::fs::write(&active_file, vec![1u8; 4096]).unwrap();
+        std::fs::write(&protected_file, vec![2u8; 4096]).unwrap();
+        std::fs::write(&stale_file, vec![3u8; 4096]).unwrap();
+
+        let _guard = CachePathGuard::acquire(active_dir.clone());
+        let active_snap =
+            crate::common::lock_or_recover(&super::ACTIVE_CACHE_PATHS, "clipboard.active_cache")
+                .clone();
+        // Force a tiny byte cap (1 byte) so only protected and active paths survive.
+        prune_cache_dir_inner(
+            &dir,
+            Some(&protected_file),
+            &active_snap,
+            10,
+            1,
+            Duration::from_secs(3600),
+        );
+        assert!(active_file.exists());
+        assert!(protected_file.exists());
+        assert!(!stale_file.exists());
+
+        // Public API with protect works and leaves active dir alone.
+        prune_cache_dir_with_protect(&dir, Some(&protected_file));
+        assert!(active_file.exists());
+        assert!(protected_file.exists());
+
+        drop(_guard);
+        let empty: BTreeMap<std::path::PathBuf, usize> = BTreeMap::new();
+        prune_cache_dir_inner(&dir, None, &empty, 10, 1, Duration::from_secs(3600));
+        assert!(!active_file.exists());
+        assert!(!protected_file.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

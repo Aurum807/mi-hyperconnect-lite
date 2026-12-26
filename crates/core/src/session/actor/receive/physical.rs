@@ -20,6 +20,9 @@ impl PhysicalActor {
         physical_id: u8,
     ) -> Result<()> {
         match frame.body {
+            PhysicalBody::SyncRequest(sync) if physical_id == 0 => {
+                self.handle_inbound_sync_request(sync)?;
+            }
             PhysicalBody::SyncReply(sync) if physical_id == 1 => {
                 self.handle_upgrade_sync(sync, physical_id).await?;
             }
@@ -33,7 +36,13 @@ impl PhysicalActor {
                     request_uptime_ms: Some(heartbeat.uptime_ms()),
                     request_field4: Some(0),
                 });
-                self.queue_on(physical_id, &reply.encode())?;
+                match reply
+                    .try_encode()
+                    .and_then(|bytes| self.queue_on(physical_id, &bytes))
+                {
+                    Ok(()) => {}
+                    Err(err) => self.log_heartbeat_queue_failure(physical_id, &err),
+                }
             }
             PhysicalBody::Close(_) => {
                 self.handle_physical_close(physical_id).await?;
@@ -93,11 +102,48 @@ impl PhysicalActor {
             encrypted: true,
             body,
         };
-        self.queue_on(physical_id, &envelope.encode())?;
-        self.upgrade.as_mut().unwrap().introduced = true;
+        self.queue_on(
+            physical_id,
+            &super::super::logical::try_encode_logical_envelope(&envelope)?,
+        )?;
+        if let Some(upgrade) = self.upgrade.as_mut() {
+            upgrade.introduced = true;
+        }
         self.phase(&format!(
             "secondary Physical synced, sending authenticated Introduction full={full} local={local} frame_type={frame_kind} tunnel_port={tunnel_port:?}"
         ));
+        Ok(())
+    }
+
+    fn handle_inbound_sync_request(
+        &mut self,
+        sync: crate::protocol::wire::lyra::PhysicalSync,
+    ) -> Result<()> {
+        if !self.physical_ready {
+            self.physical_ready = true;
+            self.session
+                .lifecycle()
+                .transition(crate::session::SessionState::PhysicalSynced);
+            let peer_dev = sync.device.unwrap_or_default();
+            self.peer_type = peer_dev.device_type() as u32;
+            self.peer_short = String::from_utf8_lossy(peer_dev.short_id()).into_owned();
+            if let Some(name) = peer_dev.name.as_deref()
+                && !name.is_empty()
+            {
+                self.phase(&format!(
+                    "inbound PhysicalSyncRequest from {name} (type={})",
+                    self.peer_type
+                ));
+            }
+        }
+        let reply = crate::session::device::physical_sync_reply(
+            self.session.account(),
+            &self.session.inner.options.device_name,
+            self.session.account().device_type,
+            self.transport.medium(),
+            self.session.inner.options.wifi_capabilities.as_ref(),
+        );
+        self.queue_on(0, &reply.try_encode()?)?;
         Ok(())
     }
 
@@ -128,7 +174,10 @@ impl PhysicalActor {
         self.phase(&format!(
             "phone requested Physical close: slot={physical_id} link={kind}"
         ));
-        self.queue_on(physical_id, &PhysicalFrame::close_ack(epoch_ms()).encode())?;
+        self.queue_on(
+            physical_id,
+            &PhysicalFrame::close_ack(epoch_ms()).try_encode()?,
+        )?;
         if physical_id == 0
             && self.closing.is_none()
             && self.physical_active(1)
@@ -141,6 +190,7 @@ impl PhysicalActor {
             if let Some(upgrade) = &self.upgrade {
                 let full = upgrade.full;
                 self.fail_upgrade(full, "phone closed pending secondary Physical".into());
+                self.fallback_quick_peer_port_to_lan(full).await;
                 return Ok(());
             }
             if self.closing.is_none() && self.transport.is_active() {

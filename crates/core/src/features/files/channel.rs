@@ -37,11 +37,14 @@ async fn next_packet(
 ) -> Result<FilePacket> {
     tokio::time::timeout(timeout, async {
         loop {
-            match incoming
-                .recv()
-                .await
-                .context("SDK FILE event stream ended")?
-            {
+            let event = match incoming.recv().await {
+                Ok(event) => event,
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    bail!("SDK FILE event stream lagged by {skipped} events (data lost)");
+                }
+                Err(err) => return Err(err).context("SDK FILE event stream ended"),
+            };
+            match event {
                 ChannelEvent::Closed(reason) => bail!("SDK FILE channel closed: {reason}"),
                 ChannelEvent::Data(bytes) => {
                     if let Some(packet) = decode(&bytes)?
@@ -100,6 +103,9 @@ pub(crate) async fn send_file(
                         }
                     }
                     Err(broadcast::error::TryRecvError::Empty) => break,
+                    Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                        bail!("SDK FILE control stream lagged by {skipped} events during send");
+                    }
                     Err(error) => {
                         return Err(error).context("SDK FILE control stream ended during send");
                     }
@@ -137,22 +143,39 @@ pub(crate) async fn send_file(
 /// Receive the next FILE offer using a receiver created before the application
 /// request. Destination is chosen by the caller, never by an untrusted filename.
 /// One outstanding file request per channel is required when offer tags are empty.
+#[allow(dead_code)]
 pub(crate) async fn receive_file(
     channel: &Channel,
     incoming: &mut broadcast::Receiver<ChannelEvent>,
     destination: &Path,
     timeout: Duration,
 ) -> Result<ReceivedFile> {
+    receive_file_limited(channel, incoming, destination, timeout, None).await
+}
+
+pub(crate) async fn receive_file_limited(
+    channel: &Channel,
+    incoming: &mut broadcast::Receiver<ChannelEvent>,
+    destination: &Path,
+    timeout: Duration,
+    max_bytes: Option<u64>,
+) -> Result<ReceivedFile> {
     let FilePacket::Offer(offer) = next_packet(incoming, None, timeout).await? else {
         bail!("Expected SDK FILE offer");
     };
     let task = offer.task_id;
+    if let Some(limit) = max_bytes
+        && offer.content_length >= 0
+        && offer.content_length as u64 > limit
+    {
+        let _ = channel.send_raw(&files::event(task, FAILED)).await;
+        bail!("SDK FILE exceeds limit: {} > {limit}", offer.content_length);
+    }
     let mut opts = File::options();
     opts.write(true).create_new(true);
     #[cfg(unix)]
     opts.mode(0o600);
-    let mut file = match opts.open(destination).await
-    {
+    let mut file = match opts.open(destination).await {
         Ok(file) => file,
         Err(error) => {
             let _ = channel.send_raw(&files::event(task, FAILED)).await;
@@ -174,10 +197,19 @@ pub(crate) async fn receive_file(
                             offset as u64 == total,
                             "SDK FILE offset mismatch: got {offset}, expected {total}"
                         );
+                        let next_total = total
+                            .checked_add(data.len() as u64)
+                            .context("SDK FILE size overflow")?;
+                        if let Some(limit) = max_bytes {
+                            ensure!(
+                                next_total <= limit,
+                                "SDK FILE stream exceeded limit ({next_total} > {limit})"
+                            );
+                        }
                         file.write_all(&data)
                             .await
                             .context("Write SDK FILE destination")?;
-                        total += data.len() as u64;
+                        total = next_total;
                         if data.is_empty()
                             || offer.content_length >= 0 && total == offer.content_length as u64
                         {
@@ -203,6 +235,7 @@ pub(crate) async fn receive_file(
     .await;
     if result.is_err() {
         let _ = channel.send_raw(&files::event(task, FAILED)).await;
+        drop(file);
         let _ = tokio::fs::remove_file(destination).await;
     }
     result

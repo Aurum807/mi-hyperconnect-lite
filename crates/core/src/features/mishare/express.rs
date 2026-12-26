@@ -35,6 +35,9 @@ pub(super) const SETUP_TIMEOUT: Duration = Duration::from_secs(15);
 pub(super) const REPLY_TIMEOUT: Duration = Duration::from_secs(60);
 const CHUNK_SIZE: usize = 256 * 1024;
 const MAX_CONTROL_SIZE: usize = 16 * 1024 * 1024;
+const TRICKLE_WINDOW: Duration = Duration::from_secs(30);
+const MIN_TRANSFER_BYTES_PER_SEC: u64 = 16 * 1024;
+const MIN_BYTES_PER_WINDOW: u64 = TRICKLE_WINDOW.as_secs() * MIN_TRANSFER_BYTES_PER_SEC;
 
 impl MiShare {
     pub(super) async fn send_express(
@@ -47,6 +50,26 @@ impl MiShare {
         let initial_link = express::initial_link();
         // Overlap SHA-256 manifest hashing with MiExpress control-channel & TCP handshake
         // so large files start transferring with minimal pre-send delay.
+        struct ChannelCloseGuard(Option<Channel>);
+        impl ChannelCloseGuard {
+            fn new(ch: Channel) -> Self {
+                Self(Some(ch))
+            }
+            fn disarm(&mut self) -> Option<Channel> {
+                self.0.take()
+            }
+        }
+        impl Drop for ChannelCloseGuard {
+            fn drop(&mut self) {
+                if let Some(ch) = self.0.take()
+                    && let Ok(handle) = tokio::runtime::Handle::try_current()
+                {
+                    handle.spawn(async move {
+                        let _ = ch.close().await;
+                    });
+                }
+            }
+        }
         let open_and_handshake = async {
             let channel = tokio::select! {
                 biased;
@@ -58,6 +81,9 @@ impl MiShare {
                     &initial_link,
                 ) => result?,
             };
+            // Guard closes the channel if `try_join!` short-circuits on a
+            // `prepare_outgoing` error or if this future is dropped (M-17).
+            let mut close_guard = ChannelCloseGuard::new(channel.clone());
             tracing::info!(
                 "[mishare send] session={} MiExpress control channel ready link={} channel={} elapsed_ms={}",
                 self.session.log_id(),
@@ -66,26 +92,17 @@ impl MiShare {
                 start.elapsed().as_millis()
             );
             let mut control = Control::new(channel.clone());
-            match control
+            let data = control
                 .connect_data(channel.local_ip(), channel.peer_ip(), context)
-                .await
-            {
-                Ok(data) => Ok((channel, control, data)),
-                Err(err) => {
-                    let _ = channel.close().await;
-                    Err(err)
-                }
-            }
+                .await?;
+            let _ = close_guard.disarm();
+            Ok((channel, control, data))
         };
         let prepare_fut = prepare_outgoing(paths, &self.device_name, context);
-        let (outgoing, (channel, mut control, mut data)) = match tokio::join!(prepare_fut, open_and_handshake) {
-            (Ok(out), Ok(conn)) => (out, conn),
-            (Err(e), Ok((channel, _, _))) => {
-                let _ = channel.close().await;
-                return Err(e);
-            }
-            (_, Err(e)) => return Err(e),
-        };
+        // Short-circuit immediately on either local prepare error or handshake
+        // error so local stat/read failures are never masked by timeouts (M-17).
+        let (outgoing, (channel, mut control, mut data)) =
+            tokio::try_join!(prepare_fut, open_and_handshake)?;
         if let Err(error) = context.check_cancel() {
             let _ = channel.close().await;
             return Err(error);
@@ -153,6 +170,8 @@ async fn send_files(
             let mode = control.wait_stream_begin(id, context).await?;
             let mut offset = 0;
             let mut last_progress = Instant::now();
+            let mut rate_window_start = Instant::now();
+            let mut rate_window_bytes: u64 = 0;
             while offset < length {
                 context.check_cancel()?;
                 let limit = (length - offset).min(buffer.len() as i64) as usize;
@@ -166,6 +185,15 @@ async fn send_files(
                     .await?;
                 offset += read as i64;
                 transferred += read as u64;
+                rate_window_bytes = rate_window_bytes.saturating_add(read as u64);
+                if rate_window_start.elapsed() >= TRICKLE_WINDOW && offset < length {
+                    ensure!(
+                        rate_window_bytes >= MIN_BYTES_PER_WINDOW,
+                        "MiExpress send transfer stalled (transfer rate too low)"
+                    );
+                    rate_window_start = Instant::now();
+                    rate_window_bytes = 0;
+                }
                 if last_progress.elapsed() >= Duration::from_millis(80) || offset == length {
                     context.emit(TransferEvent::Progress {
                         filename: info.name.clone(),
@@ -203,6 +231,7 @@ async fn send_files(
     }
     .await;
     if result.is_err() {
+        data.abort_all();
         let cancel = mishare::cancel_request(outgoing.request_id);
         let _ = tokio::time::timeout(Duration::from_secs(1), control.send_bytes(&cancel)).await;
     }
@@ -293,6 +322,10 @@ impl Control {
         else {
             bail!("first MiExpress message from phone was not a TCP handshake");
         };
+        ensure!(
+            (1..=16).contains(&lanes),
+            "phone negotiated invalid MiExpress TCP lane count: {lanes}"
+        );
         tracing::info!(
             "[mishare send] MiExpress TCP handshake received: local={local} peer={peer}:{port} lanes={lanes}"
         );
@@ -373,9 +406,19 @@ impl Control {
     pub(super) async fn next(&mut self, context: &TaskContext, deadline: Instant) -> Result<Reply> {
         loop {
             let bytes = tokio::select! {
-                event = self.incoming.recv() => match event? {
-                    ChannelEvent::Data(bytes) => bytes,
-                    ChannelEvent::Closed(reason) => bail!("MiExpress control channel closed: {reason}"),
+                event = self.incoming.recv() => match event {
+                    Ok(ChannelEvent::Data(bytes)) => bytes,
+                    Ok(ChannelEvent::Closed(reason)) => {
+                        bail!("MiExpress control channel closed: {reason}")
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        self.fragments = None;
+                        tracing::warn!(
+                            "[mishare] MiExpress control receiver lagged; skipped {skipped} event(s)"
+                        );
+                        continue;
+                    }
+                    Err(err @ broadcast::error::RecvError::Closed) => return Err(err.into()),
                 },
                 _ = context.cancelled() => bail!("file transfer task cancelled"),
                 _ = tokio::time::sleep_until(deadline) => bail!("timed out waiting for phone MiExpress message"),
@@ -413,7 +456,10 @@ impl Control {
                         _ => Vec::new(),
                     };
                     ensure!(
-                        packet.len() + data.len() <= MAX_CONTROL_SIZE,
+                        packet
+                            .len()
+                            .checked_add(data.len())
+                            .is_some_and(|n| n <= MAX_CONTROL_SIZE),
                         "MiExpress control message too large"
                     );
                     packet.extend_from_slice(data);
@@ -439,38 +485,110 @@ enum LaneMsg {
 
 struct DataSockets {
     lanes: Vec<tokio::sync::mpsc::Sender<LaneMsg>>,
+    cancel_tx: tokio::sync::watch::Sender<bool>,
+    handles: Vec<tokio::task::JoinHandle<()>>,
+    failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    first_error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     next: usize,
 }
 
+impl Drop for DataSockets {
+    fn drop(&mut self) {
+        self.abort_all();
+    }
+}
+
 impl DataSockets {
+    fn abort_all(&mut self) {
+        let _ = self.cancel_tx.send_replace(true);
+        for h in self.handles.drain(..) {
+            h.abort();
+        }
+    }
+
     fn new(key: [u8; 16], sockets: Vec<TcpStream>) -> Result<Self> {
         let cipher = std::sync::Arc::new(express::new_cipher(&key)?);
+        let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let first_error = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
         let mut lanes = Vec::with_capacity(sockets.len());
+        let mut handles = Vec::with_capacity(sockets.len());
         for mut socket in sockets {
             let (tx, mut rx) = tokio::sync::mpsc::channel::<LaneMsg>(4);
             let cipher_c = cipher.clone();
-            tokio::spawn(async move {
+            let failed_c = failed.clone();
+            let err_c = first_error.clone();
+            let mut cancel_c = cancel_rx.clone();
+            let handle = tokio::spawn(async move {
                 let mut last_err: Option<anyhow::Error> = None;
-                while let Some(msg) = rx.recv().await {
+                let record_failure =
+                    |err: anyhow::Error,
+                     last: &mut Option<anyhow::Error>,
+                     failed_flag: &std::sync::atomic::AtomicBool,
+                     shared: &std::sync::Mutex<Option<String>>| {
+                        let msg = format!("{err:#}");
+                        let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        if g.is_none() {
+                            *g = Some(msg);
+                        }
+                        drop(g);
+                        failed_flag.store(true, std::sync::atomic::Ordering::Release);
+                        *last = Some(err);
+                    };
+                loop {
+                    let msg = tokio::select! {
+                        biased;
+                        _ = cancel_c.changed() => break,
+                        m = rx.recv() => match m {
+                            Some(m) => m,
+                            None => break,
+                        },
+                    };
+                    if *cancel_c.borrow() {
+                        break;
+                    }
                     match msg {
                         LaneMsg::Chunk { id, offset, data } => {
-                            if last_err.is_some() {
-                                continue;
+                            if last_err.is_some()
+                                || failed_c.load(std::sync::atomic::Ordering::Acquire)
+                            {
+                                break;
                             }
-                            let pkt = match express::tcp_packet_with_cipher(&cipher_c, id, offset, &data) {
-                                Ok(p) => p,
-                                Err(e) => {
-                                    last_err = Some(e);
-                                    continue;
-                                }
+                            let pkt =
+                                match express::tcp_packet_with_cipher(&cipher_c, id, offset, &data)
+                                {
+                                    Ok(p) => p,
+                                    Err(e) => {
+                                        record_failure(e, &mut last_err, &failed_c, &err_c);
+                                        break;
+                                    }
+                                };
+                            let write_res = tokio::select! {
+                                biased;
+                                _ = cancel_c.changed() => break,
+                                res = tokio::time::timeout(SETUP_TIMEOUT, socket.write_all(&pkt)) => res,
                             };
-                            match tokio::time::timeout(SETUP_TIMEOUT, socket.write_all(&pkt)).await {
+                            match write_res {
                                 Ok(Ok(())) => {}
                                 Ok(Err(e)) => {
-                                    last_err = Some(anyhow::Error::from(e).context("MiExpress TCP write failed"));
+                                    record_failure(
+                                        anyhow::Error::from(e)
+                                            .context("MiExpress TCP write failed"),
+                                        &mut last_err,
+                                        &failed_c,
+                                        &err_c,
+                                    );
+                                    break;
                                 }
                                 Err(e) => {
-                                    last_err = Some(anyhow::Error::from(e).context("MiExpress TCP write timed out"));
+                                    record_failure(
+                                        anyhow::Error::from(e)
+                                            .context("MiExpress TCP write timed out"),
+                                        &mut last_err,
+                                        &failed_c,
+                                        &err_c,
+                                    );
+                                    break;
                                 }
                             }
                         }
@@ -483,10 +601,38 @@ impl DataSockets {
                         }
                     }
                 }
+                if let Some(err) = last_err {
+                    let mut g = err_c.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.is_none() {
+                        *g = Some(format!("{err:#}"));
+                    }
+                    failed_c.store(true, std::sync::atomic::Ordering::Release);
+                }
             });
+            handles.push(handle);
             lanes.push(tx);
         }
-        Ok(Self { lanes, next: 0 })
+        Ok(Self {
+            lanes,
+            cancel_tx,
+            handles,
+            failed,
+            first_error,
+            next: 0,
+        })
+    }
+
+    fn check_failed(&self) -> Result<()> {
+        if self.failed.load(std::sync::atomic::Ordering::Acquire) {
+            let reason = self
+                .first_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .unwrap_or_else(|| "MiExpress TCP lane failed".into());
+            bail!("{reason}");
+        }
+        Ok(())
     }
 
     async fn send(
@@ -497,6 +643,7 @@ impl DataSockets {
         bytes: &[u8],
         context: &TaskContext,
     ) -> Result<()> {
+        self.check_failed()?;
         let index = match mode {
             StreamMode::Ordered => 0,
             StreamMode::Parallel => {
@@ -509,24 +656,38 @@ impl DataSockets {
         tokio::select! {
             _ = context.cancelled() => bail!("file transfer task cancelled"),
             res = tx.send(LaneMsg::Chunk { id, offset, data: bytes.to_vec() }) => {
-                res.map_err(|_| anyhow::anyhow!("MiExpress TCP lane writer closed"))
+                if res.is_err() {
+                    self.check_failed()?;
+                    bail!("MiExpress TCP lane writer closed");
+                }
+                Ok(())
             }
         }
     }
 
     async fn flush_lanes(&self, context: &TaskContext) -> Result<()> {
+        self.check_failed()?;
         for tx in &self.lanes {
             let (done_tx, done_rx) = tokio::sync::oneshot::channel();
             tokio::select! {
                 _ = context.cancelled() => bail!("file transfer task cancelled"),
                 res = tx.send(LaneMsg::Flush(done_tx)) => {
-                    res.map_err(|_| anyhow::anyhow!("MiExpress TCP lane writer closed"))?;
+                    if res.is_err() {
+                        self.check_failed()?;
+                        bail!("MiExpress TCP lane writer closed");
+                    }
                 }
             }
             tokio::select! {
                 _ = context.cancelled() => bail!("file transfer task cancelled"),
                 res = done_rx => {
-                    res.map_err(|_| anyhow::anyhow!("MiExpress TCP lane flush interrupted"))??;
+                    if res.is_err() {
+                        self.check_failed()?;
+                        bail!("MiExpress TCP lane flush interrupted");
+                    }
+                    if let Ok(inner) = res {
+                        inner?;
+                    }
                 }
             }
         }
@@ -534,18 +695,28 @@ impl DataSockets {
     }
 
     async fn send_eof(&mut self, id: i32, offset: i64, context: &TaskContext) -> Result<()> {
-        self.send(StreamMode::Ordered, id, offset, &[], context).await?;
+        self.send(StreamMode::Ordered, id, offset, &[], context)
+            .await?;
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         tokio::select! {
             _ = context.cancelled() => bail!("file transfer task cancelled"),
             res = self.lanes[0].send(LaneMsg::Flush(done_tx)) => {
-                res.map_err(|_| anyhow::anyhow!("MiExpress TCP lane writer closed"))?;
+                if res.is_err() {
+                    self.check_failed()?;
+                    bail!("MiExpress TCP lane writer closed");
+                }
             }
         }
         tokio::select! {
             _ = context.cancelled() => bail!("file transfer task cancelled"),
             res = done_rx => {
-                res.map_err(|_| anyhow::anyhow!("MiExpress TCP EOF flush interrupted"))?
+                match res {
+                    Ok(inner) => inner,
+                    Err(_) => {
+                        self.check_failed()?;
+                        bail!("MiExpress TCP EOF flush interrupted");
+                    }
+                }
             }
         }
     }
