@@ -5650,6 +5650,10 @@ fn paint_button_body(
     fg: Color32,
     font_size: f32,
 ) {
+    // 自绘按钮不会被 egui 自动切成手型光标（interact_cursor 只对原生 Button 生效），这里手动补上。
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     let fill = if resp.hovered() { hover_bg } else { bg };
     ui.painter().rect_filled(rect, CornerRadius::same(9), fill);
     ui.painter().rect_stroke(
@@ -6075,6 +6079,8 @@ fn install_light_theme_and_fonts(ctx: &egui::Context) {
     visuals.widgets.hovered.corner_radius = CornerRadius::same(9);
     visuals.widgets.active.corner_radius = CornerRadius::same(9);
     visuals.selection.bg_fill = Color32::from_rgb(191, 219, 254);
+    // egui 默认 interact_cursor = None，原生可点控件悬停时也不会变手型。
+    visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
     ctx.set_visuals(visuals);
     ctx.style_mut(|s| {
         s.animation_time = 0.08;
