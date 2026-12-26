@@ -1909,7 +1909,7 @@ impl MiApp {
                     ),
                     (
                         "右键菜单与「发送到」入口",
-                        "注册资源管理器「发送到」与「显示更多选项」发送项",
+                        "Win11 原生菜单需管理员确认，已开启请关闭再开启",
                         &mut self.config.show_shell_menu,
                         "tg_shell_menu",
                     ),

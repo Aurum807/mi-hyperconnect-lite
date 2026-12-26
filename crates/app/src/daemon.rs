@@ -1826,6 +1826,18 @@ where
                 let mut cfg_save_tx = Some(cfg_save_tx);
                 let cfg_writer = cfg.clone();
                 let emit_cfg = emit.clone();
+                // Serialize shell updates independently of config saves. A delayed UAC
+                // prompt must not stall disk writes; only the latest pending toggle matters.
+                let (shell_tx, mut shell_rx) = tokio::sync::watch::channel(false);
+                tokio::spawn(async move {
+                    while shell_rx.changed().await.is_ok() {
+                        let enabled = *shell_rx.borrow_and_update();
+                        let result = tokio::task::spawn_blocking(move || {
+                            crate::shell_menu::set_enabled(enabled)
+                        }).await;
+                        mi_core::warn_on_err!(result.unwrap_or_else(|e| Err(e.into())), "更新右键菜单设置失败");
+                    }
+                });
                 let cfg_writer_handle = tokio::spawn(async move {
                     while let Some(first) = cfg_save_rx.recv().await {
                         // Coalesce bursty updates; WindowPos-only batches use AppConfig::save_window_pos
@@ -1860,6 +1872,7 @@ where
                         }
                         let save_res = if do_full {
                             let latest = lock_unpoisoned(&cfg_writer).clone();
+                            let shell_tx = shell_tx.clone();
                             tokio::task::spawn_blocking(move || {
                                 // Re-merge disk-owned fields at the last moment
                                 // before writing: the standalone update window
@@ -1897,7 +1910,7 @@ where
                                 }
                                 if do_shell {
                                     mi_core::warn_on_err!(
-                                        crate::shell_menu::set_enabled(latest.show_shell_menu),
+                                        shell_tx.send(latest.show_shell_menu),
                                         "更新右键菜单设置失败"
                                     );
                                 }

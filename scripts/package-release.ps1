@@ -2,6 +2,7 @@
     [string]$Version = "2.5.0",
     [string]$DistRoot = "",
     [switch]$SkipBuild,
+    [switch]$SkipExplorer,
     [switch]$AllowStale
 )
 
@@ -169,6 +170,9 @@ Copy-Item -LiteralPath (Join-Path $RepoRoot "CHANGELOG.md") "$pkgDir\CHANGELOG.m
 Copy-Item -LiteralPath (Join-Path $RepoRoot "README.md") "$pkgDir\README.md" -Force
 Assert-NoReparsePointInTree -Path $winDist
 Get-ChildItem -LiteralPath $winDist -Force | Copy-Item -Destination $pkgDir -Recurse -Force
+if (!$SkipExplorer) {
+    & "$RepoRoot\scripts\explorer\build.ps1" -Destination $pkgDir
+}
 
 Compress-Archive -Path "$pkgDir\*" -DestinationPath $zipPath -Force
 
