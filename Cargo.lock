@@ -2307,7 +2307,7 @@ dependencies = [
 
 [[package]]
 name = "mi-core"
-version = "2.4.5"
+version = "2.5.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -2340,13 +2340,14 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "windows",
  "x509-cert",
  "zeroize",
 ]
 
 [[package]]
 name = "mi-hyperconnect"
-version = "2.4.5"
+version = "2.5.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -2370,11 +2371,12 @@ dependencies = [
  "tracing-subscriber",
  "tray-icon",
  "uuid",
+ "windows",
 ]
 
 [[package]]
 name = "mi-proto"
-version = "2.4.5"
+version = "2.5.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
