@@ -35,11 +35,8 @@ enum PlatformChannel {
     Server(peripheral_win::WinBleServerHandle),
 }
 
-#[cfg(not(target_os = "windows"))]
-struct PlatformChannel;
-
 struct BleChannelInner {
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    #[cfg(target_os = "windows")]
     platform: PlatformChannel,
     rx: tokio::sync::Mutex<mpsc::Receiver<Vec<u8>>>,
     max_packet: usize,
