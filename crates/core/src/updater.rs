@@ -920,6 +920,8 @@ $ErrorActionPreference = "Continue"
 $BakExe = "$TargetExe.bak"
 $TargetDir = Split-Path -Parent $TargetExe
 $script:BackedUp = $false
+$menuBackups = @{}
+$menuFiles = @('MiSend.dll', 'MiSend.ico', 'MiSend.msix', 'MiSend.Install.ps1')
 
 function Write-ApplyLog([string]$Message) {
     try {
@@ -988,6 +990,14 @@ function Invoke-Rollback([string]$Reason) {
     Write-ApplyLog "Update failed, rolling back: $Reason"
     Stop-TargetProcesses
     [void](Wait-TargetProcessesGone 20)
+    foreach ($dest in $menuBackups.Keys) {
+        try {
+            if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Force -ErrorAction Stop }
+            if ($menuBackups[$dest]) {
+                Move-Item -LiteralPath $menuBackups[$dest] -Destination $dest -ErrorAction Stop
+            }
+        } catch { Write-ApplyLog "Explorer rollback failed for $dest - $($_.Exception.Message)" }
+    }
     $restored = $false
     if ($script:BackedUp -and (Test-Path -LiteralPath $BakExe)) {
         for ($i = 0; $i -lt 25 -and -not $restored; $i++) {
@@ -1092,6 +1102,24 @@ try {
     }
     Write-ApplyLog "Replaced $TargetExe with the new version."
 
+    # Rename mapped DLLs before copying. Legacy packages leave the installed set intact.
+    $stageRoot = Split-Path -Parent $NewExe
+    $available = @($menuFiles | Where-Object { Test-Path -LiteralPath (Join-Path $stageRoot $_) -PathType Leaf })
+    if ($available.Count -eq $menuFiles.Count) {
+        foreach ($file in $menuFiles) {
+            $dest = Join-Path $TargetDir $file
+            $old = $null
+            if (Test-Path -LiteralPath $dest) {
+                $old = "$dest.$([guid]::NewGuid()).bak"
+                Move-Item -LiteralPath $dest -Destination $old -ErrorAction Stop
+            }
+            $menuBackups[$dest] = $old
+            Copy-Item -LiteralPath (Join-Path $stageRoot $file) -Destination $dest -ErrorAction Stop
+        }
+    } elseif ($available.Count) {
+        Write-ApplyLog "Incomplete Explorer package; keeping previous components."
+    }
+
     # The backup and stage dir are deleted only after the new version is
     # confirmed running (a launcher that hands off to a same-path child
     # process also counts as started).
@@ -1117,6 +1145,10 @@ try {
         throw ("新版程序未能成功启动：" + $startError)
     }
 
+    foreach ($old in $menuBackups.Values) {
+        if ($old) { Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue }
+    }
+    $menuBackups.Clear()
     Write-ApplyLog "New version is running; syncing companion scripts and cleaning up."
     # Update companion scripts/batch files/docs alongside the exe when present
     # in the extracted package (M-25). Best-effort so exe upgrade still succeeds.

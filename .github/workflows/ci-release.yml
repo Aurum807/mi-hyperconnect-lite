@@ -155,12 +155,14 @@ jobs:
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}", LICENSE, THIRD_PARTY_NOTICES.md, CHANGELOG.md, README.md "dist/${{ matrix.artifact }}/"
           # Launcher / firewall / uninstall scripts, shared with scripts/package-release.ps1.
           Get-ChildItem -LiteralPath "scripts/windows-dist" -Force | Copy-Item -Destination "dist/${{ matrix.artifact }}" -Recurse -Force
+          ./scripts/explorer/build.ps1 -Destination "dist/${{ matrix.artifact }}"
           Compress-Archive -Path "dist/${{ matrix.artifact }}/*" -DestinationPath "dist/${{ matrix.artifact }}.zip" -Force
           $verifyDir = Join-Path ([System.IO.Path]::GetTempPath()) ("mhc-verify-" + [System.Guid]::NewGuid().ToString("N"))
           try {
             Expand-Archive -Path "dist/${{ matrix.artifact }}.zip" -DestinationPath $verifyDir -Force
             $requiredFiles = @(
               "mi-hyperconnect.exe",
+              "MiSend.dll", "MiSend.ico", "MiSend.msix", "MiSend.Install.ps1",
               "LICENSE",
               "THIRD_PARTY_NOTICES.md",
               "CHANGELOG.md",

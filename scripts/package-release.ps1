@@ -2,6 +2,7 @@
     [string]$Version = "2.5.1",
     [string]$DistRoot = "",
     [switch]$SkipBuild,
+    [switch]$SkipExplorer,
     [switch]$AllowStale
 )
 
@@ -176,6 +177,10 @@ foreach ($rel in $requiredWinDistFiles) {
         New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
     }
     Copy-Item -LiteralPath $src -Destination $dst -Force
+}
+
+if (!$SkipExplorer) {
+    & "$RepoRoot\scripts\explorer\build.ps1" -Destination $pkgDir
 }
 
 Compress-Archive -Path "$pkgDir\*" -DestinationPath $zipPath -Force
