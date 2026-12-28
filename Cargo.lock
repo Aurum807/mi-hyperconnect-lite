@@ -2307,7 +2307,7 @@ dependencies = [
 
 [[package]]
 name = "mi-core"
-version = "2.5.1"
+version = "2.6.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -2317,6 +2317,7 @@ dependencies = [
  "der",
  "directories",
  "ecdsa",
+ "flate2",
  "hex",
  "hkdf",
  "if-addrs",
@@ -2347,24 +2348,28 @@ dependencies = [
 
 [[package]]
 name = "mi-hyperconnect"
-version = "2.5.1"
+version = "2.6.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
  "arboard",
+ "bytes",
  "clap",
  "directories",
  "eframe",
  "egui",
+ "hex",
  "if-addrs",
  "image",
  "mi-core",
  "open",
  "qrcode",
+ "rand 0.8.8",
  "raw-window-handle",
  "rfd",
  "serde",
  "serde_json",
+ "sha2",
  "subtle",
  "tokio",
  "tracing",
@@ -2376,7 +2381,7 @@ dependencies = [
 
 [[package]]
 name = "mi-proto"
-version = "2.5.1"
+version = "2.6.0"
 dependencies = [
  "aes-gcm",
  "anyhow",

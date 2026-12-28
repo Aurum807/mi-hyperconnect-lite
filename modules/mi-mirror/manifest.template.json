@@ -1,0 +1,121 @@
+{
+  "schema_version": 1,
+  "id": "mi-mirror",
+  "name": "妙享桌面模块 (Mi Mirror)",
+  "version": "1.0.0",
+  "api_version": "mirror-ipc-v1",
+  "min_host_version": "2.6.0",
+  "max_host_version": "2.99.99",
+  "platform": "windows-x86_64",
+  "entry": "mi-mirror.exe",
+  "extractor": "mi-mirror-extract.exe",
+  "files": [
+    {
+      "name": "mi-mirror.exe",
+      "sha256": "__MIRROR_EXE_SHA256__",
+      "size_bytes": 0
+    },
+    {
+      "name": "mi-mirror-extract.exe",
+      "sha256": "__EXTRACTOR_EXE_SHA256__",
+      "size_bytes": 0
+    }
+  ],
+  "official_dependencies": {
+    "archive_subpath": "resources/native-interconnect/win32",
+    "required_signer_cn": "北京小米智能科技有限公司",
+    "note": "不包含任何小米官方二进制文件；请使用 mi-mirror-extract.exe 从本机小米官方安装包提取并校验。",
+    "files": [
+      {
+        "name": "avcodec.dll",
+        "sha256": "eda27ceaa512893242456a0d5110ddc7fa9c8cefadf50a94926ef2576b4f9262",
+        "size_bytes": 37498968,
+        "file_version": "60.36.100"
+      },
+      {
+        "name": "avutil.dll",
+        "sha256": "318b2879b8659f6aac470f1f153b69187efbdf8f00a863ccf3881852c2aa44c8",
+        "size_bytes": 2151512,
+        "file_version": "58.36.100"
+      },
+      {
+        "name": "DuiLib.dll",
+        "sha256": "fd4b3f008e19cca01f5151432afe1539e42cff89f5393eb3d4f1c8442372ff0b",
+        "size_bytes": 1447000,
+        "file_version": ""
+      },
+      {
+        "name": "libeay32.dll",
+        "sha256": "3fbc7723eb9e50d4e48f60f6d0a54e96d7fe876c19f93c5dcae961729e5fa8ec",
+        "size_bytes": 2135128,
+        "file_version": "1.0.2s"
+      },
+      {
+        "name": "libmirror.dll",
+        "sha256": "f6b209de1250963b845c7e8730ed3816d1a01be14b06853aa720ab067fc0d26a",
+        "size_bytes": 1146456,
+        "file_version": "3.0.5091811"
+      },
+      {
+        "name": "MiDropTransfer.dll",
+        "sha256": "992451c759eedbd3664c7da82bb1f9f163021bab2ee311624459b17b5afddd51",
+        "size_bytes": 1551960,
+        "file_version": ""
+      },
+      {
+        "name": "MiScreenShare.exe",
+        "sha256": "68078d046567531017ae0ecf48c338b883c41ca5a009e3016d7a75c4f04a7dc8",
+        "size_bytes": 27027032,
+        "file_version": "1.0.0.999"
+      },
+      {
+        "name": "msvcp140.dll",
+        "sha256": "fff11ae245a7da25662ecdce6228bbf63e3f3c1df42e86339c7153019df27f41",
+        "size_bytes": 564824,
+        "file_version": "14.40.33810.0"
+      },
+      {
+        "name": "SDL2.dll",
+        "sha256": "9d102c351a0f6c04988ae3eb05961b41371c21b5cd5e37c0e19a5e77abbe0f70",
+        "size_bytes": 1143896,
+        "file_version": "2, 0, 12, 0"
+      },
+      {
+        "name": "ssleay32.dll",
+        "sha256": "81fc868bdff76ba59ddf58166b0f0fd88572f1ca789b0aa9787231b467f51d58",
+        "size_bytes": 372312,
+        "file_version": "1.0.2s"
+      },
+      {
+        "name": "swresample.dll",
+        "sha256": "e7115ab1350c3137f8c97d456039e4e36df7b7b948c18e568acc128682db4f9f",
+        "size_bytes": 317016,
+        "file_version": "4.13.100"
+      },
+      {
+        "name": "swscale.dll",
+        "sha256": "e56f5327414929c3caf17b5064ecc60a56603c7ee719d8a41fee567216ad0691",
+        "size_bytes": 586840,
+        "file_version": "7.6.100"
+      },
+      {
+        "name": "vcomp140.dll",
+        "sha256": "e2a73eb8a65c07872c652240f095e02a3741e3269b6bf28e80c78ab3514a44ac",
+        "size_bytes": 181848,
+        "file_version": "14.40.33810.0"
+      },
+      {
+        "name": "vcruntime140.dll",
+        "sha256": "8a64eb015298a1c2f9ee46c332a68f3a0a4e7d7f53b14ccab4e2f63967bb8516",
+        "size_bytes": 109656,
+        "file_version": "14.40.33810.0"
+      },
+      {
+        "name": "vcruntime140_1.dll",
+        "sha256": "f12a162b699278db22fe5302d244c891606bc572f1f26980df149400ea24a9e8",
+        "size_bytes": 39512,
+        "file_version": "14.40.33810.0"
+      }
+    ]
+  }
+}

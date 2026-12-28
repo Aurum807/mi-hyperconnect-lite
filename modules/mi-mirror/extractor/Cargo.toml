@@ -1,0 +1,33 @@
+[workspace]
+
+[package]
+name = "mi-mirror-extract"
+version = "1.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Local Xiaomi official dependency extractor and Authenticode/SHA-256 verifier for mi-mirror"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sevenz-rust2 = "0.30"
+sha2 = "0.10"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_Security_WinTrust",
+    "Win32_Storage_FileSystem",
+    "Win32_System_SystemServices",
+] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = "s"
