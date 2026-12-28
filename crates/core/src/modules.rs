@@ -10,7 +10,7 @@ use crate::{
     Result,
     config::UpdateSource,
     paths,
-    updater::{ALLOWED_DOWNLOAD_PREFIX, GITHUB_REPO, MIRROR_HOST, MIRROR_PREFIX},
+    updater::{MIRROR_HOST, MIRROR_PREFIX},
 };
 use anyhow::{Context, bail, ensure};
 use reqwest::{Client, Url, redirect};
@@ -31,6 +31,11 @@ use tokio::io::AsyncWriteExt;
 pub const MODULE_ID_MIRROR: &str = "mi-mirror";
 pub const MIRROR_API_VERSION: &str = "mirror-ipc-v1";
 pub const MANIFEST_FILE_NAME: &str = "module-manifest.json";
+pub const MODULE_GITHUB_REPO: &str = "Aurum807/mi-hyperconnect-modules";
+pub const ALLOWED_MODULE_DOWNLOAD_PREFIX: &str =
+    "https://github.com/Aurum807/mi-hyperconnect-modules/releases/download/";
+const ALLOWED_MODULE_DOWNLOAD_PATH_PREFIX: &str =
+    "/Aurum807/mi-hyperconnect-modules/releases/download/";
 
 const ALLOWED_MODULE_HOSTS: &[&str] = &[
     "api.github.com",
@@ -84,9 +89,9 @@ pub const BUILTIN_MODULES: &[ModuleSpec] = &[ModuleSpec {
     release_tag: "mi-mirror-v1.0.0",
     asset_name: "mi-mirror-win64.zip",
     checksums_asset: "mi-mirror-SHA256SUMS.txt",
-    download_url: "https://github.com/Aurum807/mi-hyperconnect-lite/releases/download/mi-mirror-v1.0.0/mi-mirror-win64.zip",
-    sha256: "9b864272098c7265f6e4e24d64df6136fcb492760e82e928c8866dc1dafac80f",
-    size_bytes: 540_014,
+    download_url: "https://github.com/Aurum807/mi-hyperconnect-modules/releases/download/mi-mirror-v1.0.0/mi-mirror-win64.zip",
+    sha256: "737c733afa4120f2bb32653a1e315a10718fbb729e47d831a6a0230bc4926f2b",
+    size_bytes: 538_842,
     entry_file: "mi-mirror.exe",
     extractor_file: Some("mi-mirror-extract.exe"),
     runtime_dir_name: Some("mi-mirror-runtime"),
@@ -487,14 +492,37 @@ pub fn inspect_module(id: &str) -> ModuleStatus {
     }
 }
 
+fn is_valid_module_download_url(raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw) else {
+        return false;
+    };
+    let lower_raw = raw.to_ascii_lowercase();
+    parsed.scheme() == "https"
+        && parsed.host_str() == Some("github.com")
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.port().is_none()
+        && !raw.contains("..")
+        && !lower_raw.contains("%2e")
+        && !lower_raw.contains("%252e")
+        && !raw.contains('\\')
+        && parsed
+            .path_segments()
+            .is_some_and(|mut segs| !segs.any(|s| s == "." || s == ".."))
+        && parsed
+            .path()
+            .starts_with(ALLOWED_MODULE_DOWNLOAD_PATH_PREFIX)
+}
+
 pub fn effective_download_url(raw_url: &str, source: UpdateSource) -> Result<String> {
     ensure!(
-        raw_url.starts_with(ALLOWED_DOWNLOAD_PREFIX),
-        "module download URL must point to official GitHub Releases"
+        is_valid_module_download_url(raw_url),
+        "module download URL must point to official module repository ({MODULE_GITHUB_REPO})"
     );
+    let parsed = Url::parse(raw_url).with_context(|| format!("invalid module URL: {raw_url}"))?;
     let url = match source {
-        UpdateSource::GitHub => raw_url.to_owned(),
-        UpdateSource::Mirror => format!("{MIRROR_PREFIX}{raw_url}"),
+        UpdateSource::GitHub => parsed.as_str().to_owned(),
+        UpdateSource::Mirror => format!("{MIRROR_PREFIX}{}", parsed.as_str()),
     };
     validate_module_url(&url)?;
     Ok(url)
@@ -571,7 +599,7 @@ pub async fn check_module_update(id: &str, _source: UpdateSource) -> Result<Modu
         size: u64,
     }
 
-    let api_url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=20");
+    let api_url = format!("https://api.github.com/repos/{MODULE_GITHUB_REPO}/releases?per_page=20");
     let client = build_http_client(Duration::from_secs(12))?;
     let resp = client
         .get(&api_url)
@@ -617,10 +645,7 @@ pub async fn check_module_update(id: &str, _source: UpdateSource) -> Result<Modu
         else {
             continue;
         };
-        if !asset
-            .browser_download_url
-            .starts_with(ALLOWED_DOWNLOAD_PREFIX)
-        {
+        if !is_valid_module_download_url(&asset.browser_download_url) {
             continue;
         }
         let sums = rel
@@ -628,7 +653,7 @@ pub async fn check_module_update(id: &str, _source: UpdateSource) -> Result<Modu
             .iter()
             .find(|a| {
                 a.name == spec.checksums_asset
-                    && a.browser_download_url.starts_with(ALLOWED_DOWNLOAD_PREFIX)
+                    && is_valid_module_download_url(&a.browser_download_url)
             })
             .cloned();
         if best.as_ref().is_none_or(|c| sv > c.version) {
@@ -1222,11 +1247,32 @@ mod tests {
         let spec = &BUILTIN_MODULES[0];
         assert_eq!(spec.id, MODULE_ID_MIRROR);
         let direct = effective_download_url(spec.download_url, UpdateSource::GitHub).unwrap();
-        assert!(direct.starts_with(ALLOWED_DOWNLOAD_PREFIX));
+        assert!(direct.starts_with(ALLOWED_MODULE_DOWNLOAD_PREFIX));
         let mirror = effective_download_url(spec.download_url, UpdateSource::Mirror).unwrap();
         assert!(mirror.starts_with(MIRROR_PREFIX));
         assert_eq!(spec.sha256.len(), 64);
         assert!(spec.sha256.bytes().all(|b| b.is_ascii_hexdigit()));
+
+        // Reject wrong repository (including host repo), traversal, backslashes, userinfo, ports, and HTTP.
+        let rejected = [
+            "https://github.com/Aurum807/mi-hyperconnect-lite/releases/download/mi-mirror-v1.0.0/mi-mirror-win64.zip",
+            "https://github.com/Aurum807/mi-hyperconnect-modules/releases/download/../../other/repo/releases/download/v1.0.0/a.zip",
+            "https://github.com/Aurum807/mi-hyperconnect-modules/releases/download/%2e%2e/other/a.zip",
+            "https://github.com/Aurum807/mi-hyperconnect-modules/releases/download/mi-mirror-v1.0.0\\a.zip",
+            "https://user:pass@github.com/Aurum807/mi-hyperconnect-modules/releases/download/mi-mirror-v1.0.0/a.zip",
+            "https://github.com:8443/Aurum807/mi-hyperconnect-modules/releases/download/mi-mirror-v1.0.0/a.zip",
+            "http://github.com/Aurum807/mi-hyperconnect-modules/releases/download/mi-mirror-v1.0.0/a.zip",
+        ];
+        for bad in rejected {
+            assert!(
+                effective_download_url(bad, UpdateSource::GitHub).is_err(),
+                "expected rejection for {bad}"
+            );
+            assert!(
+                effective_download_url(bad, UpdateSource::Mirror).is_err(),
+                "expected mirror rejection for {bad}"
+            );
+        }
     }
 
     #[test]

@@ -917,8 +917,8 @@ mod tests {
     #[tokio::test]
     #[ignore = "live hardware BLE peripheral smoke test; run manually on Windows"]
     async fn ble_peripheral_start_smoke() {
-        let (srv, _rx) =
-            WinBlePeripheral::start("1234567890", "示例电脑PC", 4).expect("WinBlePeripheral::start");
+        let (srv, _rx) = WinBlePeripheral::start("1234567890", "示例电脑PC", 4)
+            .expect("WinBlePeripheral::start");
         std::thread::sleep(Duration::from_secs(3));
         println!(
             "gatt_adv_status={:?} pub_status={:?}",

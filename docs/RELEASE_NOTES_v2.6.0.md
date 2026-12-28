@@ -1,6 +1,6 @@
-# Release Notes — `v2.6.0` & `mi-mirror-v1.0.0`
+# Release Notes — `v2.6.0` & `mi-mirror-v1.0.0`（双仓库隔离）
 
-> 状态：本地已构建与验证完毕，**尚未推送 GitHub 或创建正式 Release**（待确认后分别发布主程序 Tag `v2.6.0` 与模块 Tag `mi-mirror-v1.0.0`）。
+> 状态：两个独立仓库均已在本地构建、测试与审计完毕，**尚未推送 GitHub 或创建正式 Release**（待确认后分别发布模块仓库 `Aurum807/mi-hyperconnect-modules` 的 Tag `mi-mirror-v1.0.0` 与主程序仓库 `Aurum807/mi-hyperconnect-lite` 的 Tag `v2.6.0`）。
 
 ---
 
@@ -10,7 +10,7 @@
 
 ### 主要更新
 - **模块化主程序轻量化**：移除宿主内嵌的 D3D11/DXGI/MediaFoundation 视频渲染依赖，未安装可选模块时零妙享桌面入口、零 `CAST` 通道监听、不影响原有局域网互传与剪贴板功能。
-- **应用内「模块下载与管理」二级页面**：内置 `mi-mirror` GitHub Releases 下载地址与 SHA-256，支持切换 **GitHub 直连 / 国内镜像 (`gh-proxy.com`)**、进度条与取消下载、离线本地 `.zip` 安装、版本兼容检查、检查更新、一键回退上一版本及卸载（可选一并清理官方运行依赖）。
+- **应用内「模块下载与管理」二级页面**：内置独立模块仓库 `Aurum807/mi-hyperconnect-modules` 的 `mi-mirror` Releases 下载地址与 SHA-256，支持切换 **GitHub 直连 / 国内镜像 (`gh-proxy.com`)**、进度条与取消下载、离线本地 `.zip` 安装、版本兼容检查、检查更新、一键回退上一版本及卸载（可选一并清理官方运行依赖）。
 - **首页自动感知「妙享桌面」入口**：模块安装且依赖就绪后自动出现首页「妙享桌面」卡片与二级设备选择页（实时反映投屏状态，无需 `.flag` 文件或环境变量）。
 - **安全与隔离**：独立进程通信采用双向 HMAC-SHA256 认证的 `mirror-ipc-v1` 回环协议，并挂载 Windows Job Object（`KILL_ON_JOB_CLOSE`），插件异常退出不影响主程序，不留残留进程。
 - **整合修复**：
@@ -21,12 +21,12 @@
   - 保留 `BUG-1/2/3`、`R2-L01` 与退出账号服务撤回（`WithdrawForLogout`）修复。
 
 ### 主程序发布产物
-- `mi-hyperconnect-win64.zip`（Windows 10/11 x64 免安装）— `6,000,807` 字节 · SHA-256 `a3d325b8516860fb59593fe93c9c7ff71a0d17902130b99aafd71b2fa5874ccd`
+- `mi-hyperconnect-win64.zip`（Windows 10/11 x64 免安装）— `6,000,931` 字节 · SHA-256 `fd60e790db7ead40d597d53f13376df7094ff1ff02fc9aa0f2d78d67bceeb658`
 - `mi-hyperconnect-linux-x86_64.tar.gz`（Linux x86_64，由 GitHub Actions 自动构建）
 
 ---
 
-## 二、独立模块 Release：`mi-mirror-v1.0.0`（可选，Prerelease，不抢占 `/releases/latest`）
+## 二、独立模块仓库 Release：`Aurum807/mi-hyperconnect-modules` · `mi-mirror-v1.0.0`（正式 Release，与主仓库完全隔离）
 
 **合规说明**：**本模块压缩包不包含任何小米官方闭源二进制文件**（`MiScreenShare.exe`、`libmirror.dll`、`avcodec.dll` 等）。用户须从本机小米官方互联安装包中通过内置 `mi-mirror-extract.exe` 离线提取并校验（绝不执行官方安装包）。
 
@@ -36,11 +36,11 @@
 - `module-manifest.json`：模块清单（`schema_version: 1`、`api_version: mirror-ipc-v1`、`min_host_version: 2.6.0`、文件校验与 15 项官方依赖指纹）。
 - `README.md`、`LICENSE`、`THIRD_PARTY_NOTICES.md`。
 
-### 模块发布产物
-- `mi-mirror-win64.zip`：`540,014` 字节 · SHA-256 `9b864272098c7265f6e4e24d64df6136fcb492760e82e928c8866dc1dafac80f`
-- `mi-mirror-extract-win64.zip`：`520,584` 字节 · SHA-256 `b8b39bda8d1f8c765a24765ea7a4609227bdd3658ecbe4101c5dcea61908ba5d`
+### 模块发布产物（`Aurum807/mi-hyperconnect-modules`）
+- `mi-mirror-win64.zip`：`538,842` 字节 · SHA-256 `737c733afa4120f2bb32653a1e315a10718fbb729e47d831a6a0230bc4926f2b`
+- `mi-mirror-extract-win64.zip`：`520,597` 字节 · SHA-256 `be965080e4108e03f694497092f48ab496f62f3a8cac2de072c78658c20f99a7`
 - `mi-mirror-SHA256SUMS.txt`
 
 ### 发布顺序建议
-1. 先推送并发布 `mi-mirror-v1.0.0`（设置为 `prerelease: true` 且 `make_latest: false`），确保内置下载链接立即生效且不会干扰主程序自动更新检查。
-2. 再推送 `main` 分支与 `v2.6.0` Tag，由 GitHub Actions 自动构建发布 `mi-hyperconnect-win64.zip` 与 `mi-hyperconnect-linux-x86_64.tar.gz`。
+1. 先将 `E:\mi-hyperconnect-modules` 推送至 `Aurum807/mi-hyperconnect-modules` 并打 Tag `mi-mirror-v1.0.0` 发布正式 Release（独立仓库不会影响主程序 `/releases/latest`），确保内置下载链接立即生效。
+2. 再将主仓库推送至 `Aurum807/mi-hyperconnect-lite`（`main` 分支与 `v2.6.0` Tag），由 GitHub Actions 自动构建发布 `mi-hyperconnect-win64.zip` 与 `mi-hyperconnect-linux-x86_64.tar.gz`。

@@ -40,11 +40,6 @@ SOFTWARE.
 
 No proprietary Xiaomi binaries, DLLs, SDKs, or copyrighted assets are included in this repository or its release packages.
 
-## sevenz-rust2
-- Repository: https://github.com/hasenbanck/sevenz-rust2
-- License: Apache License 2.0
-- Used strictly inside the standalone optional dependency extractor tool (`modules/mi-mirror/extractor`, `mi-mirror-extract.exe`) to extract user-supplied official archives locally without executing installers or bundling external 7-Zip binaries. Not linked into the main `mi-hyperconnect` host executable.
-
 ## skywind3000/kcp
 - Repository: https://github.com/skywind3000/kcp
 - Vendored under `crates/core/vendor/kcp/` (`ikcp.c`, `ikcp.h`, `LICENSE`)

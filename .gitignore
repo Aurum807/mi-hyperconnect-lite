@@ -9,7 +9,4 @@ FIX_PLAN*.md
 *.session
 Xiaomi/
 official/
-modules/*/target
-modules/*/dist
-modules/*/extractor/target
 components.lock.json

@@ -44,7 +44,7 @@
    - SHA-256 哈希完整性
 4. 提示「已验证 15/15 项」后，首页会自动出现 **「妙享桌面」** 卡片！
 
-> **独立命令行工具**：也可下载独立压缩包 `mi-mirror-extract-win64.zip`，将小米官方安装包拖放到 `提取官方依赖.bat` 上完成提取。若您使用的是较新的官方安装包且哈希与清单不一致，可在命令行添加 `--allow-signed-newer`（仍严格校验小米官方数字签名）：
+> **独立模块仓库与命令行工具**：可选模块 `mi-mirror` 及独立提取工具 `mi-mirror-extract-win64.zip` 托管于独立仓库 [**Aurum807/mi-hyperconnect-modules**](https://github.com/Aurum807/mi-hyperconnect-modules/releases)，与主程序仓库完全隔离。也可下载独立压缩包 `mi-mirror-extract-win64.zip`，将小米官方安装包拖放到 `提取官方依赖.bat` 上完成提取。若您使用的是较新的官方安装包且哈希与清单不一致，可在命令行添加 `--allow-signed-newer`（仍严格校验小米官方数字签名）：
 > ```bat
 > mi-mirror-extract.exe --source "C:\path\to\HyperConnect_AI.exe" --allow-signed-newer
 > ```
