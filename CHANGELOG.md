@@ -15,7 +15,7 @@
   - 基于纯 Rust `sevenz-rust2`（Apache-2.0）零拷贝 `OffsetReader` 解析小米官方安装包嵌入的 7z 载荷，**绝不执行官方安装程序**，逐一校验全部 15 个组件的 Authenticode 数字签名（`北京小米智能科技有限公司`）、PE `FileVersion` 与 SHA-256，支持 `--verify-only`、`--allow-signed-newer`、`--json`。
 - **设置中心分组折叠重构与「扩展中心」一键安装（`crates/core/src/modules.rs`、`crates/core/src/mirror_setup.rs`、`crates/app/src/ui.rs`）**：
   - 设置中心重构为分组折叠布局（「设备与扩展 → 本机与存储 / 扩展中心」、「文件传输」、「剪贴板」、「启动与系统」），将设备名与接收目录收拢至「本机与存储」二级页，界面更清爽。
-  - 「扩展中心」内置 `mi-mirror` 模块独立仓库（`Aurum807/mi-hyperconnect-modules`）GitHub Releases 下载地址与固定 SHA-256，支持 **「一键安装 / 一键安装并启用」**：优先校验并复用随附 `module-cache`（可选，默认不提交），缺失时自动在 **GitHub 直连 / 国内加速镜像（`gh-proxy.com`）** 主备源间切换下载；继续支持进度条与取消下载、离线本地 `.zip` 安装、检查更新（强制从 GitHub 直连获取 `SHA256SUMS`）、一键回退上一版本及卸载（可选一并清理已提取官方依赖）。
+  - 「扩展中心」内置 `mi-mirror` 模块独立仓库（`Aurum807/mi-hyperconnect-modules`）GitHub Releases 下载地址与固定 SHA-256，支持 **「一键安装 / 一键安装并启用」**：优先校验并复用内置模块包，缺失时自动在 **GitHub 直连 / 国内加速镜像（`gh-proxy.com`）** 主备源间切换下载；继续支持进度条与取消下载、离线本地 `.zip` 安装、检查更新（强制从 GitHub 直连获取 `SHA256SUMS`）、一键回退上一版本及卸载（可选一并清理已提取官方依赖）。
   - 妙享桌面安装完成后自动检索本机已有组件与安装包，缺失时从小米官网安全下载（固定字节数与 SHA-256，绝不执行安装包）并离线提取校验签名/版本后自动清理临时文件。
   - 支持 `module-manifest.json`（接口版本、宿主最低/最高版本范围、文件完整性校验）；模块源码、提取器与 CI/Release 工作流已独立拆分至 `Aurum807/mi-hyperconnect-modules`（`mi-mirror-v1.0.0`），与主仓库完全隔离。
 

@@ -6,11 +6,11 @@
 
 ## 一、主程序 Release：`v2.6.0`
 
-**亮点摘要**：正式升级为模块化扩展架构，主程序继续保持轻量免安装、零官方二进制；重构分组折叠设置中心与 **「扩展中心」**（支持妙享桌面「一键安装 / 一键安装并启用」：随附包校验复用、GitHub / 国内加速镜像主备自动切换、本机组件/安装包自动检索及官网安全下载离线提取）、独立进程 `mi-mirror` 可选模块接入，并整合修复近期 GitHub Issues（`#36`、`#20`、`#22/#26`、`#34/#35`）。
+**亮点摘要**：正式升级为模块化扩展架构，主程序继续保持轻量免安装、零官方二进制；重构分组折叠设置中心与 **「扩展中心」**（支持妙享桌面「一键安装 / 一键安装并启用」：内置包校验复用、GitHub / 国内加速镜像主备自动切换、本机组件/安装包自动检索及官网安全下载离线提取）、独立进程 `mi-mirror` 可选模块接入，并整合修复近期 GitHub Issues（`#36`、`#20`、`#22/#26`、`#34/#35`）。
 
 ### 主要更新
 - **模块化主程序轻量化**：移除宿主内嵌的 D3D11/DXGI/MediaFoundation 视频渲染依赖，未安装可选模块时零妙享桌面入口、零 `CAST` 通道监听、不影响原有局域网互传与剪贴板功能。
-- **设置中心分组折叠重构与「扩展中心」一键安装**：重构为「设备与扩展（本机与存储 / 扩展中心）」「文件传输」「剪贴板」「启动与系统」分组折叠布局；内置独立模块仓库 `Aurum807/mi-hyperconnect-modules` 的 `mi-mirror` Releases 下载地址与 SHA-256，优先校验复用随附 `module-cache`，缺包时自动在 **GitHub 直连 / 国内镜像 (`gh-proxy.com`)** 主备源间切换，并自动检索本机组件与安装包（缺失时从小米官网下载约 408 MB，固定字节数与 SHA-256、绝不执行安装包，提取校验后清理临时文件）；仍支持离线本地 `.zip` 安装、版本兼容检查、检查更新、一键回退及卸载（可选一并清理官方运行依赖）。
+- **设置中心分组折叠重构与「扩展中心」一键安装**：重构为「设备与扩展（本机与存储 / 扩展中心）」「文件传输」「剪贴板」「启动与系统」分组折叠布局；内置独立模块仓库 `Aurum807/mi-hyperconnect-modules` 的 `mi-mirror` Releases 下载地址与 SHA-256，优先校验复用内置模块包，缺包时自动在 **GitHub 直连 / 国内镜像 (`gh-proxy.com`)** 主备源间切换，并自动检索本机组件与安装包（缺失时从小米官网下载约 408 MB，固定字节数与 SHA-256、绝不执行安装包，提取校验后清理临时文件）；仍支持离线本地 `.zip` 安装、版本兼容检查、检查更新、一键回退及卸载（可选一并清理官方运行依赖）。
 - **首页自动感知「妙享桌面」入口**：模块安装且依赖就绪后自动出现首页「妙享桌面」卡片与二级设备选择页（实时反映投屏状态，无需 `.flag` 文件或环境变量）。
 - **安全与隔离**：独立进程通信采用双向 HMAC-SHA256 认证的 `mirror-ipc-v1` 回环协议，并挂载 Windows Job Object（`KILL_ON_JOB_CLOSE`），插件异常退出不影响主程序，不留残留进程。
 - **整合修复**：
@@ -37,10 +37,8 @@
 - `README.md`、`LICENSE`、`THIRD_PARTY_NOTICES.md`。
 
 ### 模块发布产物（`Aurum807/mi-hyperconnect-modules`）
-- `mi-mirror-win64.zip`：`538,842` 字节 · SHA-256 `737c733afa4120f2bb32653a1e315a10718fbb729e47d831a6a0230bc4926f2b`
-- `mi-mirror-extract-win64.zip`：`520,597` 字节 · SHA-256 `be965080e4108e03f694497092f48ab496f62f3a8cac2de072c78658c20f99a7`
+- `mi-mirror-win64.zip`：`510,279` 字节 · SHA-256 `cc866909c9d8cedc198d65bf8086f3fab48faf4bffb7929b89187240544565ac`
+- `mi-mirror-extract-win64.zip`：`491,569` 字节 · SHA-256 `c5b4227ee1d2b12b102358e59dd729fe7e671a6659250fa6c4fb8fba6f9523ec`
 - `mi-mirror-SHA256SUMS.txt`
 
-### 发布顺序建议
-1. 先将 `E:\mi-hyperconnect-modules` 推送至 `Aurum807/mi-hyperconnect-modules` 并打 Tag `mi-mirror-v1.0.0` 发布正式 Release（独立仓库不会影响主程序 `/releases/latest`），确保内置下载链接立即生效。
-2. 再将主仓库推送至 `Aurum807/mi-hyperconnect-lite`（`main` 分支与 `v2.6.0` Tag），由 GitHub Actions 自动构建发布 `mi-hyperconnect-win64.zip` 与 `mi-hyperconnect-linux-x86_64.tar.gz`。
+[妙享桌面 v1.0.0 模块与校验清单](https://github.com/Aurum807/mi-hyperconnect-modules/releases/tag/mi-mirror-v1.0.0)

@@ -92,8 +92,8 @@ pub const BUILTIN_MODULES: &[ModuleSpec] = &[ModuleSpec {
     asset_name: "mi-mirror-win64.zip",
     checksums_asset: "mi-mirror-SHA256SUMS.txt",
     download_url: "https://github.com/Aurum807/mi-hyperconnect-modules/releases/download/mi-mirror-v1.0.0/mi-mirror-win64.zip",
-    sha256: "737c733afa4120f2bb32653a1e315a10718fbb729e47d831a6a0230bc4926f2b",
-    size_bytes: 538_842,
+    sha256: "cc866909c9d8cedc198d65bf8086f3fab48faf4bffb7929b89187240544565ac",
+    size_bytes: 510_279,
     entry_file: "mi-mirror.exe",
     extractor_file: Some("mi-mirror-extract.exe"),
     runtime_dir_name: Some("mi-mirror-runtime"),
@@ -764,14 +764,14 @@ where
     .await
 }
 
-/// A portable cache is optional. Trust only the digest compiled into the catalog.
-pub fn bundled_archive(spec: &ModuleSpec) -> Option<PathBuf> {
-    let path = std::env::current_exe()
-        .ok()?
-        .parent()?
-        .join("module-cache")
-        .join(spec.asset_name);
-    path.is_file().then_some(path)
+/// Only the Windows x64 module is embedded. Updates still use the release URL.
+pub fn bundled_archive(spec: &ModuleSpec) -> Option<&'static [u8]> {
+    #[cfg(any(test, all(windows, target_arch = "x86_64")))]
+    if spec.id == MODULE_ID_MIRROR {
+        return Some(include_bytes!("../assets/mi-mirror-win64.zip"));
+    }
+    let _ = spec;
+    None
 }
 
 fn verify_archive(data: &[u8], digest: &str) -> Result<()> {
@@ -850,27 +850,16 @@ async fn acquire_archive(
     let mut errors = Vec::new();
     if raw_url == spec.download_url
         && digest.eq_ignore_ascii_case(spec.sha256)
-        && let Some(path) = bundled_archive(spec)
+        && let Some(data) = bundled_archive(spec)
     {
-        let local = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
-            let mut data = Vec::new();
-            fs::File::open(path)?
-                .take(MAX_ARCHIVE_BYTES + 1)
-                .read_to_end(&mut data)?;
-            Ok(data)
-        })
-        .await?;
-        match local.and_then(|data| {
-            verify_archive(&data, digest)?;
-            Ok(data)
-        }) {
-            Ok(data) => {
+        match verify_archive(data, digest) {
+            Ok(()) => {
                 let n = data.len() as u64;
                 progress(ModuleDownloadProgress {
                     downloaded: n,
                     total: n,
                 });
-                return Ok(data);
+                return Ok(data.to_vec());
             }
             Err(e) => errors.push(format!("随附包不可用（{e}）")),
         }
@@ -1497,15 +1486,13 @@ mod archive_tests {
     #[test]
     fn check_supplied_bundle() {
         let spec = &BUILTIN_MODULES[0];
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../module-cache")
-            .join(spec.asset_name);
-        if !path.is_file() {
-            return;
-        }
-        let data = fs::read(&path).unwrap();
-        verify_archive(&data, spec.sha256).unwrap();
+        let data = bundled_archive(spec).unwrap();
+        assert_eq!(data.len() as u64, spec.size_bytes);
+        verify_archive(data, spec.sha256).unwrap();
         let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join(spec.asset_name);
+        fs::write(&path, data).unwrap();
         let installed =
             install_local_zip_into(spec, &path, &root, env!("CARGO_PKG_VERSION")).unwrap();
         assert!(installed.is_file());

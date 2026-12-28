@@ -3264,7 +3264,7 @@ self.start_official_extract(
                     ui.add_space(2.0);
                     ui.label(
                         RichText::new(
-                            "优先使用随附包及本机组件，缺失时自动下载。妙享首次安装可能需从小米官网下载约 408 MB。",
+                            "优先使用内置包及本机组件，缺失时自动下载。妙享首次安装可能需从小米官网下载约 408 MB。",
                         )
                         .size(10.8)
                         .color(TEXT_MUTED),
@@ -3338,7 +3338,7 @@ self.start_official_extract(
                             ui.label(RichText::new(spec.summary).size(10.8).color(TEXT_SECONDARY));
                             if matches!(state, mi_core::modules::ModuleStatus::NotInstalled) {
                                 let size=spec.size_bytes as f64/1024.0;
-                                let route=if mi_core::modules::bundled_archive(spec).is_some(){"随附安装包可用"}else{"需联网下载或导入 ZIP"};
+                                let route=if mi_core::modules::bundled_archive(spec).is_some(){"已内置模块包"}else{"需联网下载或导入 ZIP"};
                                 ui.label(RichText::new(format!("v{}  ·  {size:.0} KiB  ·  {route}",spec.version)).size(11.0).color(BLUE_LINK));
                             }
                             ui.label(
