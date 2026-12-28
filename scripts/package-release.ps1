@@ -167,6 +167,7 @@ Copy-Item -LiteralPath (Join-Path $RepoRoot "LICENSE") "$pkgDir\LICENSE" -Force
 Copy-Item -LiteralPath (Join-Path $RepoRoot "THIRD_PARTY_NOTICES.md") "$pkgDir\THIRD_PARTY_NOTICES.md" -Force
 Copy-Item -LiteralPath (Join-Path $RepoRoot "CHANGELOG.md") "$pkgDir\CHANGELOG.md" -Force
 Copy-Item -LiteralPath (Join-Path $RepoRoot "README.md") "$pkgDir\README.md" -Force
+& (Join-Path $RepoRoot 'scripts/copy-module-cache.ps1') -pkgDir $pkgDir
 # Guard against accidentally bundling any Xiaomi proprietary binaries into the host zip.
 $forbidden = @("MiScreenShare.exe", "libmirror.dll", "avcodec.dll", "avutil.dll", "DuiLib.dll", "MiDropTransfer.dll", "SDL2.dll")
 foreach ($bad in $forbidden) {

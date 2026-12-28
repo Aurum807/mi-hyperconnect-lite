@@ -3,8 +3,10 @@
 //! uninstaller.
 //!
 //! Currently ships the built-in entry for `mi-mirror` (additional modules can
-//! be appended to `BUILTIN_MODULES` in future releases). Zero Xiaomi proprietary
-//! binaries are ever downloaded or distributed through this module.
+//! be appended to `BUILTIN_MODULES` in future releases). Official files are fetched only by mirror_setup.
+
+#[path = "mirror_setup.rs"]
+pub mod mirror_setup;
 
 use crate::{
     Result,
@@ -762,6 +764,146 @@ where
     .await
 }
 
+/// A portable cache is optional. Trust only the digest compiled into the catalog.
+pub fn bundled_archive(spec: &ModuleSpec) -> Option<PathBuf> {
+    let path = std::env::current_exe()
+        .ok()?
+        .parent()?
+        .join("module-cache")
+        .join(spec.asset_name);
+    path.is_file().then_some(path)
+}
+
+fn verify_archive(data: &[u8], digest: &str) -> Result<()> {
+    ensure!(data.len() as u64 <= MAX_ARCHIVE_BYTES, "模块包超过大小限制");
+    ensure!(data.starts_with(b"PK\x03\x04"), "返回的内容不是 ZIP 模块包");
+    ensure!(
+        hex::encode(Sha256::digest(data)).eq_ignore_ascii_case(digest),
+        "模块包 SHA-256 校验失败"
+    );
+    Ok(())
+}
+
+fn http_problem(code: u16) -> String {
+    let why = match code {
+        404 => "仓库或发布附件不存在，或未公开",
+        403 | 429 => "访问受限或请求过于频繁",
+        500..=599 => "下载服务暂时不可用",
+        _ => "下载请求失败",
+    };
+    format!("HTTP {code} {why}")
+}
+
+async fn fetch_archive(
+    client: &Client,
+    url: &str,
+    expected_size: u64,
+    digest: &str,
+    progress: &mut (impl FnMut(ModuleDownloadProgress) + Send),
+) -> Result<Vec<u8>> {
+    let mut resp = client.get(url).send().await.map_err(|e| {
+        if e.is_timeout() {
+            anyhow::anyhow!("连接超时")
+        } else if e.is_redirect() {
+            anyhow::anyhow!("重定向地址不受信任")
+        } else {
+            anyhow::anyhow!("连接失败，请检查网络或代理设置")
+        }
+    })?;
+    ensure!(
+        resp.status().is_success(),
+        "{}",
+        http_problem(resp.status().as_u16())
+    );
+    let total = resp.content_length().unwrap_or(expected_size);
+    ensure!(total <= MAX_ARCHIVE_BYTES, "模块包超过大小限制");
+    let mut data = Vec::new();
+    progress(ModuleDownloadProgress {
+        downloaded: 0,
+        total,
+    });
+    while let Some(chunk) = resp.chunk().await.context("读取模块数据失败")? {
+        ensure!(
+            data.len() + chunk.len() <= MAX_ARCHIVE_BYTES as usize,
+            "模块包超过大小限制"
+        );
+        data.extend_from_slice(&chunk);
+        progress(ModuleDownloadProgress {
+            downloaded: data.len() as u64,
+            total,
+        });
+    }
+    verify_archive(&data, digest)?;
+    Ok(data)
+}
+
+async fn acquire_archive(
+    spec: &ModuleSpec,
+    raw_url: &str,
+    source: UpdateSource,
+    expected_size: u64,
+    digest: &str,
+    cancel: &AtomicBool,
+    progress: &mut (impl FnMut(ModuleDownloadProgress) + Send),
+) -> Result<Vec<u8>> {
+    ensure!(!cancel.load(Ordering::Acquire), "已取消下载");
+    let mut errors = Vec::new();
+    if raw_url == spec.download_url
+        && digest.eq_ignore_ascii_case(spec.sha256)
+        && let Some(path) = bundled_archive(spec)
+    {
+        let local = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+            let mut data = Vec::new();
+            fs::File::open(path)?
+                .take(MAX_ARCHIVE_BYTES + 1)
+                .read_to_end(&mut data)?;
+            Ok(data)
+        })
+        .await?;
+        match local.and_then(|data| {
+            verify_archive(&data, digest)?;
+            Ok(data)
+        }) {
+            Ok(data) => {
+                let n = data.len() as u64;
+                progress(ModuleDownloadProgress {
+                    downloaded: n,
+                    total: n,
+                });
+                return Ok(data);
+            }
+            Err(e) => errors.push(format!("随附包不可用（{e}）")),
+        }
+    }
+    let client = build_http_client(READ_TIMEOUT)?;
+    let alt = if source == UpdateSource::GitHub {
+        UpdateSource::Mirror
+    } else {
+        UpdateSource::GitHub
+    };
+    for src in [source, alt] {
+        let label = if src == UpdateSource::GitHub {
+            "GitHub"
+        } else {
+            "国内镜像"
+        };
+        let url = effective_download_url(raw_url, src)?;
+        let result = tokio::select! {
+            _=async {while !cancel.load(Ordering::Acquire){tokio::time::sleep(Duration::from_millis(120)).await;}}=>bail!("已取消下载"),
+            r=fetch_archive(&client,&url,expected_size,digest,progress)=>r,
+        };
+        match result {
+            Ok(data) => return Ok(data),
+            Err(e) => errors.push(format!("{label}（{e}）")),
+        }
+    }
+    bail!(
+        "{}。可选择「从本地 ZIP 安装」导入 {}。",
+        errors.join("；"),
+        spec.asset_name
+    )
+}
+
 async fn install_module_from_url<F>(
     spec: &'static ModuleSpec,
     raw_url: &str,
@@ -778,7 +920,7 @@ where
         bail!("模块「{}」仅支持 Windows x64", spec.name);
     }
 
-    let url = effective_download_url(raw_url, source)?;
+    effective_download_url(raw_url, source)?;
     let root = paths::modules_dir();
     let tmp_root = root.join(".tmp");
     fs::create_dir_all(&tmp_root).context("create module staging directory")?;
@@ -788,59 +930,27 @@ where
     let extract_dir = tmp_root.join(format!("{}-{nonce}-extract", spec.id));
 
     let result = async {
-        let client = build_http_client(READ_TIMEOUT)?;
-        let mut resp = client
-            .get(&url)
-            .send()
-            .await
-            .with_context(|| format!("连接模块下载地址失败: {url}"))?;
-        let status = resp.status();
-        ensure!(
-            status.is_success(),
-            "下载模块失败（HTTP {}），请检查网络或切换下载源",
-            status.as_u16()
-        );
-        let total = resp.content_length().unwrap_or(expected_size);
-        ensure!(
-            total <= MAX_ARCHIVE_BYTES,
-            "模块包体积超出安全上限（{} bytes）",
-            total
-        );
-
-        let mut file = tokio::fs::File::create(&part_path)
-            .await
-            .context("create module download temp file")?;
-        let mut hasher = Sha256::new();
-        let mut downloaded: u64 = 0;
-        on_progress(ModuleDownloadProgress { downloaded, total });
-
-        while let Some(chunk) = resp.chunk().await.context("read module download stream")? {
-            if cancel.load(Ordering::Relaxed) {
-                bail!("已取消下载");
-            }
-            downloaded = downloaded.saturating_add(chunk.len() as u64);
-            ensure!(
-                downloaded <= MAX_ARCHIVE_BYTES,
-                "模块包下载超出安全上限（{} bytes）",
-                downloaded
-            );
-            hasher.update(&chunk);
-            file.write_all(&chunk)
-                .await
-                .context("write module temp file")?;
-            on_progress(ModuleDownloadProgress { downloaded, total });
-        }
+        let data = acquire_archive(
+            spec,
+            raw_url,
+            source,
+            expected_size,
+            expected_sha256,
+            &cancel,
+            &mut on_progress,
+        )
+        .await?;
+        ensure!(!cancel.load(Ordering::Acquire), "已取消下载");
+        let actual_sha = expected_sha256.to_ascii_lowercase();
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&part_path)
+            .await?;
+        file.write_all(&data).await?;
         file.flush().await?;
         drop(file);
-
-        let actual_sha = hex::encode(hasher.finalize());
-        ensure!(
-            actual_sha.eq_ignore_ascii_case(expected_sha256),
-            "模块 SHA-256 校验失败（期望 {expected_sha256}，实际 {actual_sha}）"
-        );
-        if cancel.load(Ordering::Acquire) {
-            bail!("已取消下载");
-        }
+        drop(data);
 
         let part_clone = part_path.clone();
         let extract_clone = extract_dir.clone();
@@ -1372,5 +1482,33 @@ mod tests {
             sanitize_zip_rel_path("sub/ok.txt").unwrap(),
             PathBuf::from("sub").join("ok.txt")
         );
+    }
+}
+
+#[cfg(test)]
+mod archive_tests {
+    use super::*;
+    #[test]
+    fn rejects_html_and_wrong_hash() {
+        assert!(verify_archive(b"<html>", "bad").is_err());
+        assert!(verify_archive(b"PK\x03\x04", "bad").is_err());
+        assert!(http_problem(404).contains("未公开"));
+    }
+    #[test]
+    fn check_supplied_bundle() {
+        let spec = &BUILTIN_MODULES[0];
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../module-cache")
+            .join(spec.asset_name);
+        if !path.is_file() {
+            return;
+        }
+        let data = fs::read(&path).unwrap();
+        verify_archive(&data, spec.sha256).unwrap();
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let installed =
+            install_local_zip_into(spec, &path, &root, env!("CARGO_PKG_VERSION")).unwrap();
+        assert!(installed.is_file());
+        fs::remove_dir_all(root).unwrap();
     }
 }

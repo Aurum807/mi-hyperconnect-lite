@@ -10,3 +10,5 @@ FIX_PLAN*.md
 Xiaomi/
 official/
 components.lock.json
+
+/module-cache/
