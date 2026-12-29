@@ -38,6 +38,8 @@ const INCOMING: &[&str] = &[
     crate::protocol::service::MISHARE_TRANSFER,
     crate::protocol::service::PC_MISHARE_BASIC,
     crate::protocol::service::PC_MISHARE_TRANSFER,
+    #[cfg(target_vendor = "apple")]
+    crate::protocol::service::APPLE_MISHARE_TRANSFER,
     crate::protocol::service::CLIPBOARD_LOCAL,
 ];
 
@@ -148,6 +150,8 @@ struct SessionInner {
     commands: mpsc::Sender<Command>,
     events: broadcast::Sender<SessionEvent>,
     peer_short: Mutex<String>,
+    peer_pin: Mutex<Option<String>>,
+    peer_label: Mutex<Option<(String, u32)>>,
     peer_lan: Mutex<Option<PeerLanInfo>>,
     peer_lan_port: Mutex<Option<u16>>,
     peer_services: Mutex<BTreeMap<String, Vec<u8>>>,

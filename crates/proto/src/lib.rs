@@ -36,6 +36,8 @@ pub mod service {
     pub const MISHARE_TRANSFER: &str = "com.miui.mishare.connectivity:miLyraShareTransfer";
     pub const PC_MISHARE_BASIC: &str = "pcmanager:miShareBasic";
     pub const PC_MISHARE_TRANSFER: &str = "pcmanager:miLyraShareTransfer";
+    // HyperOS uses the case-sensitive app name below for iPad and MacBook peers.
+    pub const APPLE_MISHARE_TRANSFER: &str = "com.xiaomi.hyperConnect:miLyraShareTransfer";
 
     pub const TRUST_PAIR: u32 = 16;
     pub const TRUST_MISHARE: u32 = 48;

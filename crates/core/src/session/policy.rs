@@ -66,6 +66,7 @@ fn requirement(service: &str) -> LinkRequirement {
             | service::MISHARE_TRANSFER
             | service::PC_MISHARE_BASIC
             | service::PC_MISHARE_TRANSFER
+            | service::APPLE_MISHARE_TRANSFER
     ) {
         LinkRequirement::LanOrDirect
     } else {
@@ -90,4 +91,27 @@ pub(crate) fn check(service: &str, kind: LinkKind) -> Result<()> {
         return Ok(());
     }
     Err(policy.missing())
+}
+
+#[cfg(all(test, target_vendor = "apple"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hyperos_apple_transfer_has_an_exact_name_and_requires_a_data_link() {
+        const OBSERVED: &str = "com.xiaomi.hyperConnect:miLyraShareTransfer";
+        assert_eq!(service::APPLE_MISHARE_TRANSFER, OBSERVED);
+        assert!(crate::session::INCOMING.contains(&OBSERVED));
+        assert!(!crate::session::INCOMING.contains(&"com.xiaomi.hyperconnect:miLyraShareTransfer"));
+        assert!(!crate::session::INCOMING.contains(&"com.xiaomi.hyperConnect:unknown"));
+        for name in [
+            OBSERVED,
+            service::PC_MISHARE_TRANSFER,
+            service::MISHARE_TRANSFER,
+        ] {
+            assert!(check(name, LinkKind::Lan).is_ok());
+            assert!(check(name, LinkKind::Direct).is_ok());
+            assert!(check(name, LinkKind::Ble).is_err());
+        }
+    }
 }

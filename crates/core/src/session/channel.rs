@@ -255,6 +255,30 @@ mod tests {
         (channel, cmd_rx)
     }
 
+    #[cfg(target_vendor = "apple")]
+    impl Channel {
+        /// Script an SDK peer for receive tests, checking every outgoing frame.
+        pub(crate) fn scripted_peer(
+            steps: Vec<(Vec<u8>, Vec<ChannelEvent>)>,
+        ) -> (Self, tokio::task::JoinHandle<()>) {
+            let (channel, mut rx) = test_channel(4);
+            let events = channel.inner.events.clone();
+            let task = tokio::spawn(async move {
+                for (expected, replies) in steps {
+                    let Some(MediaCommand::Send(bytes, _, done)) = rx.recv().await else {
+                        panic!("missing control frame");
+                    };
+                    assert_eq!(bytes, media::application_data(&expected));
+                    done.send(Ok(())).unwrap();
+                    for reply in replies {
+                        events.send(reply).unwrap();
+                    }
+                }
+            });
+            (channel, task)
+        }
+    }
+
     #[tokio::test]
     async fn update_key_succeeds_even_when_command_queue_is_full() {
         let (commands, _cmd_rx) = mpsc::channel(1);
