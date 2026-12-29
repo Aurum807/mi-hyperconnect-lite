@@ -3189,7 +3189,7 @@ self.start_official_extract(
                 .inner_margin(egui::Margin::symmetric(12, 8));
             frame.show(ui, |ui| {
                 ui.set_width((width - 26.0).max(180.0));
-                if mirror_status_row(ui, &name).clicked()
+                if mirror_status_row(ui, name).clicked()
                     && let Some(d) = &self.daemon
                 {
                     let _ = d.tx.try_send(DaemonCommand::StopMirror);
