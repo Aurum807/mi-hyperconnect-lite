@@ -2307,7 +2307,7 @@ dependencies = [
 
 [[package]]
 name = "mi-core"
-version = "2.6.0"
+version = "2.6.1"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -2348,7 +2348,7 @@ dependencies = [
 
 [[package]]
 name = "mi-hyperconnect"
-version = "2.6.0"
+version = "2.6.1"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -2358,6 +2358,7 @@ dependencies = [
  "directories",
  "eframe",
  "egui",
+ "find-msvc-tools",
  "hex",
  "if-addrs",
  "image",
@@ -2381,7 +2382,7 @@ dependencies = [
 
 [[package]]
 name = "mi-proto"
-version = "2.6.0"
+version = "2.6.1"
 dependencies = [
  "aes-gcm",
  "anyhow",
