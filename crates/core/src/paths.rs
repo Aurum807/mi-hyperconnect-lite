@@ -96,8 +96,29 @@ pub fn logs_dir() -> PathBuf {
     data_dir().join("logs")
 }
 
+pub fn host_platform() -> &'static str {
+    if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
+        "windows-aarch64"
+    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        "windows-x86_64"
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        "linux-aarch64"
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        "linux-x86_64"
+    } else {
+        std::env::consts::OS
+    }
+}
+
 pub fn modules_dir() -> PathBuf {
-    data_dir().join("modules")
+    let base = data_dir().join("modules");
+    // Isolate Windows ARM64 installed modules, rollback backups, staging temp,
+    // and runtime caches from x64 installations sharing %LOCALAPPDATA%.
+    if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
+        base.join("windows-aarch64")
+    } else {
+        base
+    }
 }
 
 pub fn config_file() -> PathBuf {

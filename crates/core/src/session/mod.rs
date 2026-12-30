@@ -27,10 +27,15 @@ pub(crate) use crate::protocol::service::{
     CAST as CAST_SERVICE, NETWORKING, TRUST_MISHARE, TRUST_PAIR,
 };
 pub use crate::transport::link::LinkKind;
-pub(crate) use crate::transport::link::{MEDIUM_BLE, MEDIUM_LAN, MEDIUM_LAN1, MEDIUM_P2P};
+pub(crate) use crate::transport::link::{MEDIUM_LAN, MEDIUM_LAN1, MEDIUM_P2P};
 use lifecycle::Lifecycle;
 pub use lifecycle::SessionState;
+pub const NOTICE_TRANS: &str = "com.milink.service:NotificationTrans";
+pub const NOTICE_A2A: &str = "com.aios.osbot:assistantA2a";
+pub const PHONE_PREVIEW: &str = "com.android.camera:cameraPreviewService";
 const INCOMING: &[&str] = &[
+    NOTICE_TRANS,
+    NOTICE_A2A,
     crate::protocol::service::CAST,
     crate::protocol::service::CAMERA_METADATA,
     crate::protocol::service::CAMERA_P2P,
@@ -58,6 +63,8 @@ pub struct ConnectOptions {
     /// Allow upgrading an active LAN file transfer to Wi-Fi Direct / P2P SoftAP.
     /// Defaults to `false` so LAN/personal-hotspot links remain primary unless opted in.
     pub prefer_p2p_upgrade: bool,
+    /// Selected WLAN was already serving an infrastructure connection at discovery.
+    pub wlan_occupied: bool,
     pub publish_mishare: bool,
     /// Publish the notification service used by the phone's device-info filter.
     pub publish_notifications: bool,
@@ -82,8 +89,9 @@ impl Default for ConnectOptions {
             wifi_capabilities: None,
             p2p_device_address: None,
             prefer_p2p_upgrade: false,
+            wlan_occupied: false,
             publish_mishare: true,
-            publish_notifications: true,
+            publish_notifications: false,
             build_region: None,
             timeout: Duration::from_secs(30),
             idle_timeout: Duration::from_secs(18),

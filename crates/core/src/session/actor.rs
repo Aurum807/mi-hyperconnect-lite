@@ -791,6 +791,25 @@ impl PhysicalActor {
     }
 
     async fn reap_stale_logicals(&mut self) {
+        // Cancel by full logical ID, even before the media actor has a channel.
+        let abandoned: Vec<_> = self.connections.iter().filter_map(|(&full, c)| {
+            (c.outgoing && !c.closing && !c.channel_ready
+                && c.upgrade == UpgradeState::None
+                && matches!(c.service.as_str(), crate::protocol::service::CAMERA_METADATA
+                    | "com.milink.service:cameraControllerService" | super::PHONE_PREVIEW)
+                && c.reply.as_ref().is_some_and(|r| r.is_closed()))
+                .then_some(full)
+        }).collect();
+        for full in abandoned {
+            if let Some(c) = self.connections.get(&full) {
+                tracing::warn!(target: "session", "[mi-camera] cancelled open service={} authenticated={} media_started={}",
+                    c.service, c.auth.complete(), c.channel.is_some());
+            }
+            self.close_logical_by_full(full, "camera open cancelled");
+        }
+        if let Some(q) = self.waiters.get_mut(crate::protocol::service::CAMERA_METADATA) {
+            q.retain(|w| !w.is_closed());
+        }
         let now = Instant::now();
         let expired_unauth: Vec<u32> = self
             .connections

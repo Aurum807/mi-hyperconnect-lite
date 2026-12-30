@@ -2307,7 +2307,7 @@ dependencies = [
 
 [[package]]
 name = "mi-core"
-version = "2.6.0"
+version = "2.7.0-dev.20"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -2330,6 +2330,7 @@ dependencies = [
  "prost",
  "rand 0.8.8",
  "reqwest",
+ "semver",
  "serde",
  "serde_json",
  "sha1",
@@ -2341,14 +2342,13 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
- "windows",
  "x509-cert",
  "zeroize",
 ]
 
 [[package]]
 name = "mi-hyperconnect"
-version = "2.6.0"
+version = "2.7.0-dev.20"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -2358,6 +2358,7 @@ dependencies = [
  "directories",
  "eframe",
  "egui",
+ "find-msvc-tools",
  "hex",
  "if-addrs",
  "image",
@@ -2381,7 +2382,7 @@ dependencies = [
 
 [[package]]
 name = "mi-proto"
-version = "2.6.0"
+version = "2.7.0-dev.20"
 dependencies = [
  "aes-gcm",
  "anyhow",

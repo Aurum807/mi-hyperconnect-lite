@@ -209,6 +209,7 @@ pub struct DaemonSnapshot {
     pub lan_pc_advertising: bool,
     pub mirror_active: bool,
     pub mirror_device_name: Option<String>,
+    pub phone_extensions: std::collections::BTreeMap<String, Option<String>>,
     pub logs: std::collections::VecDeque<String>,
 }
 
@@ -232,6 +233,18 @@ impl DaemonSnapshot {
             } => {
                 self.mirror_active = *active;
                 self.mirror_device_name = device_name.clone();
+            }
+            DaemonEvent::PhoneExtensionStateChanged {
+                id,
+                active,
+                device_name,
+            } => {
+                if *active {
+                    self.phone_extensions
+                        .insert(id.clone(), device_name.clone());
+                } else {
+                    self.phone_extensions.remove(id);
+                }
             }
             DaemonEvent::Log(l) => {
                 self.logs.push_back(l.clone());
@@ -259,6 +272,13 @@ impl DaemonSnapshot {
         ];
         if !self.session_state.is_empty() {
             out.push(DaemonEvent::SessionState(self.session_state.clone()));
+        }
+        for (id, dev) in &self.phone_extensions {
+            out.push(DaemonEvent::PhoneExtensionStateChanged {
+                id: id.clone(),
+                active: true,
+                device_name: dev.clone(),
+            });
         }
         for l in &self.logs {
             out.push(DaemonEvent::Log(l.clone()));
@@ -912,7 +932,7 @@ fn should_takeover_running_daemon(
         Some(running_ver) => {
             // Even if the executable path matches (e.g. replaced in-place or via symlink),
             // a strictly newer binary should take over the older running daemon.
-            mi_core::updater::is_newer_version(current_version, running_ver)
+            mi_core::updater::newer_local_build(current_version, running_ver)
         }
     }
 }
@@ -1253,7 +1273,14 @@ pub fn takeover_older_daemon_if_needed() -> bool {
         .clone()
         .filter(|p| !paths_refer_to_same_exe(p, &current_exe));
 
-    let _ = send_shutdown_to_endpoint(&ep);
+    // A stale endpoint or failed authentication must never trigger process cleanup.
+    if !send_shutdown_to_endpoint(&ep) {
+        tracing::warn!("could not request authenticated shutdown; skipping takeover");
+        return false;
+    }
+    // Retain side-by-side development builds for rollback. Only request graceful exit.
+    let preview = env!("CARGO_PKG_VERSION").contains('-')
+        || ep.version.as_deref().is_some_and(|v| v.contains('-'));
     let mut released = false;
     for _ in 0..35 {
         if let Some(probe) = crate::single_instance::acquire_daemon() {
@@ -1265,7 +1292,7 @@ pub fn takeover_older_daemon_if_needed() -> bool {
     }
 
     #[cfg(target_os = "windows")]
-    if !released
+    if !released && !preview
         && let Some(pid) = ep.pid
         && pid != std::process::id()
         && let Some(ref exe_path) = verified_old_exe
@@ -1288,7 +1315,7 @@ pub fn takeover_older_daemon_if_needed() -> bool {
         {
             remove_endpoint();
         }
-        if let Some(ref old_exe) = verified_old_exe {
+        if !preview && let Some(ref old_exe) = verified_old_exe {
             #[cfg(target_os = "windows")]
             {
                 let remaining_targets: Vec<(u32, PathBuf)> =
@@ -1757,6 +1784,23 @@ mod tests {
             Some(&new_path)
         ));
 
+        for (next, running, expected) in [
+            ("2.7.0-dev.10", "2.7.0-dev.9", true),
+            ("2.7.0-dev.15", "2.7.0-dev.14", true),
+            ("2.7.0-dev.15", "2.7.0-dev.15", false),
+            ("2.7.0-dev.14", "2.7.0-dev.15", false),
+            ("2.7.0", "2.7.0-dev.15", true),
+            ("2.7.0-dev.15", "2.7.0", false),
+            ("2.7.0", "bad", false),
+        ] {
+            let endpoint = IpcEndpoint {
+                version: Some(running.into()),
+                ..older.clone()
+            };
+            for path in [&old_path, &new_path] {
+                assert_eq!(should_takeover_running_daemon(&endpoint, next, Some(path)), expected);
+            }
+        }
         // Same executable path: allow takeover only when running version is strictly older.
         assert!(should_takeover_running_daemon(
             &older,
@@ -1813,5 +1857,31 @@ mod tests {
         assert!(dev_exe.exists());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn daemon_snapshot_tracks_phone_extension_states() {
+        let mut snap = DaemonSnapshot::default();
+        snap.apply(&DaemonEvent::PhoneExtensionStateChanged {
+            id: "mi-notify".into(),
+            active: true,
+            device_name: Some("Xiaomi 17 Pro".into()),
+        });
+        assert_eq!(
+            snap.phone_extensions.get("mi-notify"),
+            Some(&Some("Xiaomi 17 Pro".into()))
+        );
+        let replayed = snap.events();
+        assert!(replayed.iter().any(|ev| matches!(
+            ev,
+            DaemonEvent::PhoneExtensionStateChanged { id, active: true, device_name: Some(name) }
+                if id == "mi-notify" && name == "Xiaomi 17 Pro"
+        )));
+        snap.apply(&DaemonEvent::PhoneExtensionStateChanged {
+            id: "mi-notify".into(),
+            active: false,
+            device_name: None,
+        });
+        assert!(!snap.phone_extensions.contains_key("mi-notify"));
     }
 }

@@ -121,12 +121,20 @@ struct GithubAssetDto {
 }
 
 /// Platform archive uploaded by GitHub Actions release workflow.
-pub fn expected_asset_name() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "mi-hyperconnect-win64.zip"
-    } else {
-        "mi-hyperconnect-linux-x86_64.tar.gz"
+pub fn expected_asset_name_for(os: &str, arch: &str) -> &'static str {
+    match (os, arch) {
+        ("windows", "x86_64") => "mi-hyperconnect-win64.zip",
+        ("windows", "aarch64") => "mi-hyperconnect-win-arm64.zip",
+        ("linux", "x86_64") => "mi-hyperconnect-linux-x86_64.tar.gz",
+        ("linux", "aarch64") => "mi-hyperconnect-linux-aarch64.tar.gz",
+        ("windows", _) => "mi-hyperconnect-win64.zip",
+        _ => "mi-hyperconnect-linux-x86_64.tar.gz",
     }
+}
+
+/// Platform archive for the currently running binary's OS and CPU architecture.
+pub fn expected_asset_name() -> &'static str {
+    expected_asset_name_for(std::env::consts::OS, std::env::consts::ARCH)
 }
 
 /// Parses a stable `major.minor.patch` version string (with optional leading `v`/`V`).
@@ -156,8 +164,15 @@ fn parse_numeric_part(s: &str) -> Option<u64> {
 }
 
 pub fn is_newer_version(latest: &str, current: &str) -> bool {
-    match (parse_semver(latest), parse_semver(current)) {
-        (Some(l), Some(c)) => l > c,
+    // The public update feed still offers stable builds only.
+    parse_semver(latest).is_some() && newer_local_build(latest, current)
+}
+
+/// Local launches can be prereleases. Build metadata never changes precedence.
+pub fn newer_local_build(candidate: &str, running: &str) -> bool {
+    let parse = |v: &str| semver::Version::parse(v.trim().trim_start_matches(['v', 'V']));
+    match (parse(candidate), parse(running)) {
+        (Ok(next), Ok(old)) => next.cmp_precedence(&old).is_gt(),
         _ => false,
     }
 }
@@ -371,9 +386,10 @@ fn apply_client_defaults(
         .https_only(true)
         .redirect(redirect_policy())
         .user_agent(format!(
-            "MiHyperConnectLite/{} ({})",
+            "MiHyperConnectLite/{} ({}-{})",
             env!("CARGO_PKG_VERSION"),
-            std::env::consts::OS
+            std::env::consts::OS,
+            std::env::consts::ARCH
         ));
     if let Some(proxy_url) = detect_system_proxy(source)
         && let Ok(proxy) = reqwest::Proxy::all(&proxy_url)
@@ -897,6 +913,12 @@ try {
 
     let new_exe = find_exe_recursive(&stage_dir, "mi-hyperconnect.exe")
         .ok_or_else(|| anyhow::anyhow!("更新包内未找到 mi-hyperconnect.exe"))?;
+    if let Some(expected_arch) = crate::pe::expected_native_pe_arch()
+        && let Err(err) = verify_update_binary_arch(&new_exe, &current_exe, expected_arch)
+    {
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        return Err(err);
+    }
     let ver_out = std::process::Command::new(&new_exe)
         .arg("--version")
         .creation_flags(CREATE_NO_WINDOW)
@@ -1023,9 +1045,26 @@ function Remove-SelfScript {
     Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
 }
 
+function Get-PeMachine([string]$Path) {
+    $fs = [System.IO.File]::OpenRead($Path)
+    try {
+        if ($fs.Length -lt 64) { return -1 }
+        $br = New-Object System.IO.BinaryReader($fs)
+        if ($br.ReadUInt16() -ne 0x5A4D) { return -1 }
+        $fs.Position = 0x3C
+        $peOff = $br.ReadInt32()
+        if ($peOff -lt 0 -or ($peOff + 6) -gt $fs.Length) { return -1 }
+        $fs.Position = $peOff
+        if ($br.ReadUInt32() -ne 0x00004550) { return -1 }
+        return [int]$br.ReadUInt16()
+    } finally {
+        $fs.Dispose()
+    }
+}
+
 Write-ApplyLog "Self-install started: target=$TargetExe new=$NewExe stage=$StageDir currentPid=$CurrentPid zip=$ZipPath"
 
-# Write-permission / presence precheck before stopping anything: on failure
+# Write-permission / presence / PE-architecture precheck before stopping anything: on failure
 # the old version keeps running untouched and StageDir is retained.
 $precheckError = $null
 if (-not (Test-Path -LiteralPath $NewExe)) {
@@ -1033,6 +1072,15 @@ if (-not (Test-Path -LiteralPath $NewExe)) {
 } elseif (-not (Test-Path -LiteralPath $TargetExe)) {
     $precheckError = "找不到当前程序：" + $TargetExe
 } else {
+    $newMachine = Get-PeMachine $NewExe
+    $targetMachine = Get-PeMachine $TargetExe
+    if ($newMachine -le 0 -or $targetMachine -le 0 -or $newMachine -ne $targetMachine) {
+        $newHex = ("0x{0:X4}" -f $newMachine)
+        $targetHex = ("0x{0:X4}" -f $targetMachine)
+        $precheckError = "架构不匹配，已拒绝跨架构覆盖：当前程序 PE Machine=$targetHex，更新包 PE Machine=$newHex。"
+    }
+}
+if (-not $precheckError) {
     $probe = Join-Path $TargetDir (".mi-hc-update-write-probe-" + $PID + ".tmp")
     try {
         [System.IO.File]::WriteAllText($probe, "probe")
@@ -1224,6 +1272,34 @@ try {
     Ok(())
 }
 
+/// Verifies that the extracted update binary matches the expected native Windows PE
+/// architecture and matches the currently running executable, preventing cross-arch overwrite.
+pub fn verify_update_binary_arch(
+    new_exe: &Path,
+    current_exe: &Path,
+    expected: crate::pe::PeBinaryArch,
+) -> Result<()> {
+    let new_arch = crate::pe::inspect_pe_file(new_exe)
+        .with_context(|| format!("读取更新程序 PE 头失败：{}", new_exe.display()))?;
+    ensure!(
+        new_arch == expected,
+        "更新包架构不匹配，已拒绝安装（预期 {}，更新包为 {}）",
+        crate::pe::pe_machine_name(expected),
+        crate::pe::pe_machine_name(new_arch)
+    );
+    if current_exe.is_file() {
+        let cur_arch = crate::pe::inspect_pe_file(current_exe)
+            .with_context(|| format!("读取当前程序 PE 头失败：{}", current_exe.display()))?;
+        ensure!(
+            cur_arch == new_arch,
+            "禁止跨架构覆盖当前程序（当前为 {}，更新包为 {}）",
+            crate::pe::pe_machine_name(cur_arch),
+            crate::pe::pe_machine_name(new_arch)
+        );
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "windows")]
 fn find_exe_recursive(dir: &Path, name: &str) -> Option<PathBuf> {
     let entries = std::fs::read_dir(dir).ok()?;
@@ -1256,6 +1332,9 @@ mod tests {
 
     #[test]
     fn semver_parsing_and_comparison() {
+        assert!(is_newer_version("v2.7.0", "2.7.0-dev.15"));
+        assert!(!is_newer_version("v2.7.0-dev.15", "2.7.0-dev.14"));
+        assert!(!newer_local_build("2.7.0+build2", "2.7.0+build1"));
         assert_eq!(parse_semver("v2.4.0"), Some((2, 4, 0)));
         assert_eq!(parse_semver("V10.0.12"), Some((10, 0, 12)));
         assert_eq!(parse_semver("2.3.2"), Some((2, 3, 2)));
@@ -1511,5 +1590,105 @@ mod tests {
             assert!(msg.contains("拒绝未经校验"), "{source:?}: {msg}");
             assert!(!dest_created, "{source:?}: dest dir must not be created");
         }
+    }
+
+    #[test]
+    fn asset_selection_handles_x64_and_arm64() {
+        assert_eq!(
+            expected_asset_name_for("windows", "x86_64"),
+            "mi-hyperconnect-win64.zip"
+        );
+        assert_eq!(
+            expected_asset_name_for("windows", "aarch64"),
+            "mi-hyperconnect-win-arm64.zip"
+        );
+        assert_eq!(
+            expected_asset_name_for("linux", "x86_64"),
+            "mi-hyperconnect-linux-x86_64.tar.gz"
+        );
+        assert_eq!(
+            expected_asset_name_for("linux", "aarch64"),
+            "mi-hyperconnect-linux-aarch64.tar.gz"
+        );
+
+        let h_arm = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let h_x64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let sums = format!(
+            "{h_x64}  mi-hyperconnect-win64.zip\n{h_arm}  mi-hyperconnect-win-arm64.zip\n"
+        );
+        assert_eq!(
+            parse_sha256sums(&sums, "mi-hyperconnect-win-arm64.zip"),
+            Some(h_arm.to_owned())
+        );
+        assert_eq!(
+            parse_sha256sums(&sums, "mi-hyperconnect-win64.zip"),
+            Some(h_x64.to_owned())
+        );
+
+        let ok = br#"{
+            "tag_name": "v2.8.0",
+            "name": "v2.8.0 Release",
+            "body": "ARM64 + x64",
+            "published_at": "2026-12-30T10:00:00Z",
+            "html_url": "https://github.com/Aurum807/mi-hyperconnect-lite/releases/tag/v2.8.0",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {"name": "mi-hyperconnect-win64.zip", "browser_download_url": "https://github.com/Aurum807/mi-hyperconnect-lite/releases/download/v2.8.0/mi-hyperconnect-win64.zip", "size": 5000},
+                {"name": "mi-hyperconnect-win-arm64.zip", "browser_download_url": "https://github.com/Aurum807/mi-hyperconnect-lite/releases/download/v2.8.0/mi-hyperconnect-win-arm64.zip", "size": 4800},
+                {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/Aurum807/mi-hyperconnect-lite/releases/download/v2.8.0/SHA256SUMS.txt", "size": 256}
+            ]
+        }"#;
+        let arm_info = parse_release_json(ok, "mi-hyperconnect-win-arm64.zip")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            arm_info.asset.unwrap().name,
+            "mi-hyperconnect-win-arm64.zip"
+        );
+        let x64_info = parse_release_json(ok, "mi-hyperconnect-win64.zip")
+            .unwrap()
+            .unwrap();
+        assert_eq!(x64_info.asset.unwrap().name, "mi-hyperconnect-win64.zip");
+    }
+
+    #[test]
+    fn verify_update_binary_arch_blocks_cross_arch_overwrite() {
+        let dir = std::env::temp_dir().join(format!("mi-upd-pe-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let x64_exe = dir.join("x64.exe");
+        let arm64_exe = dir.join("arm64.exe");
+        std::fs::write(
+            &x64_exe,
+            crate::pe::synthetic_pe(crate::pe::IMAGE_FILE_MACHINE_AMD64, None),
+        )
+        .unwrap();
+        std::fs::write(
+            &arm64_exe,
+            crate::pe::synthetic_pe(crate::pe::IMAGE_FILE_MACHINE_ARM64, None),
+        )
+        .unwrap();
+
+        assert!(
+            verify_update_binary_arch(&arm64_exe, &arm64_exe, crate::pe::PeBinaryArch::NativeArm64)
+                .is_ok()
+        );
+        assert!(
+            verify_update_binary_arch(&x64_exe, &x64_exe, crate::pe::PeBinaryArch::NativeAmd64)
+                .is_ok()
+        );
+        assert!(
+            verify_update_binary_arch(&x64_exe, &arm64_exe, crate::pe::PeBinaryArch::NativeArm64)
+                .is_err()
+        );
+        assert!(
+            verify_update_binary_arch(&arm64_exe, &x64_exe, crate::pe::PeBinaryArch::NativeAmd64)
+                .is_err()
+        );
+        assert!(
+            verify_update_binary_arch(&x64_exe, &arm64_exe, crate::pe::PeBinaryArch::NativeAmd64)
+                .is_err()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

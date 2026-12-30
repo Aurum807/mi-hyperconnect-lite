@@ -70,16 +70,6 @@ impl Session {
                         let _ = session.close().await;
                         anyhow::bail!("connection cancelled");
                     }
-                    if let Err(error) = session.publish_camera_services().await {
-                        tracing::warn!(
-                            target: "session",
-                            "[session] publish camera services failed: {error:#}"
-                        );
-                    }
-                    if *cancelled.borrow() {
-                        let _ = session.close().await;
-                        anyhow::bail!("connection cancelled");
-                    }
                     Ok(session)
                 }
                 Ok(Err(_)) => {
@@ -92,63 +82,6 @@ impl Session {
                 }
             },
         }
-    }
-
-    /// Opens an authenticated Lyra session over BLE GATT to `device`.
-    pub async fn connect_ble(
-        account: &Account,
-        device: &crate::ble::BleDevice,
-        options: ConnectOptions,
-    ) -> Result<Self> {
-        let timeout = options.timeout;
-        let channel = crate::transport::ble::connect_gatt(device.bt_address, timeout)
-            .await
-            .with_context(|| format!("connect BLE GATT to {} ({})", device.name, device.address))?;
-        let link = crate::transport::ble::BleLink::new(device.address.clone(), channel);
-        let endpoint = DeviceEndpoint {
-            local_ip: Ipv4Addr::UNSPECIFIED,
-            ip: Ipv4Addr::UNSPECIFIED,
-            port: 0,
-            name: device.name.clone(),
-            device_type: u32::from(device.advertisement.device_type),
-            instance: format!("ble:{}", device.address),
-        };
-        let (session, waiting) = Self::start_link(account, &endpoint, options, Box::new(link))?;
-        match tokio::time::timeout(timeout, waiting).await {
-            Ok(Ok(Ok(()))) => Ok(session),
-            Ok(Ok(Err(err))) => {
-                let _ = session.close().await;
-                Err(err)
-            }
-            Ok(Err(_)) => {
-                let _ = session.close().await;
-                anyhow::bail!("BLE connection ended before Networking came online")
-            }
-            Err(_) => {
-                let _ = session.close().await;
-                anyhow::bail!("BLE connection timed out waiting for Networking response");
-            }
-        }
-    }
-
-    /// Accepts an inbound authenticated Lyra session over an already-open BLE GATT server channel.
-    pub fn accept_ble(
-        account: &Account,
-        peer_address: String,
-        peer_name: String,
-        channel: crate::transport::ble::BleChannel,
-        options: ConnectOptions,
-    ) -> Result<(Self, oneshot::Receiver<Result<()>>)> {
-        let link = crate::transport::ble::BleLink::new(peer_address.clone(), channel);
-        let endpoint = DeviceEndpoint {
-            local_ip: Ipv4Addr::UNSPECIFIED,
-            ip: Ipv4Addr::UNSPECIFIED,
-            port: 0,
-            name: peer_name,
-            device_type: 1,
-            instance: format!("ble-in:{peer_address}"),
-        };
-        Self::start_link_with_role(account, &endpoint, options, Box::new(link), true)
     }
 
     /// Accepts an inbound authenticated Lyra session over an already-accepted LAN KCP link
@@ -251,69 +184,6 @@ impl Session {
         *crate::common::lock_or_recover(&session.inner.actor_abort, "session.actor_abort") =
             Some(handle.abort_handle());
         Ok((session, waiting))
-    }
-
-    #[cfg(target_os = "linux")]
-    #[allow(dead_code)]
-    fn hotspot_endpoint(&self, preferred_local_ip: Option<Ipv4Addr>) -> Option<DeviceEndpoint> {
-        if self.state().kind() != Some(super::LinkKind::Ble) {
-            return None;
-        }
-        let port =
-            (*crate::common::lock_or_recover(&self.inner.peer_lan_port, "session.peer_lan_port"))?;
-        let (local_ip, ip) =
-            crate::discovery::find_default_gateway_for_lan(preferred_local_ip).ok()??;
-        Some(DeviceEndpoint {
-            local_ip,
-            ip,
-            port,
-            ..self.inner.endpoint.clone()
-        })
-    }
-
-    #[cfg(target_os = "linux")]
-    #[allow(dead_code)]
-    async fn probe_hotspot(
-        account: &Account,
-        endpoint: &DeviceEndpoint,
-        options: ConnectOptions,
-        cancelled: &mut tokio::sync::watch::Receiver<bool>,
-    ) -> Option<Self> {
-        let DeviceEndpoint {
-            local_ip, ip, port, ..
-        } = endpoint;
-        tracing::info!(
-            target: "session",
-            "[session] smart BLE -> probing hotspot gateway LAN: local={local_ip} peer={ip}:{port}",
-        );
-        // Cancel the LAN actor explicitly without shortening subsequent channel timeouts.
-        let (stop, rx) = tokio::sync::watch::channel(false);
-        let probe = Self::connect_cancellable(account, endpoint, options, rx);
-        tokio::pin!(probe);
-        tokio::select! {
-            biased;
-            reason = tokio::time::timeout(Duration::from_secs(2), wait_cancelled(cancelled)) => {
-                stop.send_replace(true);
-                let _ = probe.await;
-                if reason.is_err() {
-                    tracing::info!(target: "session",
-                        "[session] smart BLE -> hotspot gateway {ip}:{port} timed out; falling back to P2P");
-                }
-                None
-            }
-            result = &mut probe => match result {
-                Ok(lan) => {
-                    tracing::info!(target: "session",
-                        "[session] smart BLE -> hotspot gateway LAN connected: local={local_ip} peer={ip}:{port}");
-                    Some(lan)
-                }
-                Err(error) => {
-                    tracing::info!(target: "session",
-                        "[session] smart BLE -> hotspot gateway {ip}:{port} failed ({error:#}); falling back to P2P");
-                    None
-                }
-            },
-        }
     }
 
     pub fn account(&self) -> &Account {
@@ -643,15 +513,98 @@ impl Session {
         wait.await
             .context("Networking closed before clipboard state updated")
     }
-    /// Publish the PC-side hardware service after Networking is up. Doing it
-    /// in the initial NetworkDevice makes the phone open a reverse logical
-    /// while the Physical/auth handshake is still in flight.
-    pub(crate) async fn publish_camera_services(&self) -> Result<()> {
-        self.set_service("com.milink.service", "distributedHardware", Some(&[]))
+    pub async fn extension_advertise(&self, service: &str, on: bool) -> Result<()> {
+        anyhow::ensure!(
+            matches!(
+                service,
+                super::NOTICE_TRANS
+                    | super::NOTICE_A2A
+                    | crate::protocol::service::CAMERA_METADATA
+                    | crate::protocol::service::CAMERA_COMMAND
+            ),
+            "unsupported extension"
+        );
+        let (app, name) = service.split_once(':').context("invalid service")?;
+        let data: &[u8] = if service == crate::protocol::service::CAMERA_COMMAND {
+            &[1, 1, 1, 1]
+        } else {
+            &[]
+        };
+        self.set_service(app, name, on.then_some(data)).await
+    }
+    pub async fn extension_accept(&self, service: &str) -> Result<Channel> {
+        anyhow::ensure!(
+            matches!(
+                service,
+                super::NOTICE_TRANS | super::NOTICE_A2A | crate::protocol::service::CAMERA_METADATA
+            ),
+            "unsupported extension"
+        );
+        self.accept_channel(service).await
+    }
+    pub async fn query_phone_camera(&self, channel: &Channel) -> Result<usize> {
+        use crate::protocol::messages::camera::{
+            CameraEnvelope, METADATA_CATEGORY, metadata_request,
+        };
+        use prost::Message as _;
+        anyhow::ensure!(
+            channel.service() == crate::protocol::service::CAMERA_METADATA,
+            "不是硬件元数据通道"
+        );
+        let mut rx = channel.subscribe();
+        channel
+            .send(&metadata_request(
+                &self.account().short_id(),
+                self.account().device_type as u64,
+            ))
             .await?;
-        self.set_service("com.milink.service", "cameraCommand", Some(&[1, 1, 1, 1]))
-            .await?;
-        Ok(())
+        loop {
+            let super::ChannelEvent::Data(bytes) = rx.recv().await? else {
+                anyhow::bail!("元数据通道已断开")
+            };
+            if bytes.len() > 1024 * 1024 {
+                continue;
+            }
+            let Ok(env) = CameraEnvelope::decode(bytes.as_slice()) else {
+                continue;
+            };
+            if env.category() != METADATA_CATEGORY || env.seq_id() != 1 {
+                continue;
+            }
+            let Some(body) = env.body else {
+                continue;
+            };
+            if body.action() != 4 {
+                continue;
+            }
+            return Ok(body
+                .hardware
+                .iter()
+                .filter(|h| h.kind() == 2 && h.owner() == "com.xiaomi.vtcamera")
+                .count());
+        }
+    }
+    pub fn camera_services(&self) -> [bool; 4] {
+        [
+            crate::protocol::service::CAMERA_METADATA,
+            crate::protocol::service::CAMERA_COMMAND,
+            "com.milink.service:cameraControllerService",
+            super::PHONE_PREVIEW,
+        ].map(|name| self.peer_service_data(name).is_some())
+    }
+    pub async fn camera_discovery_channel(&self) -> Result<Channel> {
+        let name = crate::protocol::service::CAMERA_METADATA;
+        anyhow::ensure!(self.peer_service_data(name).is_some(), "手机未公布硬件服务");
+        self.open_channel(name, super::TRUST_PAIR, self.sdk_platform()).await
+    }
+    pub async fn camera_controller_channel(&self) -> Result<Channel> {
+        let name = "com.milink.service:cameraControllerService";
+        anyhow::ensure!(self.peer_service_data(name).is_some(), "手机未公布相机控制服务");
+        self.open_channel(name, super::TRUST_PAIR, self.sdk_platform()).await
+    }
+    pub async fn request_phone_preview(&self) -> Result<Channel> {
+        self.open_channel(super::PHONE_PREVIEW, super::TRUST_PAIR, self.sdk_platform())
+            .await
     }
     /// Advertise service withdrawal while Networking is still usable before closing on logout.
     pub async fn close_for_logout(&self) -> Result<()> {

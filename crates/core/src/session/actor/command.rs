@@ -303,7 +303,7 @@ impl PhysicalActor {
     ) {
         if self.session.peer_ip().is_unspecified() || self.session.local_ip().is_unspecified() {
             let _ = reply.send(Err(anyhow::anyhow!(
-                "BLE same-account connection established; negotiate and connect Wi-Fi Direct before opening services"
+                "Session route is not ready: a local and a peer IP address are required before opening services"
             )));
             return;
         }
@@ -366,6 +366,24 @@ impl PhysicalActor {
     }
 
     fn update_service(&mut self, app: &str, name: &str, data: Option<&[u8]>) -> Result<()> {
+        if data.is_none() {
+            let key = format!("{app}:{name}");
+            if matches!(
+                key.as_str(),
+                crate::session::NOTICE_TRANS
+                    | crate::session::NOTICE_A2A
+                    | crate::protocol::service::CAMERA_METADATA
+            ) {
+                self.waiters.remove(&key);
+                if let Some(channels) = self.accepted.remove(&key) {
+                    for ch in channels {
+                        tokio::spawn(async move {
+                            let _ = ch.close().await;
+                        });
+                    }
+                }
+            }
+        }
         let mut device = self.own_device.clone();
         device
             .services

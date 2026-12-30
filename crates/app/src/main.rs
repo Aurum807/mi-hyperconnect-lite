@@ -4,6 +4,7 @@
 )]
 
 mod autostart;
+mod blur_glow;
 mod daemon;
 mod diagnostics;
 mod firewall;
@@ -45,10 +46,6 @@ struct Cli {
     /// Print status, active account, and discovered LAN Xiaomi devices.
     #[arg(long)]
     status: bool,
-
-    /// Scan nearby Xiaomi Lyra BLE devices for SECS seconds (non-LAN discovery test).
-    #[arg(long)]
-    ble_scan: Option<u64>,
 
     /// Send one or more files directly to the first discovered Xiaomi device (headless CLI).
     #[arg(long, num_args = 1..)]
@@ -95,8 +92,7 @@ fn main() -> Result<()> {
         }
     }
     // Attach parent console ONLY for CLI commands in Windows Release builds (fixes AUDIT 3.3).
-    let is_cli =
-        cli.status || cli.ble_scan.is_some() || !cli.send.is_empty() || cli.version_verbose;
+    let is_cli = cli.status || !cli.send.is_empty() || cli.version_verbose;
     if is_cli {
         win32_window::attach_parent_console();
     }
@@ -134,76 +130,6 @@ fn main() -> Result<()> {
             ..AppConfig::default()
         }
     };
-
-    if let Some(secs) = cli.ble_scan {
-        let rt = tokio::runtime::Runtime::new()?;
-        rt.block_on(async move {
-            let store = AccountStore::default_store();
-            let uid = store
-                .active_record()
-                .ok()
-                .flatten()
-                .map(|a| a.user_id)
-                .unwrap_or_default();
-            let dur = Duration::from_secs(secs.clamp(2, 60));
-            println!(
-                "Scanning nearby Xiaomi Lyra BLE devices for {}s (account filter={})...",
-                dur.as_secs(),
-                if uid.is_empty() { "none" } else { "active" }
-            );
-            let (watcher, mut rx) = mi_core::ble::BleWatcher::start(&uid)?;
-            let mut seen = std::collections::BTreeMap::<String, mi_core::ble::BleDevice>::new();
-            let deadline = tokio::time::Instant::now() + dur;
-            let mut diag_tick = tokio::time::interval(Duration::from_secs(2));
-            diag_tick.tick().await;
-            let mut cycled = false;
-            loop {
-                tokio::select! {
-                    _ = tokio::time::sleep_until(deadline) => break,
-                    _ = diag_tick.tick() => {
-                        let st = watcher.stats();
-                        println!(
-                            "  [tick] status={:?} ext={} stopped={} raw_ads={} lyra_ads={} restarts={}",
-                            st.status_code, st.allow_extended, st.stopped, st.raw_ads, st.lyra_ads, st.restarts
-                        );
-                        if !cycled && st.raw_ads == 0 {
-                            cycled = true;
-                            println!("  [tick] raw_ads=0, cycling watcher with ext toggle...");
-                            if let Err(err) = watcher.restart(true) {
-                                println!("  [tick] restart error: {err:#}");
-                            }
-                        }
-                    }
-                    ev = rx.recv() => match ev {
-                        Some(mi_core::ble::BleEvent::Upsert(dev)) => {
-                            let is_new = !seen.contains_key(&dev.address);
-                            if is_new {
-                                println!(
-                                    "  + {} ({}) uuid=0x{:04X} type={} rssi={:?} same_account={:?}",
-                                    dev.name,
-                                    dev.address,
-                                    dev.service_uuid,
-                                    dev.advertisement.device_type,
-                                    dev.rssi,
-                                    dev.advertisement.same_account
-                                );
-                            }
-                            seen.insert(dev.address.clone(), dev);
-                        }
-                        Some(mi_core::ble::BleEvent::Removed { .. }) => {}
-                        None => break,
-                    }
-                }
-            }
-            let st = watcher.stats();
-            println!(
-                "BLE summary: status={:?} ext={} raw_ads={} lyra_ads={} restarts={} found={}",
-                st.status_code, st.allow_extended, st.raw_ads, st.lyra_ads, st.restarts, seen.len()
-            );
-            Ok::<(), anyhow::Error>(())
-        })?;
-        return Ok(());
-    }
 
     if cli.status {
         let rt = tokio::runtime::Runtime::new()?;
@@ -332,8 +258,17 @@ fn main() -> Result<()> {
     if cli.preview_step.is_none() {
         // If an older version's daemon/tray is still running, shut it down and clean up its exe
         // before acquiring the settings lock so the newly launched binary fully takes over.
-        let _ = ipc::takeover_older_daemon_if_needed();
-        let Some(_settings_guard) = single_instance::acquire_settings() else {
+        let took_over = ipc::takeover_older_daemon_if_needed();
+        // The old window releases its lock asynchronously after daemon disconnect.
+        let mut settings_lock = single_instance::acquire_settings();
+        if took_over {
+            for _ in 0..40 {
+                if settings_lock.is_some() { break; }
+                std::thread::sleep(std::time::Duration::from_millis(75));
+                settings_lock = single_instance::acquire_settings();
+            }
+        }
+        let Some(_settings_guard) = settings_lock else {
             let _ = win32_window::focus_existing_window_by_title("小米互联轻量版");
             let _ = ipc::ping_existing_show();
             return Ok(());

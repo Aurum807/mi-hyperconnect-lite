@@ -110,6 +110,10 @@ impl PhysicalActor {
         }) else {
             return;
         };
+        self.close_logical_by_full(full, reason);
+    }
+
+    pub(super) fn close_logical_by_full(&mut self, full: u32, reason: &str) {
         let Some(mut connection) = self.connections.remove(&full) else {
             return;
         };

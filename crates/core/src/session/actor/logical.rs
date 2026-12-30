@@ -62,16 +62,11 @@ enum InboundP2pDecision {
 fn decide_inbound_p2p(
     can_upgrade: bool,
     current_link: crate::session::LinkKind,
-    service: &str,
     request_medium: Option<u64>,
     prefer_p2p_upgrade: bool,
     peer_is_hotspot_gateway: bool,
 ) -> InboundP2pDecision {
-    let requested = can_upgrade
-        && (request_medium == Some(crate::session::MEDIUM_P2P)
-            || (service == crate::protocol::service::PC_MISHARE_TRANSFER
-                && request_medium.is_none()
-                && current_link == crate::session::LinkKind::Ble));
+    let requested = can_upgrade && request_medium == Some(crate::session::MEDIUM_P2P);
     if !requested {
         return InboundP2pDecision::None;
     }
@@ -331,14 +326,14 @@ impl PhysicalActor {
                 .values()
                 .any(|other| other.upgrade.is_client());
         let (local_ip, peer_ip) = self.route_for(c.physical);
-        let prefer_p2p = self.session.prefer_p2p_upgrade();
+        let prefer_p2p = self.session.prefer_p2p_upgrade()
+            && crate::transport::p2p_win::policy_permits_query(self.session.inner.options.wlan_occupied);
         let peer_is_hotspot_gw = current_link == crate::session::LinkKind::Lan
             && prefer_p2p
             && crate::discovery::is_peer_default_gateway(local_ip, peer_ip);
         let p2p_decision = decide_inbound_p2p(
             can_upgrade,
             current_link,
-            &c.service,
             request.medium,
             prefer_p2p,
             peer_is_hotspot_gw,
@@ -384,31 +379,6 @@ impl PhysicalActor {
                     c.full, c.service
                 ));
                 return Ok(true);
-            } else if self.transport.medium() == crate::session::MEDIUM_BLE {
-                tracing::warn!(
-                    target: "session",
-                    "[session] session={} rejecting inbound P2P upgrade channel full={} service={} on BLE: P2P GC capability unavailable",
-                    self.session.log_id(),
-                    c.full,
-                    c.service
-                );
-                let reject = make_service_response(1, Vec::new(), Some(1));
-                self.send_inner(
-                    c,
-                    &LogicalBody::ServiceResponse {
-                        response: reject,
-                        upgrade: None,
-                    },
-                    true,
-                )?;
-                c.quick_peer_port = None;
-                if self.network_full == c.full {
-                    self.reelect_network_full();
-                }
-                self.phase(
-                    "inbound BLE service requested P2P upgrade, but P2P GC capability is disabled; rejected upgrade channel",
-                );
-                return Ok(false);
             } else {
                 self.send_inner(
                     c,
@@ -814,20 +784,6 @@ impl PhysicalActor {
                 "[session] session={} peer LAN info from Networking: ip={ip} port={port} ssid={wifi_ssid:?}",
                 self.session.log_id(),
             );
-        } else if self.transport.kind() == crate::session::LinkKind::Ble {
-            tracing::info!(
-                target: "session",
-                "[session] session={} BLE Networking peer had incomplete LAN info (has_ip={} has_port={} has_ssid={})",
-                self.session.log_id(),
-                lan_ip.is_some(),
-                lan_port.is_some(),
-                wifi_ssid.is_some(),
-            );
-            tracing::debug!(
-                target: "session",
-                "[session] session={} BLE Networking peer had incomplete LAN info: ip={lan_ip:?} port={lan_port:?} ssid={wifi_ssid:?}",
-                self.session.log_id(),
-            );
         }
         let learn_region = self.session.inner.options.build_region.is_none()
             && !region.is_empty()
@@ -876,7 +832,6 @@ pub(super) fn network_transport(c: &LogicalConnection, module: u8, data: &[u8]) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::service;
     use crate::session::{LinkKind, MEDIUM_P2P};
 
     #[test]
@@ -895,58 +850,19 @@ mod tests {
     #[test]
     fn inbound_p2p_decision_respects_lan_first_and_hotspot_gateway() {
         assert_eq!(
-            decide_inbound_p2p(
-                true,
-                LinkKind::Lan,
-                service::PC_MISHARE_TRANSFER,
-                Some(MEDIUM_P2P),
-                false,
-                false,
-            ),
+            decide_inbound_p2p(true, LinkKind::Lan, Some(MEDIUM_P2P), false, false,),
             InboundP2pDecision::SkipLanFirst
         );
         assert_eq!(
-            decide_inbound_p2p(
-                true,
-                LinkKind::Lan,
-                service::PC_MISHARE_TRANSFER,
-                Some(MEDIUM_P2P),
-                true,
-                true,
-            ),
+            decide_inbound_p2p(true, LinkKind::Lan, Some(MEDIUM_P2P), true, true,),
             InboundP2pDecision::SkipHotspotGateway
         );
         assert_eq!(
-            decide_inbound_p2p(
-                true,
-                LinkKind::Lan,
-                service::PC_MISHARE_TRANSFER,
-                Some(MEDIUM_P2P),
-                true,
-                false,
-            ),
+            decide_inbound_p2p(true, LinkKind::Lan, Some(MEDIUM_P2P), true, false,),
             InboundP2pDecision::Upgrade
         );
         assert_eq!(
-            decide_inbound_p2p(
-                true,
-                LinkKind::Ble,
-                service::PC_MISHARE_TRANSFER,
-                None,
-                false,
-                false,
-            ),
-            InboundP2pDecision::Upgrade
-        );
-        assert_eq!(
-            decide_inbound_p2p(
-                false,
-                LinkKind::Direct,
-                service::PC_MISHARE_TRANSFER,
-                Some(MEDIUM_P2P),
-                true,
-                false,
-            ),
+            decide_inbound_p2p(false, LinkKind::Direct, Some(MEDIUM_P2P), true, false,),
             InboundP2pDecision::None
         );
     }

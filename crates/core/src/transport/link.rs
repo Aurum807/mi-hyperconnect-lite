@@ -1,6 +1,6 @@
 //! Uniform byte link used by the Physical actor.
 //!
-//! LAN/KCP, BLE GATT and Wi-Fi Direct all implement [`Link`], so session code
+//! LAN/KCP and Wi-Fi Direct implement [`Link`], so session code
 //! shares one framing and lifecycle model across mediums.
 use crate::Result;
 use std::{
@@ -11,28 +11,24 @@ use std::{
 };
 
 /// Lyra medium identifiers. They are also used as bits in a capability mask.
-pub const MEDIUM_BLE: u64 = 2;
 pub const MEDIUM_P2P: u64 = 32;
 pub const MEDIUM_LAN: u64 = 128;
 pub const MEDIUM_LAN1: u64 = 0x100;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LinkKind {
-    Ble,
     Lan,
     Direct,
 }
 impl LinkKind {
     pub fn medium(self) -> u64 {
         match self {
-            Self::Ble => MEDIUM_BLE,
             Self::Lan => MEDIUM_LAN,
             Self::Direct => MEDIUM_P2P,
         }
     }
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Ble => "ble",
             Self::Lan => "lan",
             Self::Direct => "direct",
         }
@@ -137,11 +133,78 @@ impl Link for ClosedLink {
 pub(crate) async fn open_lan(
     endpoint: &crate::discovery::DeviceEndpoint,
 ) -> Result<super::lan::LanLink> {
-    let socket = super::net_bypass::bind_udp_to_local(endpoint.local_ip).await?;
-    socket.connect((endpoint.ip, endpoint.port)).await?;
+    // DHCP may publish an IPv4 address before Windows can bind it. Retry
+    // only this NIC, within a short budget, under connect_cancellable.
+    let socket = retry_lan_route(|| async {
+        let socket = super::net_bypass::bind_udp_to_local(endpoint.local_ip).await?;
+        socket.connect((endpoint.ip, endpoint.port)).await?;
+        Ok(socket)
+    })
+    .await?;
     super::lan::LanLink::new(super::lan::PhysicalIo {
         socket: std::sync::Arc::new(socket),
         peer: std::net::SocketAddr::from((endpoint.ip, endpoint.port)),
         incoming: None,
     })
+}
+
+async fn retry_lan_route<T, F, Fut>(mut open: F) -> std::io::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<T>>,
+{
+    for delay in [50, 100, 200] {
+        match open().await {
+            Err(err)
+                if err.kind() == std::io::ErrorKind::AddrNotAvailable
+                    || (cfg!(windows) && matches!(err.raw_os_error(), Some(10049..=10051))) =>
+            {
+                tracing::debug!("LAN address not ready ({err}), retrying in {delay} ms");
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            }
+            other => return other,
+        }
+    }
+    open().await
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::retry_lan_route;
+    use std::io::{Error, ErrorKind};
+    #[tokio::test]
+    async fn transient_address_failure_recovers_but_permission_error_is_final() {
+        let mut attempts = 0;
+        let result = retry_lan_route(|| {
+            attempts += 1;
+            std::future::ready(if attempts == 1 {
+                Err(Error::from(ErrorKind::AddrNotAvailable))
+            } else {
+                Ok(9)
+            })
+        })
+        .await;
+        assert_eq!(result.unwrap(), 9);
+        assert_eq!(attempts, 2);
+        attempts = 0;
+        let result: std::io::Result<()> = retry_lan_route(|| {
+            attempts += 1;
+            std::future::ready(Err(Error::from(ErrorKind::PermissionDenied)))
+        })
+        .await;
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::PermissionDenied);
+        assert_eq!(attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn repeated_bind_failure_stops_after_four_attempts() {
+        let mut attempts = 0;
+        let result: std::io::Result<()> = retry_lan_route(|| {
+            attempts += 1;
+            std::future::ready(Err(Error::from(ErrorKind::AddrNotAvailable)))
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(attempts, 4);
+    }
 }

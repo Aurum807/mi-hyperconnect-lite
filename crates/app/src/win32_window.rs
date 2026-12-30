@@ -38,8 +38,9 @@ mod imp {
     const WM_NCLBUTTONDOWN: u32 = 0x00A1;
     const HTCAPTION: usize = 2;
     const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
-    const DWMWCP_ROUND: u32 = 2;
+    const DWMWCP_DONOTROUND: u32 = 1;
     const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
     const SW_RESTORE: i32 = 9;
     const SW_SHOW: i32 = 5;
 
@@ -319,9 +320,8 @@ mod imp {
 
     pub fn apply_rounded_corners(frame: &Frame) {
         if let Some(hwnd) = extract_hwnd(frame) {
-            let pref: u32 = DWMWCP_ROUND;
-            // COLORREF is 0x00BBGGRR for #CBD5E1 (203, 213, 225)
-            let border: u32 = 0x00E1D5CB;
+            let pref: u32 = DWMWCP_DONOTROUND;
+            let border: u32 = DWMWA_COLOR_NONE;
             // SAFETY: `hwnd` comes from live `eframe::Frame`; attribute pointers match `size_of::<u32>()`.
             unsafe {
                 let _ = DwmSetWindowAttribute(

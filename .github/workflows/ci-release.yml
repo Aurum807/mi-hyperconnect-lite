@@ -56,10 +56,21 @@ jobs:
             target: x86_64-unknown-linux-gnu
             artifact: mi-hyperconnect-linux-x86_64
             bin: mi-hyperconnect
+            cross: false
           - os: windows-latest
             target: x86_64-pc-windows-msvc
+            msvc_arch: amd64
             artifact: mi-hyperconnect-win64
             bin: mi-hyperconnect.exe
+            expected_pe_machine: "0x8664"
+            cross: false
+          - os: windows-latest
+            target: aarch64-pc-windows-msvc
+            msvc_arch: amd64_arm64
+            artifact: mi-hyperconnect-win-arm64
+            bin: mi-hyperconnect.exe
+            expected_pe_machine: "0xAA64"
+            cross: true
 
     runs-on: ${{ matrix.os }}
 
@@ -78,6 +89,40 @@ jobs:
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Setup VS2022 MSVC environment (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.msvc_arch }}
+
+      - name: Setup Clang for ring ARM64 assembly (Windows ARM64)
+        if: runner.os == 'Windows' && matrix.target == 'aarch64-pc-windows-msvc'
+        shell: pwsh
+        run: |
+          $candidates = @(
+            "C:\Program Files\LLVM\bin\clang.exe",
+            "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin\clang.exe",
+            "C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\Llvm\x64\bin\clang.exe",
+            "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\Llvm\x64\bin\clang.exe",
+            "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\Llvm\x64\bin\clang.exe"
+          )
+          $clang = (Get-Command clang.exe -ErrorAction SilentlyContinue).Source
+          if (-not $clang) {
+            $clang = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          }
+          if (-not $clang) {
+            choco install llvm -y --no-progress | Out-Host
+            $clang = "C:\Program Files\LLVM\bin\clang.exe"
+          }
+          if (-not (Test-Path -LiteralPath $clang)) {
+            throw "clang.exe is required to compile ring 0.17.14 for aarch64-pc-windows-msvc"
+          }
+          $clangDir = Split-Path -Parent $clang
+          $clangDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "CC_aarch64_pc_windows_msvc=$clang" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CFLAGS_aarch64_pc_windows_msvc=--target=aarch64-pc-windows-msvc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          & $clang --version
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -86,11 +131,39 @@ jobs:
       - name: Cache Cargo registry & target
         uses: Swatinem/rust-cache@v2
 
-      - name: Run full workspace unit tests
-        run: cargo test --workspace
+      - name: Run full workspace unit tests (host architecture)
+        if: ${{ !matrix.cross }}
+        run: cargo test --locked --workspace
+
+      - name: Compile-verify full workspace unit tests (cross ARM64)
+        if: ${{ matrix.cross }}
+        run: cargo test --locked --workspace --target ${{ matrix.target }} --no-run
 
       - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Verify PE Machine & resources (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path "target/${{ matrix.target }}/release/${{ matrix.bin }}").Path
+          $fs = [System.IO.File]::OpenRead($exe)
+          try {
+            $br = New-Object System.IO.BinaryReader($fs)
+            if ($br.ReadUInt16() -ne 0x5A4D) { throw "Invalid PE (missing MZ): $exe" }
+            $fs.Position = 0x3C
+            $peOff = $br.ReadInt32()
+            $fs.Position = $peOff
+            if ($br.ReadUInt32() -ne 0x00004550) { throw "Invalid PE signature: $exe" }
+            $machine = "0x{0:X4}" -f $br.ReadUInt16()
+          } finally { $fs.Dispose() }
+          Write-Host "PE Machine for $exe = $machine (expected ${{ matrix.expected_pe_machine }})"
+          if ($machine -ne "${{ matrix.expected_pe_machine }}") {
+            throw "PE Machine mismatch for $exe: got $machine, expected ${{ matrix.expected_pe_machine }}"
+          }
+          if (Get-Command dumpbin.exe -ErrorAction SilentlyContinue) {
+            dumpbin.exe /headers $exe | Select-String "machine|magic|resource"
+          }
 
       - name: Smoke test --version (Linux)
         if: runner.os == 'Linux'
@@ -104,8 +177,8 @@ jobs:
             exit 1
           fi
 
-      - name: Smoke test --version (Windows)
-        if: runner.os == 'Windows'
+      - name: Smoke test --version (Windows host-arch only)
+        if: runner.os == 'Windows' && !matrix.cross
         shell: pwsh
         run: |
           $cargoToml = Get-Content -Raw Cargo.toml
@@ -139,6 +212,12 @@ jobs:
           if ($out -cne "mi-hyperconnect $version" -and $out -cne $version) {
             throw "--version output '$out' does not match Cargo.toml version '$version'"
           }
+
+      - name: Skip executing cross-compiled ARM64 binary on x64 runner
+        if: runner.os == 'Windows' && matrix.cross
+        shell: pwsh
+        run: |
+          Write-Host "Cross-compiled ${{ matrix.target }} binary verified via PE header; skipping runtime execution on x64 runner."
 
       - name: Package artifact (Linux)
         if: runner.os == 'Linux'
@@ -178,6 +257,19 @@ jobs:
                 throw "Windows release zip missing required file: $rel"
               }
             }
+            $exeInZip = Join-Path $verifyDir "mi-hyperconnect.exe"
+            $fs = [System.IO.File]::OpenRead($exeInZip)
+            try {
+              $br = New-Object System.IO.BinaryReader($fs)
+              if ($br.ReadUInt16() -ne 0x5A4D) { throw "Invalid MZ in zip exe" }
+              $fs.Position = 0x3C; $peOff = $br.ReadInt32()
+              $fs.Position = $peOff
+              if ($br.ReadUInt32() -ne 0x00004550) { throw "Invalid PE in zip exe" }
+              $machine = "0x{0:X4}" -f $br.ReadUInt16()
+            } finally { $fs.Dispose() }
+            if ($machine -ne "${{ matrix.expected_pe_machine }}") {
+              throw "Extracted EXE PE Machine mismatch: got $machine, expected ${{ matrix.expected_pe_machine }}"
+            }
             $forbidden = @("MiScreenShare.exe", "libmirror.dll", "avcodec.dll", "avutil.dll", "DuiLib.dll", "MiDropTransfer.dll", "SDL2.dll")
             foreach ($bad in $forbidden) {
               if (Get-ChildItem -LiteralPath $verifyDir -Recurse -Filter $bad -ErrorAction SilentlyContinue) {
@@ -194,8 +286,8 @@ jobs:
         with:
           name: ${{ matrix.artifact }}
           path: |
-            dist/*.zip
-            dist/*.tar.gz
+            dist/${{ matrix.artifact }}.zip
+            dist/${{ matrix.artifact }}.tar.gz
 
   release:
     needs: [lint, build]

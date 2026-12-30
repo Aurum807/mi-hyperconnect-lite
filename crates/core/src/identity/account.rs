@@ -906,14 +906,13 @@ fn encode_cloud_device_info_json(
     push_str_field(&mut pb, 1, effective_name); // name
     push_varint_field(&mut pb, 2, u64::from(device_type)); // device_type
     push_str_field(&mut pb, 3, full_id); // full_id
-    if let Some(bt_mac) = crate::transport::ble::local_bluetooth_mac() {
-        push_str_field(&mut pb, 5, &bt_mac); // bt_mac (used by HyperOS share sheet & BLE GATT)
-    }
     push_varint_field(&mut pb, 10, os_code); // os (3 = Windows)
     push_str_field(&mut pb, 11, effective_name); // model_name
     push_str_field(&mut pb, 12, "6.0.510.10.1120194"); // lyra_version
     push_varint_field(&mut pb, 16, 1);
-    push_varint_field(&mut pb, 18, 0x3FFF); // supported_medium
+    // Keep the existing cloud capability mask except for the retired BLE medium.
+    const LEGACY_BLE_BIT: u64 = 2;
+    push_varint_field(&mut pb, 18, 0x3FFF & !LEGACY_BLE_BIT);
     push_str_field(&mut pb, 19, region_code); // build_region
     push_str_field(&mut pb, 20, effective_name); // market_name
     push_str_field(&mut pb, 23, short_id); // short_id

@@ -1,15 +1,6 @@
 //! Cross-platform proximity & Wi-Fi Direct capability definitions.
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BleDevice {
-    pub address: String,
-    pub name: String,
-    pub short_id: String,
-    pub account_prefix: Vec<u8>,
-    pub device_type: u32,
-}
-
 /// Bitmask advertised in `PhysicalDevice.wifi_proto` (`lyra.proto WifiCapabilities.flags`).
 ///
 /// Xiaomi HyperOS (CN) requires this field in `PhysicalSync` before it will even send

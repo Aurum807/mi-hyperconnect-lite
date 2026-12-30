@@ -1,11 +1,5 @@
-//! Native Windows Wi-Fi Direct GC (SoftAP client) joiner for inbound MiShare transfers.
-//!
-//! HyperOS (CN) phones insist on upgrading `pcmanager:miLyraShareTransfer` to `MEDIUM_P2P` (32):
-//! the phone starts a regular 5 GHz WPA2-PSK SoftAP (`DIRECT-...`) and sends credentials in
-//! `LinkUpgradeFrame::ServerAvailable`. On Windows PCs with a Wi-Fi adapter, this module joins
-//! that SoftAP temporarily via native `wlanapi.dll` (with hidden `netsh wlan` fallback), runs the
-//! secondary KCP link pinned to the `192.168.49.x` interface (never dropping wired Ethernet), and
-//! removes the profile + restores the previous WLAN SSID once the direct link ends.
+//! Inbound MiShare: preserve an existing station by requiring a distinct native
+//! WFD interface. Only an idle WLAN adapter may use the phone SoftAP profile.
 
 use std::{
     sync::{
@@ -110,6 +104,25 @@ pub struct WlanAdapterInfo {
     pub connected_ssid: Option<String>,
 }
 
+// The daemon owns the preference. Re-read before every disruptive connect attempt.
+pub(crate) fn policy_permits_query(occupied: bool) -> bool {
+    !occupied || NATIVE_WFD.load(Ordering::Acquire) || ALLOW_SWITCH.load(Ordering::Acquire)
+}
+
+static POLICY_GENERATION: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static NATIVE_WFD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+pub fn set_native_wfd(enabled: bool) {
+    if NATIVE_WFD.swap(enabled, Ordering::AcqRel) != enabled {
+        POLICY_GENERATION.fetch_add(1, Ordering::AcqRel);
+    }
+}
+static ALLOW_SWITCH:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+pub fn set_softap_switch(enabled:bool){
+    if ALLOW_SWITCH.swap(enabled, Ordering::AcqRel) != enabled {
+        POLICY_GENERATION.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod imp {
     use super::WlanAdapterInfo;
@@ -130,6 +143,38 @@ mod imp {
         time::{Duration, Instant},
     };
     use tokio::sync::broadcast;
+
+    mod concurrent { include!("sta_p2p.rs"); }
+
+    fn permits_switch(state:&CurrentWlanProfile, original:Option<&str>,enabled:bool)->bool {
+        enabled && matches!((state,original),(CurrentWlanProfile::Connected(now),Some(old))
+            if !old.is_empty() && old==now && !old.starts_with(P2P_PROFILE_PREFIX))
+    }
+    fn switch_enabled()->bool {super::ALLOW_SWITCH.load(std::sync::atomic::Ordering::Acquire)}
+    #[test]
+    fn softap_switch_requires_unchanged_station_and_opt_in(){
+        let sta=CurrentWlanProfile::Connected("office".into());
+        assert!(permits_switch(&sta,Some("office"),true));
+        assert!(!permits_switch(&sta,Some("office"),false));
+        assert!(!permits_switch(&sta,Some("home"),true));
+        assert!(!permits_switch(&sta,None,true));
+        assert!(!permits_switch(&CurrentWlanProfile::Unknown,Some("office"),true));
+    }
+    fn can_join_profile(state:&CurrentWlanProfile, target:&str)->bool {
+        match state {
+            CurrentWlanProfile::Disconnected=>true,
+            CurrentWlanProfile::Connected(name)=>name==target && name.starts_with(P2P_PROFILE_PREFIX),
+            CurrentWlanProfile::Unknown=>false,
+        }
+    }
+    #[test]
+    fn sta_guard_never_replaces_a_live_or_unknown_profile(){
+        let target=p2p_profile_name("DIRECT-test");
+        assert!(can_join_profile(&CurrentWlanProfile::Disconnected,&target));
+        assert!(can_join_profile(&CurrentWlanProfile::Connected(target.clone()),&target));
+        assert!(!can_join_profile(&CurrentWlanProfile::Connected("office".into()),&target));
+        assert!(!can_join_profile(&CurrentWlanProfile::Unknown,&target));
+    }
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const JOIN_TIMEOUT: Duration = Duration::from_secs(14);
@@ -320,6 +365,24 @@ mod imp {
         data2: u16,
         data3: u16,
         data4: [u8; 8],
+    }
+
+    #[link(name = "iphlpapi")]
+    unsafe extern "system" {
+        fn ConvertInterfaceAliasToLuid(alias: *const u16, luid: *mut u64) -> u32;
+        fn ConvertInterfaceLuidToGuid(luid: *const u64, guid: *mut Guid) -> u32;
+    }
+
+    fn selected_radio(alias: &str) -> Option<Guid> {
+        if alias.is_empty() || alias.contains('\0') { return None; }
+        let name: Vec<u16> = alias.encode_utf16().chain([0]).collect();
+        let mut luid = 0u64;
+        let mut guid = Guid { data1: 0, data2: 0, data3: 0, data4: [0; 8] };
+        // SAFETY: NUL-terminated UTF-16 input and two aligned SDK-sized outputs.
+        unsafe {
+            (ConvertInterfaceAliasToLuid(name.as_ptr(), &mut luid) == 0
+                && ConvertInterfaceLuidToGuid(&luid, &mut guid) == 0).then_some(guid)
+        }
     }
 
     #[repr(C)]
@@ -1079,10 +1142,6 @@ mod imp {
         Some(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
-    pub fn parse_current_wlan_profile(text: &str) -> Option<String> {
-        parse_current_wlan_profile_for_iface(text, "")
-    }
-
     /// Return the connected WLAN profile name strictly for `target_iface`
     /// (or the first connected adapter when `target_iface` is empty) so
     /// multi-WLAN cleanup never reads another adapter's state (M-06).
@@ -1139,6 +1198,10 @@ mod imp {
             if line.is_empty() {
                 continue;
             }
+            if line.eq_ignore_ascii_case("Software Off") || line.replace(' ', "") == "软件关" {
+                cur.radio_sw_off = true;
+                continue;
+            }
             let Some((k, v)) = line.split_once(':') else {
                 continue;
             };
@@ -1156,6 +1219,8 @@ mod imp {
                 cur.connected = lv == "connected" || lv == "已连接";
             } else if key == "ssid" && !val.is_empty() && cur.connected && cur.ssid.is_none() {
                 cur.ssid = Some(val.to_string());
+            } else if key == "radio status" || key == "无线电状态" {
+                cur.radio_hw_off = val.eq_ignore_ascii_case("hardware off") || val.replace(' ', "") == "硬件关";
             } else if (key == "hardware" || key == "硬件")
                 && (val.eq_ignore_ascii_case("off") || val == "关")
             {
@@ -1176,7 +1241,7 @@ mod imp {
             .collect::<Vec<_>>();
         let chosen = usable
             .iter()
-            .find(|b| b.connected)
+            .find(|b| !b.connected)
             .or_else(|| usable.first())?;
         Some(WlanAdapterInfo {
             interface_name: chosen.iface.clone()?,
@@ -1406,7 +1471,13 @@ mod imp {
             );
             return;
         }
-        let Some(wlan) = WlanSession::open_primary() else {
+        // A saved profile belongs to its original adapter. If it has gone away,
+        // retain the recovery record instead of restoring onto another radio.
+        let recovery_radio = match restore.as_ref() {
+            Some(saved) => selected_radio(&saved.iface).and_then(WlanSession::open_guid),
+            None => WlanSession::open_primary(),
+        };
+        let Some(wlan) = recovery_radio else {
             // Keep restore state when WLAN handle cannot be opened so the next
             // startup can retry crash recovery (M-06).
             return;
@@ -1459,36 +1530,45 @@ mod imp {
         }
     }
 
+    #[test]
+    fn parked_reuse_is_bound_to_adapter_and_live_profile() {
+        let radio = Guid { data1: 1, data2: 0, data3: 0, data4: [0; 8] };
+        let profile = p2p_profile_name("DIRECT-one");
+        // No native cleanup for synthetic profiles.
+        let guard = P2pProfileGuard {
+            iface: "Wi-Fi".into(), profile_name: profile.clone(), prev_ssid: None,
+            guid: radio, cleaned: true,
+        };
+        let state = CurrentWlanProfile::Connected(profile.clone());
+        assert!(guard.matches_offer(radio, "WI-FI", &profile, &state));
+        assert!(!guard.matches_offer(radio, "Wi-Fi", &p2p_profile_name("DIRECT-two"), &state));
+        assert!(!guard.matches_offer(Guid { data1: 2, ..radio }, "Wi-Fi", &profile, &state));
+        assert!(!guard.matches_offer(radio, "Wi-Fi", &profile, &CurrentWlanProfile::Connected("Home".into())));
+        assert!(!guard.matches_offer(radio, "Wi-Fi", &profile, &CurrentWlanProfile::Unknown));
+    }
+
     struct P2pProfileGuard {
         iface: String,
         profile_name: String,
         prev_ssid: Option<String>,
-        /// Interface that joined via the native wlanapi path (P0-6).
-        /// `None` on the netsh fallback path, which never captured a guid.
-        guid: Option<Guid>,
+        // Native and netsh joins are both pinned to the selected adapter.
+        guid: Guid,
         cleaned: bool,
     }
 
     impl P2pProfileGuard {
+        fn matches_offer(&self, radio: Guid, iface: &str, target: &str, state: &CurrentWlanProfile) -> bool {
+            self.guid == radio && self.iface.eq_ignore_ascii_case(iface)
+                && self.profile_name == target
+                && matches!(state, CurrentWlanProfile::Connected(name) if name == target)
+        }
+
         fn cleanup(&mut self) {
             if self.cleaned {
                 return;
             }
             self.cleaned = true;
-            // P0-6: when the joining adapter is known, clean up only that
-            // adapter. Deliberately not
-            // `self.guid.and_then(open_guid).or_else(open_primary)`: if
-            // opening the captured guid fails, falling back to the primary
-            // interface could disconnect a different, healthy adapter on a
-            // dual-Wi-Fi machine. That case degrades to the netsh path
-            // below, which is scoped to `self.iface` by name. Only the
-            // netsh-joined guard (`guid: None`, no guid ever captured)
-            // keeps the previous `open_primary` behaviour, so the
-            // single-adapter normal path is unchanged.
-            let wlan = match self.guid {
-                Some(guid) => WlanSession::open_guid(guid),
-                None => WlanSession::open_primary(),
-            };
+            let wlan = WlanSession::open_guid(self.guid);
             if let Some(wlan) = wlan {
                 // Only disconnect/restore when confirmed on our temporary P2P profile or
                 // explicitly Disconnected — never on `Unknown` query failure (M-06, E-03).
@@ -1775,6 +1855,8 @@ mod imp {
 
     #[allow(clippy::too_many_arguments)]
     fn join_softap_blocking(
+        radio: Guid,
+        original: Option<&str>,
         iface: &str,
         ssid: &str,
         password: &str,
@@ -1795,10 +1877,17 @@ mod imp {
         let xml = build_wpa2_profile_xml(&profile_name, ssid, password);
 
         // Fast native path via wlanapi.dll: zero subprocess spawns, WPA2 passphrase never touches disk!
-        if let Some(wlan) = WlanSession::open_primary() {
-            let prev_ssid = wlan
-                .current_profile_name()
-                .filter(|s| s != ssid && !s.starts_with(P2P_PROFILE_PREFIX));
+        if let Some(wlan) = WlanSession::open_guid(radio) {
+            let state=wlan.current_profile_state();
+            ensure!(can_join_profile(&state,&profile_name) || permits_switch(&state,original,switch_enabled()),
+                "STA active or unknown; keeping LAN");
+            // A reconnect or manual network change during WFD negotiation cancels
+            // fallback. Restore the exact profile name, which may differ from its SSID.
+            let prev_ssid = if let Some(prior) = original {
+                ensure!(switch_enabled() && wlan.current_profile_name().as_deref()==Some(prior),
+                    "station changed before installing temporary profile");
+                Some(prior.to_owned())
+            } else { None };
             save_restore_state(&P2pRestoreState {
                 profile_name: profile_name.clone(),
                 prev_profile_name: prev_ssid.clone(),
@@ -1813,7 +1902,7 @@ mod imp {
                         profile_name: profile_name.clone(),
                         prev_ssid,
                         // `Guid` is `Copy`, so `wlan` stays usable below.
-                        guid: Some(wlan.guid),
+                        guid: wlan.guid,
                         cleaned: false,
                     };
                     let acm = wlan.register_acm_notifications(&profile_name);
@@ -1902,6 +1991,11 @@ mod imp {
                             if let Some(ref acm_guard) = acm {
                                 acm_guard.reset_connected();
                             }
+                            let state=wlan.current_profile_state();
+                            ensure!(!cancelled.load(std::sync::atomic::Ordering::Acquire)
+                                && (original.is_none() || switch_enabled())
+                                && (can_join_profile(&state,&profile_name) || permits_switch(&state,original,switch_enabled())),
+                                "STA changed or fallback disabled; stopping SoftAP join");
                             let rc = wlan.connect_profile(&profile_name);
                             last_connect_try = Instant::now();
                             if rc == 0 {
@@ -1924,12 +2018,17 @@ mod imp {
             }
         }
 
+        // Never switch a connected STA via an unpinned netsh interface.
+        ensure!(original.is_none(),"native SoftAP path unavailable; keeping LAN");
         // Fallback if wlanapi handle could not be opened: capture the Windows
         // WLAN profile name (not SSID) for `netsh wlan connect name=` (M-07).
+        ensure!(WlanSession::open_guid(radio).is_some_and(|w|can_join_profile(&w.current_profile_state(),&profile_name)),
+            "WLAN state unavailable; refusing profile fallback");
         let temp_profile = profile_name.clone();
+        let selected = iface.to_owned();
         let prev_handle = std::thread::spawn(move || {
             read_interfaces_utf8()
-                .and_then(|text| parse_current_wlan_profile(&text))
+                .and_then(|text| parse_current_wlan_profile_for_iface(&text, &selected))
                 .filter(|p| p != &temp_profile && !p.starts_with(P2P_PROFILE_PREFIX))
         });
 
@@ -1971,8 +2070,7 @@ mod imp {
             iface: iface.to_string(),
             profile_name: profile_name.clone(),
             prev_ssid,
-            // netsh path never captured an interface guid (P0-6).
-            guid: None,
+            guid: radio,
             cleaned: false,
         };
 
@@ -2019,6 +2117,8 @@ mod imp {
                 Duration::from_millis(350)
             };
             if !connected_issued || last_connect_try.elapsed() >= retry_after {
+                ensure!(WlanSession::open_guid(radio).is_some_and(|w|can_join_profile(&w.current_profile_state(),&profile_name)),
+                    "STA changed before netsh; keeping LAN");
                 let conn = run_netsh(&[
                     "wlan",
                     "connect",
@@ -2070,13 +2170,15 @@ mod imp {
             }
         }
         struct P2pJoinLease {
-            guard: P2pProfileGuard,
+            guard: Option<P2pProfileGuard>,
+            native: Option<concurrent::Native>,
             _busy: super::P2pBusyGuard,
             _slot: JoinSlotGuard,
         }
         let join_slot = JoinSlotGuard;
         let busy_guard = super::P2pBusyGuard::enter();
         let deadline = Instant::now() + timeout;
+        let remote_mac = offer.wifi.server_mac.clone();
         let ssid = offer.wifi.ssid.clone();
         let password = offer.wifi.password.clone();
         let kcp_ip = offer.wifi.kcp_ip;
@@ -2085,7 +2187,7 @@ mod imp {
         let server_id = offer.server_id.clone();
 
         tracing::info!(
-            "[p2p] joining phone GO ch={} via interface={iface}",
+            "[p2p] evaluating independent WFD and idle-adapter paths ch={} interface={iface}",
             offer.wifi.channel
         );
         tracing::debug!("[p2p] joining phone GO details ssid={ssid} kcp={kcp_ip}:{kcp_port}");
@@ -2097,12 +2199,19 @@ mod imp {
         // cannot release `JOIN_IN_PROGRESS` while `join_softap_blocking` is still executing.
         let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let cancel_worker = cancel_flag.clone();
+        // Dropping the parent future must also stop a detached blocking join.
+        struct CancelOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) { self.0.store(true, std::sync::atomic::Ordering::Release); }
+        }
+        let _cancel_on_drop = CancelOnDrop(cancel_flag.clone());
         let mut join_handle = tokio::task::spawn_blocking(move || {
             let expected_profile = p2p_profile_name(&ssid);
+            let radio = selected_radio(&iface).context("cannot resolve selected WLAN interface")?;
+            let primary = WlanSession::open_guid(radio).context("WLAN state unavailable; keeping LAN")?;
             let peer_kcp = SocketAddr::from((kcp_ip, kcp_port));
             if let Some(mut parked) = take_parked_p2p_guard() {
-                if parked.profile_name == expected_profile
-                    && parked.iface.eq_ignore_ascii_case(&iface)
+                if parked.matches_offer(radio, &iface, &expected_profile, &primary.current_profile_state())
                     && let Some(local_ip) = find_p2p_local_ip(&iface, kcp_ip, client_ip)
                     && probe_p2p_udp_ready(local_ip, peer_kcp).is_ok()
                 {
@@ -2112,16 +2221,61 @@ mod imp {
                     return Ok((
                         local_ip,
                         P2pJoinLease {
-                            guard: parked,
+                            guard: Some(parked),
+                            native: None,
                             _busy: busy_guard,
                             _slot: join_slot,
                         },
                     ));
                 }
                 // Different SSID or IP expired: clean up parked profile before fresh join.
+                let previous = parked.profile_name.clone();
                 parked.cleanup();
+                // Disconnect notification can arrive after profile deletion.
+                for _ in 0..15 {
+                    if cancel_worker.load(std::sync::atomic::Ordering::Acquire) || Instant::now() >= deadline {
+                        bail!("cancelled during parked profile cleanup");
+                    }
+                    if !matches!(primary.current_profile_state(), CurrentWlanProfile::Connected(ref name) if name == &previous) { break; }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
             }
+            let state=primary.current_profile_state();
+            let mut original=None;
+            if !can_join_profile(&state,&expected_profile) {
+                let CurrentWlanProfile::Connected(profile)=state else {
+                    bail!("unknown STA state; keeping LAN");
+                };
+                if !super::NATIVE_WFD.load(std::sync::atomic::Ordering::Acquire) {
+                    ensure!(permits_switch(&primary.current_profile_state(), Some(&profile), switch_enabled()),
+                        "native WFD disabled and no permission to switch this network; keeping LAN");
+                    original = Some(profile);
+                } else {
+                    match concurrent::join(
+                        primary.guid, profile.clone(), &remote_mac, kcp_ip, client_ip, deadline, &cancel_worker,
+                    ) {
+                        Ok((ip,native))=>{
+                            tracing::info!("[p2p] independent native WFD interface ready; original STA retained");
+                            return Ok((ip,P2pJoinLease{guard:None,native:Some(native),_busy:busy_guard,_slot:join_slot}));
+                        }
+                        Err(error)=>{
+                            if cancel_worker.load(std::sync::atomic::Ordering::Acquire)
+                                || deadline.saturating_duration_since(Instant::now())<Duration::from_secs(3)
+                                || !permits_switch(&primary.current_profile_state(),Some(&profile),switch_enabled()) {
+                                return Err(error.context("native WFD unavailable; keeping LAN"));
+                            }
+                            tracing::info!("[p2p] WFD unavailable; trying user-enabled SoftAP fallback");
+                            original=Some(profile);
+                        }
+                    }
+                }
+            }
+            let state=primary.current_profile_state();
+            ensure!(can_join_profile(&state,&expected_profile)
+                || permits_switch(&state,original.as_deref(),switch_enabled()),"STA changed before SoftAP negotiation");
             let res = join_softap_blocking(
+                primary.guid,
+                original.as_deref(),
                 &iface,
                 &ssid,
                 &password,
@@ -2135,7 +2289,8 @@ mod imp {
                 (
                     ip,
                     P2pJoinLease {
-                        guard,
+                        guard:Some(guard),
+                        native:None,
                         _busy: busy_guard,
                         _slot: join_slot,
                     },
@@ -2144,6 +2299,7 @@ mod imp {
         });
         let (local_ip, mut lease) = loop {
             let cancel_reason = tokio::select! {
+                _ = tokio::time::sleep_until(deadline.into()) => Some("join deadline exceeded"),
                 joined = &mut join_handle => {
                     break joined.context("P2P join worker panicked")??;
                 }
@@ -2181,7 +2337,7 @@ mod imp {
                 let joined = join_handle.await.context("P2P join worker panicked")?;
                 if let Ok((_, mut lease)) = joined {
                     let _ = tokio::task::spawn_blocking(move || {
-                        lease.guard.cleanup();
+                        if let Some(g)=lease.guard.as_mut(){g.cleanup();}
                         drop(lease);
                     })
                     .await;
@@ -2195,13 +2351,19 @@ mod imp {
             Ok(sock) => sock,
             Err(e) => {
                 let _ = tokio::task::spawn_blocking(move || {
-                    lease.guard.cleanup();
+                    if let Some(g)=lease.guard.as_mut(){g.cleanup();}
                     drop(lease);
                 })
                 .await;
                 return Err(e);
             }
         };
+        if lease.native.is_some() {
+            lease = tokio::task::spawn_blocking(move || {
+                ensure!(lease.native.as_ref().is_some_and(|n| n.preserved()), "station changed before direct attachment");
+                Ok::<_, anyhow::Error>(lease)
+            }).await??;
+        }
         let tunnel_port = socket.local_addr().ok().map(|a| a.port());
         let introduction = upgrade::introduction(
             session.account().short_id().as_bytes(),
@@ -2232,7 +2394,7 @@ mod imp {
         {
             let _ = session.cancel_link_upgrade(full).await;
             let _ = tokio::task::spawn_blocking(move || {
-                lease.guard.cleanup();
+                if let Some(g)=lease.guard.as_mut(){g.cleanup();}
                 drop(lease);
             })
             .await;
@@ -2290,19 +2452,14 @@ mod imp {
             }
             if observed_direct
                 && !sess_watch.is_closed()
-                && has_wired_lan_interface(&lease.guard.iface)
+                && lease.guard.as_ref().is_some_and(|g|g.prev_ssid.is_none() && has_wired_lan_interface(&g.iface))
+                && let Some(guard)=lease.guard.take()
             {
-                let P2pJoinLease {
-                    guard,
-                    _busy,
-                    _slot,
-                } = lease;
                 park_p2p_guard_for_wired_reuse(guard);
-                drop(_busy);
-                drop(_slot);
+                drop(lease);
             } else {
                 let _ = tokio::task::spawn_blocking(move || {
-                    lease.guard.cleanup();
+                    if let Some(g)=lease.guard.as_mut(){g.cleanup();}
                     drop(lease);
                 })
                 .await;
@@ -2310,85 +2467,6 @@ mod imp {
         });
 
         Ok(())
-    }
-
-    /// Initiates an outbound `PhysicalLink` upgrade from an active BLE session to Wi-Fi Direct /
-    /// P2P SoftAP (`medium = P2P`).
-    pub async fn upgrade_ble_to_p2p(
-        session: &Session,
-        wlan_iface: String,
-        own_mac: String,
-        timeout: std::time::Duration,
-    ) -> crate::Result<()> {
-        let mut events = session.events();
-        let query = crate::protocol::messages::upgrade::query(
-            &own_mac,
-            crate::protocol::messages::upgrade::UpgradeMedium::P2p,
-        );
-        let full = session.begin_link_upgrade(&query, timeout).await?;
-        let deadline = tokio::time::Instant::now() + timeout;
-        let res: crate::Result<()> = async {
-            loop {
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if remaining.is_zero() {
-                    bail!("等待手机开启 Wi-Fi 直连热点超时");
-                }
-                match tokio::time::timeout(remaining, events.recv()).await {
-                    Ok(Ok(SessionEvent::LinkUpgrade {
-                        full: ev_full,
-                        outgoing: true,
-                        frame,
-                        ..
-                    })) if ev_full == full => {
-                        let offer = UpgradeOffer::decode(&frame)
-                            .context("decode BLE->P2P ServerAvailable")?
-                            .context("BLE->P2P ServerAvailable missing Wi-Fi Direct credentials")?;
-                        ensure!(
-                            offer.medium.is_p2p(),
-                            "phone replied with non-P2P upgrade medium ({:?})",
-                            offer.medium
-                        );
-                        handle_offer(session, full, offer, wlan_iface, own_mac, timeout, events)
-                            .await?;
-                        // Wait briefly for `PhysicalActor` to flip `session.link_kind()` to `Direct`.
-                        let wait_direct = tokio::time::Instant::now() + Duration::from_secs(10);
-                        while session.link_kind() != Some(LinkKind::Direct) {
-                            if session.is_closed() {
-                                bail!("BLE session closed during Wi-Fi Direct promotion");
-                            }
-                            if tokio::time::Instant::now() >= wait_direct {
-                                bail!("Wi-Fi Direct link did not become active in time");
-                            }
-                            tokio::time::sleep(Duration::from_millis(20)).await;
-                        }
-                        return Ok(());
-                    }
-                    Ok(Ok(SessionEvent::LinkUpgradeFailed {
-                        full: ev_full,
-                        reason,
-                    })) if ev_full == full => {
-                        bail!("手机拒绝或取消了 Wi-Fi 直连升级：{reason}");
-                    }
-                    Ok(Ok(SessionEvent::Disconnected(reason))) => {
-                        bail!("蓝牙会话在升级 Wi-Fi 直连期间断开：{reason}");
-                    }
-                    Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
-                    Ok(Err(broadcast::error::RecvError::Closed)) => {
-                        bail!("session event stream closed during Wi-Fi Direct upgrade");
-                    }
-                    Ok(Ok(_)) => continue,
-                    Err(_) => {
-                        bail!("等待手机开启 Wi-Fi 直连热点超时");
-                    }
-                }
-            }
-        }
-        .await;
-        if res.is_err() {
-            // Ensure `UpgradeState::Client` is cleared on every failure exit path (DS-L2).
-            let _ = session.cancel_link_upgrade(full).await;
-        }
-        res
     }
 
     pub fn spawn_inbound_p2p_handler(
@@ -2400,6 +2478,8 @@ mod imp {
         let mut failed_fulls = std::collections::HashSet::<u32>::new();
         let mut pending_offers = std::collections::VecDeque::<(u32, Vec<u8>)>::new();
         let mut last_p2p_failure: Option<Instant> = None;
+        let generation = || super::POLICY_GENERATION.load(std::sync::atomic::Ordering::Acquire);
+        let mut policy = generation();
         tokio::spawn(async move {
             loop {
                 let (full, frame) = if let Some(queued) = pending_offers.pop_front() {
@@ -2494,6 +2574,11 @@ mod imp {
                             let _ = session.cancel_link_upgrade(full).await;
                             continue;
                         }
+                        let current = generation();
+                        if policy != current {
+                            policy = current;
+                            last_p2p_failure = None;
+                        }
                         if is_lan
                             && super::is_in_p2p_failure_cooldown(
                                 last_p2p_failure,
@@ -2557,15 +2642,6 @@ mod imp {
         None
     }
 
-    pub async fn upgrade_ble_to_p2p(
-        _session: &Session,
-        _wlan_iface: String,
-        _own_mac: String,
-        _timeout: std::time::Duration,
-    ) -> crate::Result<()> {
-        anyhow::bail!("BLE -> Wi-Fi Direct upgrade is not implemented on this platform yet")
-    }
-
     pub fn spawn_inbound_p2p_handler(
         _session: Session,
         _wlan_iface: String,
@@ -2576,8 +2652,7 @@ mod imp {
 }
 
 pub use imp::{
-    cleanup_stale_p2p_state, detect_windows_wlan, flush_parked_p2p_guard,
-    spawn_inbound_p2p_handler, upgrade_ble_to_p2p,
+    cleanup_stale_p2p_state, detect_windows_wlan, flush_parked_p2p_guard, spawn_inbound_p2p_handler,
 };
 
 /// Helper for tests and diagnostics.
@@ -2727,6 +2802,12 @@ mod tests {
             42,
             &Err(tokio::sync::broadcast::error::RecvError::Closed)
         ));
+    }
+
+    #[test]
+    fn prefers_idle_radio_without_using_disabled_adapter() {
+        let sample = "Name: STA\nPhysical address: 00:11:22:33:44:55\nState: connected\nName: Off\nPhysical address: 00:11:22:33:44:56\nRadio status: Hardware On\nSoftware Off\nName: Idle\nPhysical address: 00:11:22:33:44:57\nState: disconnected";
+        assert_eq!(parse_wlan_interfaces(sample).unwrap().interface_name, "Idle");
     }
 
     #[test]
