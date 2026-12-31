@@ -4,8 +4,11 @@
 //! receives `ScreenUpdate` / `AudioFocusMsg` / `SimpleEventMsg` notifications, and exposes
 //! mouse/keyboard/text/volume input helpers plus letterbox-aware coordinate mapping.
 
+pub mod audio;
+pub mod input;
 pub mod rtsp;
 pub mod ts;
+pub mod wire_support;
 
 use anyhow::{Context, Result};
 use prost::Message as _;
@@ -16,8 +19,17 @@ use crate::protocol::messages::mirror::{
 };
 use crate::session::{Channel, ChannelEvent, Session};
 
+pub use audio::{
+    AudioAccessUnit, AudioStreamFormat, DecodedAudioCodec, PlaybackVolume,
+    scale_and_limit_f32_to_s16le, wrap_aac_adts,
+};
+pub use input::{FitRect, PhonePoint, fit_rect, to_phone_point};
 pub use rtsp::{WfdSinkConfig, run_wfd_sink};
-pub use ts::{AudioCodec, MediaSample, VideoCodec};
+pub use ts::{AudioCodec, MediaSample, RtpReorderBuffer, TsDemuxer, VideoCodec};
+pub use wire_support::{
+    CommandType, FingerCoord, MouseAction, ProtoFinger, TYPE_COMMAND, TYPE_FINGER, TouchAction,
+    command_input, decode_finger, mouse_action_input,
+};
 
 /// Mouse action constants matching Xiaomi `duo.screen` / HyperClix `MouseInputMsg`.
 pub const MOUSE_ACTION_DOWN: u32 = 0;
@@ -237,6 +249,57 @@ impl MirrorSession {
             .send(&wire::text_input(session_id, screen_id, text.to_string()))
             .await
             .context("send Mirror text input")
+    }
+
+    /// Sends a multi-touch frame (`TYPE_FINGER`) to the phone.
+    pub async fn send_finger(
+        &self,
+        session_id: u64,
+        screen_id: u32,
+        finger: &ProtoFinger,
+    ) -> Result<()> {
+        let mut finger = finger.clone();
+        if finger.session_id == 0 {
+            finger.session_id = session_id;
+        }
+        if finger.screen_id == 0 {
+            finger.screen_id = screen_id;
+        }
+        self.channel
+            .send(&finger.encode_frame())
+            .await
+            .context("send Mirror finger input")
+    }
+
+    /// Sends a system navigation command (`Home` / `Back` / `Menu`).
+    pub async fn send_command(&self, screen_id: u32, command: CommandType) -> Result<()> {
+        for down in [true, false] {
+            self.channel
+                .send(&command_input(screen_id, command, down))
+                .await
+                .context("send Mirror navigation command")?;
+        }
+        Ok(())
+    }
+
+    /// Sends a mouse input frame using the shared `MouseAction` enum.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_mouse_action(
+        &self,
+        session_id: u64,
+        screen_id: u32,
+        action: MouseAction,
+        state: u32,
+        x: i32,
+        y: i32,
+        scroll: i32,
+    ) -> Result<()> {
+        self.channel
+            .send(&mouse_action_input(
+                session_id, screen_id, action, state, x, y, scroll,
+            ))
+            .await
+            .context("send Mirror mouse action")
     }
 
     /// Sets phone mirror volume (0..=10000 basis points).

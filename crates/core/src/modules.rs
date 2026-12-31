@@ -537,20 +537,132 @@ pub fn validate_module_dir_for(
 /// exact SHA-256 of every listed module binary, and presence of official runtime files
 /// immediately before launching `mi-mirror.exe`.
 pub fn verify_ready_mirror_module() -> Result<(PathBuf, PathBuf)> {
-    let spec = find_module(MODULE_ID_MIRROR).context("mi-mirror module spec missing")?;
-    let (install_dir, _) = locate_module_dir(spec).context("妙享桌面模块未安装")?;
-    let manifest = validate_module_dir(&install_dir, spec, crate::APP_VERSION)?;
-    let runtime_dir = resolve_runtime_dir(&install_dir);
-    if let Some(deps) = &manifest.official_dependencies {
-        for f in &deps.files {
-            ensure!(
-                runtime_dir.join(&f.name).is_file(),
-                "缺少官方运行依赖文件: {}",
-                f.name
-            );
+    #[cfg(target_os = "linux")]
+    {
+        if let Some((entry, runtime)) = linux_mirror_ready() {
+            return Ok((entry, runtime));
+        }
+        bail!(
+            "未找到 mi-mirror-linux 投屏组件，请确认已安装 mi-mirror-linux 或重新安装 mi-hyperconnect"
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let spec = find_module(MODULE_ID_MIRROR).context("mi-mirror module spec missing")?;
+        let (install_dir, _) = locate_module_dir(spec).context("妙享桌面模块未安装")?;
+        let manifest = validate_module_dir(&install_dir, spec, crate::APP_VERSION)?;
+        let runtime_dir = resolve_runtime_dir(&install_dir);
+        if let Some(deps) = &manifest.official_dependencies {
+            for f in &deps.files {
+                ensure!(
+                    runtime_dir.join(&f.name).is_file(),
+                    "缺少官方运行依赖文件: {}",
+                    f.name
+                );
+            }
+        }
+        Ok((install_dir.join(manifest.entry), runtime_dir))
+    }
+}
+
+/// Locates the native Linux `mi-mirror-linux` mirror shell binary.
+///
+/// Search order: `MI_MIRROR_LINUX_BIN` override, alongside the host binary,
+/// installed system locations, `PATH`, and Cargo build output directories.
+#[cfg(target_os = "linux")]
+pub fn resolve_linux_mirror_binary() -> Option<PathBuf> {
+    let exe_name = "mi-mirror-linux";
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(raw) = std::env::var("MI_MIRROR_LINUX_BIN") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            candidates.push(PathBuf::from(trimmed));
         }
     }
-    Ok((install_dir.join(manifest.entry), runtime_dir))
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join(exe_name));
+        if let Some(prefix) = dir.parent() {
+            candidates.push(prefix.join("lib/mi-hyperconnect").join(exe_name));
+            candidates.push(prefix.join("libexec/mi-hyperconnect").join(exe_name));
+        }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in path_var.split(':').filter(|s| !s.is_empty()) {
+            candidates.push(PathBuf::from(dir).join(exe_name));
+        }
+    }
+    candidates.push(PathBuf::from("/usr/bin").join(exe_name));
+    candidates.push(PathBuf::from("/usr/lib/mi-hyperconnect").join(exe_name));
+    if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR")
+        && !target_dir.trim().is_empty()
+    {
+        let base = PathBuf::from(target_dir.trim());
+        candidates.push(base.join("x86_64-unknown-linux-gnu/release").join(exe_name));
+        candidates.push(base.join("x86_64-unknown-linux-gnu/debug").join(exe_name));
+        candidates.push(base.join("release").join(exe_name));
+        candidates.push(base.join("debug").join(exe_name));
+    }
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = manifest_dir.parent().and_then(|p| p.parent());
+    if let Some(root) = workspace_root {
+        let target = root.join("target");
+        candidates.push(
+            target
+                .join("x86_64-unknown-linux-gnu/release")
+                .join(exe_name),
+        );
+        candidates.push(target.join("x86_64-unknown-linux-gnu/debug").join(exe_name));
+        candidates.push(target.join("release").join(exe_name));
+        candidates.push(target.join("debug").join(exe_name));
+    }
+    candidates.into_iter().find(|p| is_executable_file(p))
+}
+
+#[cfg(target_os = "linux")]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path)
+        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_mirror_status() -> Option<ModuleStatus> {
+    let entry_path = resolve_linux_mirror_binary()?;
+    let install_dir = entry_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("/"));
+    let runtime_dir = paths::data_dir();
+    let _ = fs::create_dir_all(&runtime_dir);
+    let manifest_path = install_dir.join("mi-mirror-linux.manifest.json");
+    Some(ModuleStatus::Ready {
+        version: crate::APP_VERSION.to_string(),
+        entry_path,
+        extractor_path: None,
+        manifest_path,
+        install_dir,
+        runtime_dir,
+        official_note: "Linux 内置投屏组件已就绪（FFmpeg + ALSA）".to_string(),
+        managed: false,
+        can_rollback: false,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_mirror_ready() -> Option<(PathBuf, PathBuf)> {
+    let entry = resolve_linux_mirror_binary()?;
+    let runtime_dir = paths::data_dir();
+    let _ = fs::create_dir_all(&runtime_dir);
+    Some((entry, runtime_dir))
+}
+
+/// Locates the native Linux `mi-mirror-linux` mirror shell binary.
+#[cfg(not(target_os = "linux"))]
+pub fn resolve_linux_mirror_binary() -> Option<PathBuf> {
+    None
 }
 
 fn locate_module_dir(spec: &ModuleSpec) -> Option<(PathBuf, bool)> {
@@ -600,6 +712,12 @@ fn resolve_runtime_dir(install_dir: &Path) -> PathBuf {
 /// and official runtime file presence; full Authenticode/SHA-256 verification runs inside
 /// `mi-mirror-extract.exe` and `mi-mirror.exe` before launching `MiScreenShare.exe`).
 pub fn inspect_module(id: &str) -> ModuleStatus {
+    #[cfg(target_os = "linux")]
+    if id == MODULE_ID_MIRROR
+        && let Some(status) = linux_mirror_status()
+    {
+        return status;
+    }
     let Some(spec) = find_module(id) else {
         return ModuleStatus::NotInstalled;
     };
@@ -1057,6 +1175,10 @@ impl ModuleSpec {
         if !self.is_visible_on_host() {
             return false;
         }
+        #[cfg(target_os = "linux")]
+        if self.id == MODULE_ID_MIRROR {
+            return linux_mirror_status().is_some();
+        }
         if self.windows_only && !cfg!(target_os = "windows") {
             return false;
         }
@@ -1069,6 +1191,13 @@ impl ModuleSpec {
     pub fn unsupported_reason_on_host(&self) -> Option<&'static str> {
         if !self.is_visible_on_host() {
             return Some("该扩展仍在测试中，当前版本暂未开放");
+        }
+        #[cfg(target_os = "linux")]
+        if self.id == MODULE_ID_MIRROR {
+            if linux_mirror_status().is_some() {
+                return None;
+            }
+            return Some("缺少 mi-mirror-linux 组件");
         }
         if self.windows_only && !cfg!(target_os = "windows") {
             return Some("仅支持 Windows 平台");
@@ -2276,6 +2405,44 @@ mod tests {
             sanitize_zip_rel_path("sub/ok.txt").unwrap(),
             PathBuf::from("sub").join("ok.txt")
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_native_mirror_resolves_ready_and_verifies() {
+        let dir = std::env::temp_dir().join(format!("mi_mirror_bin_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("mi-mirror-linux");
+        fs::write(&bin, b"#!/bin/sh\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&bin, perms).unwrap();
+        }
+        // SAFETY: single-threaded test mutating the test process env.
+        unsafe { std::env::set_var("MI_MIRROR_LINUX_BIN", &bin) };
+        match inspect_module(MODULE_ID_MIRROR) {
+            ModuleStatus::Ready {
+                entry_path,
+                extractor_path,
+                official_note,
+                managed,
+                ..
+            } => {
+                assert_eq!(entry_path, bin);
+                assert!(extractor_path.is_none());
+                assert!(official_note.contains("Linux"));
+                assert!(!managed);
+            }
+            other => panic!("expected Linux Ready, got {other:?}"),
+        }
+        let (entry, runtime) = verify_ready_mirror_module().unwrap();
+        assert_eq!(entry, bin);
+        assert!(runtime.is_dir());
+        // SAFETY: single-threaded test restoring the env var.
+        unsafe { std::env::remove_var("MI_MIRROR_LINUX_BIN") };
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 

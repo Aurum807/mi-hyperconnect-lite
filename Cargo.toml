@@ -3,6 +3,7 @@ members = [
     "crates/proto",
     "crates/core",
     "crates/app",
+    "crates/mirror-linux",
 ]
 resolver = "3"
 

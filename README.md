@@ -137,7 +137,7 @@ powershell -ExecutionPolicy Bypass -File scripts\bench-memory.ps1 -SampleSeconds
 | 蓝牙附近发现（`mi-ble`） | 开发中，v2.7.0 正式版暂不开放 | 开发中，v2.7.0 正式版暂不开放 | — |
 | 手机通知扩展（`mi-notify`） | 开发中，v2.7.0 正式版暂不开放 | 开发中，v2.7.0 正式版暂不开放 | — |
 | 手机相机扩展（`mi-camera`） | 开发中，v2.7.0 正式版暂不开放 | 开发中，v2.7.0 正式版暂不开放 | — |
-| 妙享桌面扩展（`mi-mirror`） | ✅（`mi-mirror-v1.0.2` x64） | ✅（`mi-mirror-v1.0.2` ARM64 原生提取器 + AnyCPU 桥；官方 `MiScreenShare.exe` 为隔离 x64 子进程依赖 Win11 Prism 仿真，待真机验证） | — |
+| 妙享桌面扩展（`mi-mirror`） | ✅（`mi-mirror-v1.0.2` x64） | ✅（`mi-mirror-v1.0.2` ARM64 原生提取器 + AnyCPU 桥；官方 `MiScreenShare.exe` 为隔离 x64 子进程依赖 Win11 Prism 仿真，待真机验证） | ✅（原生 `mi-mirror-linux`：WFD 接收 + FFmpeg 解码 + ALSA 音频 + 鼠标/键盘/导航输入） |
 | 应用内原生 COM 防火墙一键 UAC 放行 | ✅ | ✅（待真机验证） | — |
 | `IP_UNICAST_IF` 物理网卡直连绕过代理 | ✅ | ✅（待真机验证） | —（按系统路由） |
 | 5 GHz Wi-Fi Direct SoftAP 接收（`wlanapi.dll`） | ✅ | ✅（待真机验证） | —（仅 LAN 模式） |
@@ -154,6 +154,7 @@ powershell -ExecutionPolicy Bypass -File scripts\bench-memory.ps1 -SampleSeconds
 | **线协议层** | `crates/proto` (`mi-proto`) | `prost` 0.14 编译的 Lyra / Auth / Mirror / MiExpress TLV 与 RustCrypto `AES-256-GCM` 帧加密 |
 | **独立协议核** | `crates/core` (`mi-core`) | 常驻 `MdnsWatcher`、无锁提示 KCP/LAN 传输（内置 `skywind3000/kcp` 单文件 `ikcp.c`）、P-256 ECDH/ECDSA 双向认证、`AES-128-GCM`（MiExpress）/ `AES-256-GCM`（通用）、扫码登录、MiShare 双向传输、Universal Clipboard、5 MB 自动轮转日志 |
 | **桌面端与守护进程** | `crates/app` (`mi-hyperconnect`) | `--daemon` 守护 + 认证 loopback IPC + Win32 托盘双击唤起 + 原生 DPI 抗锯齿悬浮窗 + 浅色 `egui` 设置中心 + 日志诊断器 |
+| **Linux 投屏插件** | `crates/mirror-linux` (`mi-mirror-linux`) | Linux 原生妙享桌面独立进程：WFD/RTSP 接收、FFmpeg H.264/HEVC/AAC 解码、ALSA 音频播放、`egui` 画面窗口与鼠标/键盘/导航输入转发（`mirror-ipc-v1`） |
 
 ---
 
@@ -182,7 +183,7 @@ cargo test --workspace
 cargo build --release
 ```
 
-Linux 用户需先安装 `protobuf-compiler pkg-config libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libwayland-dev libdbus-1-dev libxdo-dev`。
+Linux 用户需先安装 `protobuf-compiler pkg-config libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libwayland-dev libdbus-1-dev libxdo-dev libasound2-dev libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev`（`libasound2-dev` 与 FFmpeg 开发包用于编译 Linux 原生投屏插件 `mi-mirror-linux`）。
 
 交叉编译 Windows ARM64（`aarch64-pc-windows-msvc`）需要 VS2022 MSVC ARM64 工具/CRT、`clang`（`ring 0.17.14` 编译 ARM64 汇编必需）与 `protoc`：
 

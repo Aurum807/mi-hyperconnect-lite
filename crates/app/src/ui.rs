@@ -3869,7 +3869,7 @@ impl MiApp {
 
     fn check_installed_mirror(&mut self, ctx: &egui::Context) {
         use mi_core::modules::{MODULE_ID_MIRROR, ModuleStatus};
-        if self.preview_mode {
+        if self.preview_mode || cfg!(target_os = "linux") {
             return;
         }
         let version = match self.cached_module_state(MODULE_ID_MIRROR) {
@@ -5531,7 +5531,11 @@ self.start_official_extract(
                     });
                     ui.add_space(2.0);
                     ui.label(
-                        RichText::new("妙享桌面优先使用本机组件。缺少运行组件时，会查找本机安装包或从小米官网下载约 408 MB 并提取。")
+                        RichText::new(if cfg!(target_os = "linux") {
+                            "Linux 版使用内置原生投屏组件（FFmpeg 解码 + ALSA 音频），无需额外下载。"
+                        } else {
+                            "妙享桌面优先使用本机组件。缺少运行组件时，会查找本机安装包或从小米官网下载约 408 MB 并提取。"
+                        })
                         .size(10.8)
                         .color(TEXT_MUTED),
                     );
@@ -5742,10 +5746,11 @@ self.start_official_extract(
                                             can_rollback,
                                             ..
                                         } => {
-                                            if let Some(upd) = self
-                                                .module_update_available
-                                                .clone()
-                                                .filter(|u| u.module_id == spec.id)
+                                            if !cfg!(target_os = "linux")
+                                                && let Some(upd) = self
+                                                    .module_update_available
+                                                    .clone()
+                                                    .filter(|u| u.module_id == spec.id)
                                             {
                                                 let upd_btn = egui::Button::new(
                                                     RichText::new(format!("更新至 v{}", upd.version))
@@ -5762,7 +5767,9 @@ self.start_official_extract(
                                                         Some(upd),
                                                     );
                                                 }
-                                            } else if spec.id == mi_core::modules::MODULE_ID_MIRROR {
+                                            } else if spec.id == mi_core::modules::MODULE_ID_MIRROR
+                                                && !cfg!(target_os = "linux")
+                                            {
                                                 let chk_label = if self.module_update_checking {
                                                     "检查中…"
                                                 } else {
@@ -5873,6 +5880,7 @@ self.start_official_extract(
 
                                     // Always offer offline local ZIP installation for Windows users
                                     if !unsupported_os
+                                        && !cfg!(target_os = "linux")
                                         && ui
                                             .add_enabled(
                                                 !any_busy,
@@ -5933,18 +5941,19 @@ self.start_official_extract(
 
                 // Card 2: Local official dependency extraction & verification (only when mi-mirror installed)
                 let mirror_state = self.cached_module_state(mi_core::modules::MODULE_ID_MIRROR);
-                if let mi_core::modules::ModuleStatus::NeedsOfficialDeps {
-                    extractor_path,
-                    manifest_path,
-                    runtime_dir,
-                    ..
-                }
-                | mi_core::modules::ModuleStatus::Ready {
-                    extractor_path,
-                    manifest_path,
-                    runtime_dir,
-                    ..
-                } = &mirror_state
+                if !cfg!(target_os = "linux")
+                    && let mi_core::modules::ModuleStatus::NeedsOfficialDeps {
+                        extractor_path,
+                        manifest_path,
+                        runtime_dir,
+                        ..
+                    }
+                    | mi_core::modules::ModuleStatus::Ready {
+                        extractor_path,
+                        manifest_path,
+                        runtime_dir,
+                        ..
+                    } = &mirror_state
                 {
                     let (summary_text, summary_color) = match &mirror_state {
                         mi_core::modules::ModuleStatus::Ready { official_note, .. } => {
