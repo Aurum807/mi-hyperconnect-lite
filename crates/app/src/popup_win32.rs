@@ -1616,6 +1616,26 @@ mod imp {
         }
     }
 
+    pub(super) fn compute_transfer_meta_texts(
+        tr: &TransferSnapshot,
+    ) -> (Option<String>, Option<String>) {
+        let size_text = if tr.show_size && crate::daemon::transfer_has_meaningful_size(tr) {
+            Some(crate::daemon::format_transfer_size_progress(
+                tr.transferred,
+                tr.total,
+            ))
+        } else {
+            None
+        };
+        let speed_text = if tr.show_speed && !tr.failed {
+            tr.speed_bps
+                .map(|bps| crate::daemon::format_transfer_speed(bps, tr.speed_unit))
+        } else {
+            None
+        };
+        (size_text, speed_text)
+    }
+
     fn render_transfer(
         hwnd: isize,
         font: Option<&FontArc>,
@@ -1778,11 +1798,14 @@ mod imp {
             DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
 
+        let (size_text, speed_text) = compute_transfer_meta_texts(tr);
+        let has_meta_row = size_text.is_some() || speed_text.is_some();
+
         // Smooth rounded progress bar
         let bar_l = l + 16.0 * s;
-        let bar_t = t + 86.0 * s;
+        let bar_t = t + if has_meta_row { 78.0 * s } else { 86.0 * s };
         let bar_w = card_w - 32.0 * s;
-        let bar_h = 8.0 * s;
+        let bar_h = if has_meta_row { 7.0 * s } else { 8.0 * s };
         cv.fill_round_rect(bar_l, bar_t, bar_w, bar_h, bar_h * 0.5, (226, 232, 240));
         if ratio > 0.01 {
             cv.fill_round_rect(
@@ -1793,6 +1816,50 @@ mod imp {
                 bar_h * 0.5,
                 accent,
             );
+        }
+
+        if has_meta_row {
+            let meta_px = 12.5 * s;
+            let meta_top = (t + 90.0 * s) as i32;
+            let meta_bottom = (t + 111.0 * s) as i32;
+            let speed_reserved = if let Some(ref sp) = speed_text {
+                let speed_w = text_width_est(font, sp, meta_px).min(card_w * 0.48) + 8.0 * s;
+                cv.draw_text(
+                    font,
+                    sp,
+                    Rect {
+                        left: (l + card_w - 16.0 * s - speed_w) as i32,
+                        top: meta_top,
+                        right: (l + card_w - 16.0 * s) as i32,
+                        bottom: meta_bottom,
+                    },
+                    meta_px.round() as i32,
+                    true,
+                    accent,
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+                speed_w + 8.0 * s
+            } else {
+                0.0
+            };
+            if let Some(ref sz) = size_text {
+                let sz_left = (l + 16.0 * s) as i32;
+                let sz_right = ((l + card_w - 16.0 * s - speed_reserved) as i32).max(sz_left);
+                cv.draw_text(
+                    font,
+                    sz,
+                    Rect {
+                        left: sz_left,
+                        top: meta_top,
+                        right: sz_right,
+                        bottom: meta_bottom,
+                    },
+                    meta_px.round() as i32,
+                    false,
+                    (100, 116, 139),
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+            }
         }
 
         let margin = (14.0 * s).round() as i32;
@@ -2782,6 +2849,103 @@ mod tests {
         assert_eq!(
             super::imp::confirm_remaining_secs(exp, exp + Duration::from_secs(5)),
             0
+        );
+    }
+
+    #[test]
+    fn transfer_meta_texts_respect_toggles_and_placeholder_state() {
+        use crate::daemon::TransferSnapshot;
+        use mi_core::TransferSpeedUnit;
+
+        let make = |show_speed, show_size, unit, failed, transferred, total, speed_bps| {
+            TransferSnapshot {
+                direction: "发送 → Xiaomi 17".into(),
+                filename: "video.mp4".into(),
+                transferred,
+                total,
+                status: "正在传输".into(),
+                done: failed,
+                failed,
+                show_popup: true,
+                speed_bps,
+                show_speed,
+                speed_unit: unit,
+                show_size,
+            }
+        };
+
+        let mb = 1024 * 1024;
+        assert_eq!(
+            super::imp::compute_transfer_meta_texts(&make(
+                false,
+                false,
+                TransferSpeedUnit::MbPerSec,
+                false,
+                5 * mb,
+                10 * mb,
+                Some(10 * mb),
+            )),
+            (None, None)
+        );
+        assert_eq!(
+            super::imp::compute_transfer_meta_texts(&make(
+                true,
+                false,
+                TransferSpeedUnit::MbPerSec,
+                false,
+                5 * mb,
+                10 * mb,
+                Some(10 * mb),
+            )),
+            (None, Some("10.00 MB/s".into()))
+        );
+        assert_eq!(
+            super::imp::compute_transfer_meta_texts(&make(
+                false,
+                true,
+                TransferSpeedUnit::Mbps,
+                false,
+                5 * mb,
+                10 * mb,
+                Some(10 * mb),
+            )),
+            (Some("5.00 MB / 10.00 MB".into()), None)
+        );
+        assert_eq!(
+            super::imp::compute_transfer_meta_texts(&make(
+                true,
+                true,
+                TransferSpeedUnit::Mbps,
+                false,
+                5 * mb,
+                10 * mb,
+                Some(10 * mb),
+            )),
+            (Some("5.00 MB / 10.00 MB".into()), Some("83.89 Mbps".into()))
+        );
+        assert_eq!(
+            super::imp::compute_transfer_meta_texts(&make(
+                true,
+                true,
+                TransferSpeedUnit::MbPerSec,
+                true,
+                0,
+                1,
+                Some(10 * mb),
+            )),
+            (None, None)
+        );
+        assert_eq!(
+            super::imp::compute_transfer_meta_texts(&make(
+                true,
+                true,
+                TransferSpeedUnit::MbPerSec,
+                false,
+                0,
+                1,
+                None,
+            )),
+            (None, None)
         );
     }
 }

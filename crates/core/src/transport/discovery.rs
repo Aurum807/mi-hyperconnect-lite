@@ -864,7 +864,7 @@ pub async fn discover(local_ip: Ipv4Addr, duration: Duration) -> Result<Vec<Devi
     }
     if devices.is_empty() {
         tracing::debug!(
-            "mDNS discovery finished without a peer; multicast may be blocked or the phone did not answer; use BLE discovery"
+            "mDNS discovery finished without a peer; multicast may be blocked or the phone did not answer; check that both devices are on the same LAN"
         );
     } else {
         tracing::debug!("mDNS discovery finished: devices={}", devices.len());

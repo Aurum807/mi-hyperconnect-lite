@@ -1,11 +1,16 @@
-param([Parameter(Mandatory)][string]$pkgDir)
+param(
+    [Parameter(Mandatory)][string]$pkgDir,
+    [ValidateSet("x64", "arm64", "all")][string]$Arch = "x64"
+)
 $ErrorActionPreference = 'Stop'
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 # Optional release cache: only package the exact archive pinned in the Rust catalog.
 $catalogText = Get-Content -LiteralPath (Join-Path $RepoRoot 'crates/core/src/modules.rs') -Raw -Encoding UTF8
 $cacheRoot = Join-Path $RepoRoot 'module-cache'
-foreach ($entry in [regex]::Matches($catalogText, '(?s)asset_name:\s*"([A-Za-z0-9._-]+\.zip)"[^{}]*?sha256:\s*"([a-fA-F0-9]{64})"')) {
+foreach ($entry in [regex]::Matches($catalogText, '(?s)asset_name:\s*"([A-Za-z0-9._-]+\.zip)"[^{}]*?sha256:\s*(?:Some\()?"([a-fA-F0-9]{64})"\)?')) {
     $name = $entry.Groups[1].Value
+    if ($Arch -eq "x64" -and $name -like "*-win-arm64.zip") { continue }
+    if ($Arch -eq "arm64" -and $name -notlike "*-win-arm64.zip") { continue }
     $archive = Join-Path $cacheRoot $name
     if (!(Test-Path -LiteralPath $archive -PathType Leaf)) {
         Write-Warning "Missing optional $name in module-cache. Online installation requires a public release."

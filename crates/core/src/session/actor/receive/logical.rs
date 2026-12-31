@@ -195,6 +195,19 @@ impl PhysicalActor {
         if service != NETWORKING && !INCOMING.contains(&service.as_str()) {
             return Ok(InboundConnection::Ignore);
         }
+        if matches!(
+            service.as_str(),
+            crate::session::NOTICE_TRANS
+                | crate::session::NOTICE_A2A
+                | crate::protocol::service::CAMERA_METADATA
+        ) && !self
+            .own_device
+            .services
+            .iter()
+            .any(|s| service.split_once(':') == Some((s.app(), s.name())))
+        {
+            return Ok(InboundConnection::Ignore);
+        }
         if service == crate::protocol::service::CLIPBOARD_LOCAL && !self.clipboard_active {
             return Ok(InboundConnection::Ignore);
         }

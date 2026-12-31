@@ -11,6 +11,101 @@ pub enum TrayOpenMode {
     RightClick,
 }
 
+/// Optional quick action assignable to the 2 customizable tray right-click menu slots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TrayCustomAction {
+    #[default]
+    None,
+    HighSpeedTransfer,
+    AutoStart,
+    ClipboardSync,
+    AutoAcceptIncoming,
+    RefreshDevices,
+    PhoneNotify,
+    PhoneCamera,
+    BleDiscovery,
+}
+
+impl TrayCustomAction {
+    pub const ALL: &'static [Self] = &[
+        Self::None,
+        Self::HighSpeedTransfer,
+        Self::AutoStart,
+        Self::ClipboardSync,
+        Self::AutoAcceptIncoming,
+        Self::RefreshDevices,
+        Self::PhoneNotify,
+        Self::PhoneCamera,
+        Self::BleDiscovery,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "不显示",
+            Self::HighSpeedTransfer => "高速传输（Wi-Fi 直连）",
+            Self::AutoStart => "开机自动启动",
+            Self::ClipboardSync => "跨设备剪贴板同步",
+            Self::AutoAcceptIncoming => "自动接收来文件",
+            Self::RefreshDevices => "刷新局域网设备",
+            Self::PhoneNotify => "手机通知",
+            Self::PhoneCamera => "手机相机",
+            Self::BleDiscovery => "蓝牙附近发现",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::None => "不显示",
+            Self::HighSpeedTransfer => "高速传输",
+            Self::AutoStart => "开机自启",
+            Self::ClipboardSync => "剪贴板同步",
+            Self::AutoAcceptIncoming => "自动接收",
+            Self::RefreshDevices => "刷新设备",
+            Self::PhoneNotify => "手机通知",
+            Self::PhoneCamera => "手机相机",
+            Self::BleDiscovery => "蓝牙发现",
+        }
+    }
+
+    pub fn required_module_id(self) -> Option<&'static str> {
+        match self {
+            Self::PhoneNotify => Some("mi-notify"),
+            Self::PhoneCamera => Some("mi-camera"),
+            Self::BleDiscovery => Some("mi-ble"),
+            _ => None,
+        }
+    }
+
+    pub fn is_toggle(self) -> bool {
+        matches!(
+            self,
+            Self::HighSpeedTransfer
+                | Self::AutoStart
+                | Self::ClipboardSync
+                | Self::AutoAcceptIncoming
+        )
+    }
+}
+
+/// Deduplicates the two customizable tray menu slots (keeps slot 0 on collision).
+pub fn sanitize_tray_custom_slots(mut slots: [TrayCustomAction; 2]) -> [TrayCustomAction; 2] {
+    if slots[0] != TrayCustomAction::None && slots[0] == slots[1] {
+        slots[1] = TrayCustomAction::None;
+    }
+    slots
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferSpeedUnit {
+    /// Megabytes per second (MiB/s, e.g. `38.62 MB/s`).
+    #[default]
+    MbPerSec,
+    /// Megabits per second (decimal Mbps, e.g. `323.8 Mbps`).
+    Mbps,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum UpdateSource {
@@ -56,6 +151,20 @@ pub fn clipboard_peer_target_key(instance: &str, name: &str) -> String {
     }
 }
 
+pub const PHONE_DEVICE_TYPE: u32 = 1;
+pub const TABLET_DEVICE_TYPE: u32 = 2;
+
+/// Returns `true` when `device_type` represents a Xiaomi phone (`1`),
+/// excluding tablets (`2`), TVs (`3`), PCs (`4` / `21`), and other devices.
+pub const fn is_phone_device_type(device_type: u32) -> bool {
+    device_type == PHONE_DEVICE_TYPE
+}
+
+/// Returns `true` when `device_type` represents a Xiaomi tablet/Pad (`2`).
+pub const fn is_tablet_device_type(device_type: u32) -> bool {
+    device_type == TABLET_DEVICE_TYPE
+}
+
 /// Returns `true` when `device_type` represents a Windows/Linux PC peer
 /// (`Account::PC_DEVICE_TYPE = 4` or `Account::OTHER_PC_DEVICE_TYPE = 21`).
 pub const fn is_pc_device_type(device_type: u32) -> bool {
@@ -79,10 +188,16 @@ pub struct AppConfig {
     pub auto_start: bool,
     pub show_tray_icon: bool,
     pub tray_open_mode: TrayOpenMode,
+    /// Two optional right-click tray menu quick-action slots (both hidden by default).
+    #[serde(default)]
+    pub tray_custom_slots: [TrayCustomAction; 2],
     pub update_source: UpdateSource,
     pub high_speed_transfer: bool,
+    pub native_wfd: bool,
+    pub allow_softap_switch: bool,
     /// Right, middle, X1, X2. Values: home, back, recents, disabled.
     pub mirror_mouse: [u8; 4],
+    pub mirror_nav_pinned: bool,
     pub send_success_count: u32,
     pub star_prompt_dismissed: bool,
     pub clipboard_sync_enabled: bool,
@@ -97,6 +212,9 @@ pub struct AppConfig {
     pub mirror_prefer_tcp: bool,
     pub auto_accept_incoming: bool,
     pub show_transfer_popup: bool,
+    pub show_transfer_speed: bool,
+    pub transfer_speed_unit: TransferSpeedUnit,
+    pub show_transfer_size: bool,
     pub show_clipboard_popup: bool,
     pub auto_open_folder_on_receive: bool,
     pub show_shell_menu: bool,
@@ -153,6 +271,19 @@ pub fn default_native_titlebar() -> bool {
     }
 }
 
+/// Share only one byte with the external module, never the account configuration.
+pub fn publish_mirror_nav(pinned: bool) -> Option<std::path::PathBuf> {
+    if paths::is_storage_unavailable() {
+        return None;
+    }
+    let path = paths::mirror_nav_state_file();
+    let value = if pinned { b"1" } else { b"0" };
+    if std::fs::read(&path).ok().as_deref() != Some(value.as_slice()) {
+        write_private_file_sync(&path, value).ok()?;
+    }
+    Some(path)
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         let host = std::env::var("COMPUTERNAME")
@@ -170,9 +301,13 @@ impl Default for AppConfig {
             auto_start: true,
             show_tray_icon: true,
             tray_open_mode: TrayOpenMode::DoubleClick,
+            tray_custom_slots: [TrayCustomAction::None, TrayCustomAction::None],
             update_source: UpdateSource::GitHub,
             high_speed_transfer: false,
+            native_wfd: true,
+            allow_softap_switch: false,
             mirror_mouse: [1, 0, 2, 2],
+            mirror_nav_pinned: false,
             send_success_count: 0,
             star_prompt_dismissed: false,
             clipboard_sync_enabled: true,
@@ -183,6 +318,9 @@ impl Default for AppConfig {
             mirror_prefer_tcp: false,
             auto_accept_incoming: false,
             show_transfer_popup: true,
+            show_transfer_speed: false,
+            transfer_speed_unit: TransferSpeedUnit::MbPerSec,
+            show_transfer_size: false,
             show_clipboard_popup: true,
             auto_open_folder_on_receive: false,
             show_shell_menu: true,
@@ -652,6 +790,9 @@ mod tests {
         assert_eq!(cfg.tray_open_mode, TrayOpenMode::DoubleClick);
         assert_eq!(cfg.update_source, UpdateSource::GitHub);
         assert!(!cfg.high_speed_transfer);
+        assert!(!cfg.mirror_nav_pinned);
+        assert!(cfg.native_wfd);
+        assert!(!cfg.allow_softap_switch);
         assert_eq!(cfg.settings_window_pos, None);
         assert_eq!(cfg.send_window_pos, None);
         assert_eq!(cfg.device_name, "TestPC");
@@ -697,6 +838,9 @@ mod tests {
         let cfg = AppConfig {
             update_source: UpdateSource::Mirror,
             high_speed_transfer: true,
+            mirror_nav_pinned: true,
+            native_wfd: false,
+            allow_softap_switch: true,
             ..Default::default()
         };
         let json = serde_json::to_string(&cfg).unwrap();
@@ -705,6 +849,9 @@ mod tests {
         let decoded: AppConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded.update_source, UpdateSource::Mirror);
         assert!(decoded.high_speed_transfer);
+        assert!(decoded.mirror_nav_pinned);
+        assert!(!decoded.native_wfd);
+        assert!(decoded.allow_softap_switch);
     }
 
     #[test]
@@ -812,5 +959,66 @@ mod tests {
             parse_and_migrate_config_with(&serde_json::to_vec(&parsed).unwrap(), true).unwrap();
         assert!(roundtripped.native_titlebar);
         assert_eq!(roundtripped.settings_window_pos, Some([100.0, 200.0]));
+    }
+
+    #[test]
+    fn transfer_display_prefs_default_safely_and_roundtrip() {
+        let legacy: AppConfig = serde_json::from_str(r#"{"show_transfer_popup":true}"#).unwrap();
+        assert!(!legacy.show_transfer_speed);
+        assert_eq!(legacy.transfer_speed_unit, TransferSpeedUnit::MbPerSec);
+        assert!(!legacy.show_transfer_size);
+
+        let cfg = AppConfig {
+            show_transfer_speed: true,
+            transfer_speed_unit: TransferSpeedUnit::Mbps,
+            show_transfer_size: true,
+            ..AppConfig::default()
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(json.contains(r#""transfer_speed_unit":"mbps""#));
+        let parsed: AppConfig = serde_json::from_str(&json).unwrap();
+        assert!(parsed.show_transfer_speed);
+        assert_eq!(parsed.transfer_speed_unit, TransferSpeedUnit::Mbps);
+        assert!(parsed.show_transfer_size);
+    }
+
+    #[test]
+    fn phone_and_tablet_device_type_predicates_match_lyra_types() {
+        assert!(is_phone_device_type(1));
+        for non_phone in [0, 2, 3, 4, 21, 99] {
+            assert!(!is_phone_device_type(non_phone), "unexpected phone: {non_phone}");
+        }
+        assert!(is_tablet_device_type(2));
+        for non_tablet in [0, 1, 3, 4, 21, 99] {
+            assert!(!is_tablet_device_type(non_tablet), "unexpected tablet: {non_tablet}");
+        }
+    }
+
+    #[test]
+    fn tray_custom_slots_default_hidden_and_roundtrip() {
+        let legacy: AppConfig = serde_json::from_str(r#"{"show_tray_icon":true}"#).unwrap();
+        assert_eq!(
+            legacy.tray_custom_slots,
+            [TrayCustomAction::None, TrayCustomAction::None]
+        );
+        let cfg = AppConfig {
+            tray_custom_slots: [
+                TrayCustomAction::HighSpeedTransfer,
+                TrayCustomAction::AutoStart,
+            ],
+            ..AppConfig::default()
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(json.contains("high_speed_transfer"));
+        assert!(json.contains("auto_start"));
+        let decoded: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.tray_custom_slots, cfg.tray_custom_slots);
+        assert_eq!(
+            sanitize_tray_custom_slots([
+                TrayCustomAction::AutoStart,
+                TrayCustomAction::AutoStart
+            ]),
+            [TrayCustomAction::AutoStart, TrayCustomAction::None]
+        );
     }
 }

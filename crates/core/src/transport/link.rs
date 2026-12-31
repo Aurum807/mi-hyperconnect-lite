@@ -1,6 +1,6 @@
 //! Uniform byte link used by the Physical actor.
 //!
-//! LAN/KCP, BLE GATT and Wi-Fi Direct all implement [`Link`], so session code
+//! LAN/KCP and Wi-Fi Direct implement [`Link`], so session code
 //! shares one framing and lifecycle model across mediums.
 use crate::Result;
 use std::{
@@ -11,28 +11,24 @@ use std::{
 };
 
 /// Lyra medium identifiers. They are also used as bits in a capability mask.
-pub const MEDIUM_BLE: u64 = 2;
 pub const MEDIUM_P2P: u64 = 32;
 pub const MEDIUM_LAN: u64 = 128;
 pub const MEDIUM_LAN1: u64 = 0x100;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LinkKind {
-    Ble,
     Lan,
     Direct,
 }
 impl LinkKind {
     pub fn medium(self) -> u64 {
         match self {
-            Self::Ble => MEDIUM_BLE,
             Self::Lan => MEDIUM_LAN,
             Self::Direct => MEDIUM_P2P,
         }
     }
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Ble => "ble",
             Self::Lan => "lan",
             Self::Direct => "direct",
         }

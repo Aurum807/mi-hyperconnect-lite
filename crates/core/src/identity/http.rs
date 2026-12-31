@@ -82,7 +82,7 @@ pub(super) fn build_no_redirect_client(timeout: Duration) -> Result<Client> {
         .timeout(timeout)
         .user_agent(format!(
             "MiHyperConnectLite/{} ({})",
-            env!("CARGO_PKG_VERSION"),
+            crate::APP_VERSION,
             std::env::consts::OS
         ));
     apply_system_proxy(builder)
@@ -106,7 +106,7 @@ pub(super) fn build_trusted_client_with_cookies(
         .timeout(timeout)
         .user_agent(format!(
             "MiHyperConnectLite/{} ({})",
-            env!("CARGO_PKG_VERSION"),
+            crate::APP_VERSION,
             std::env::consts::OS
         ));
     if let Some(jar) = cookies {

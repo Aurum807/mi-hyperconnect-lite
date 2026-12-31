@@ -97,6 +97,7 @@ fn main() {
             std::fs::write(&script, "1 ICON \"app.ico\"\n").expect("write icon script");
             let target = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap();
             let compiler = find_msvc_tools::find_windows_sdk(&target)
+                .or_else(|| find_msvc_tools::find_windows_sdk("x64"))
                 .and_then(|sdk| {
                     sdk.path()
                         .map(|dir| dir.join("rc.exe"))

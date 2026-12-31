@@ -23,6 +23,9 @@ use tokio::io::AsyncWriteExt;
 pub const GITHUB_REPO: &str = "Aurum807/mi-hyperconnect-lite";
 pub const GITHUB_RELEASES_API: &str =
     "https://api.github.com/repos/Aurum807/mi-hyperconnect-lite/releases/latest";
+pub const GITHUB_ARM64_RELEASES_API: &str =
+    "https://api.github.com/repos/Aurum807/mi-hyperconnect-lite/releases?per_page=20";
+pub const ARM64_RELEASE_TAG_PREFIX: &str = "arm64-v";
 pub const GITHUB_RELEASES_PAGE: &str =
     "https://github.com/Aurum807/mi-hyperconnect-lite/releases/latest";
 pub const ALLOWED_DOWNLOAD_PREFIX: &str =
@@ -46,6 +49,8 @@ const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const ALLOWED_DOWNLOAD_PATH_PREFIX: &str = "/Aurum807/mi-hyperconnect-lite/releases/download/";
 const ALLOWED_API_PATH: &str = "/repos/Aurum807/mi-hyperconnect-lite/releases/latest";
+const ALLOWED_RELEASES_LIST_PATH: &str = "/repos/Aurum807/mi-hyperconnect-lite/releases";
+const ALLOWED_RELEASES_LIST_QUERY: &str = "per_page=20";
 
 const ALLOWED_HTTPS_HOSTS: &[&str] = &[
     "api.github.com",
@@ -121,12 +126,20 @@ struct GithubAssetDto {
 }
 
 /// Platform archive uploaded by GitHub Actions release workflow.
-pub fn expected_asset_name() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "mi-hyperconnect-win64.zip"
-    } else {
-        "mi-hyperconnect-linux-x86_64.tar.gz"
+pub fn expected_asset_name_for(os: &str, arch: &str) -> &'static str {
+    match (os, arch) {
+        ("windows", "x86_64") => "mi-hyperconnect-win64.zip",
+        ("windows", "aarch64") => "mi-hyperconnect-win-arm64.zip",
+        ("linux", "x86_64") => "mi-hyperconnect-linux-x86_64.tar.gz",
+        ("linux", "aarch64") => "mi-hyperconnect-linux-aarch64.tar.gz",
+        ("windows", _) => "mi-hyperconnect-win64.zip",
+        _ => "mi-hyperconnect-linux-x86_64.tar.gz",
     }
+}
+
+/// Platform archive for the currently running binary's OS and CPU architecture.
+pub fn expected_asset_name() -> &'static str {
+    expected_asset_name_for(std::env::consts::OS, std::env::consts::ARCH)
 }
 
 /// Parses a stable `major.minor.patch` version string (with optional leading `v`/`V`).
@@ -156,8 +169,25 @@ fn parse_numeric_part(s: &str) -> Option<u64> {
 }
 
 pub fn is_newer_version(latest: &str, current: &str) -> bool {
-    match (parse_semver(latest), parse_semver(current)) {
-        (Some(l), Some(c)) => l > c,
+    // The public update feed still offers stable builds only.
+    parse_semver(latest).is_some() && newer_local_build(latest, current)
+}
+
+/// Local launches can be prereleases. Build metadata never changes precedence.
+pub fn newer_local_build(candidate: &str, running: &str) -> bool {
+    let parse = |v: &str| semver::Version::parse(v.trim().trim_start_matches(['v', 'V']));
+    match (parse(candidate), parse(running)) {
+        (Ok(next), Ok(old)) => next.cmp_precedence(&old).is_gt(),
+        _ => false,
+    }
+}
+
+/// Returns `true` when two local versions have identical semver precedence
+/// (ignoring build metadata).
+pub fn same_local_version(candidate: &str, running: &str) -> bool {
+    let parse = |v: &str| semver::Version::parse(v.trim().trim_start_matches(['v', 'V']));
+    match (parse(candidate), parse(running)) {
+        (Ok(next), Ok(old)) => next.cmp_precedence(&old).is_eq(),
         _ => false,
     }
 }
@@ -216,6 +246,9 @@ pub fn apply_source_url(raw_github_url: &str, source: UpdateSource) -> Result<St
         && ((host == "api.github.com"
             && parsed.path() == ALLOWED_API_PATH
             && parsed.query().is_none())
+            || (host == "api.github.com"
+                && parsed.path() == ALLOWED_RELEASES_LIST_PATH
+                && parsed.query() == Some(ALLOWED_RELEASES_LIST_QUERY))
             || (host == "github.com" && parsed.path().starts_with(ALLOWED_DOWNLOAD_PATH_PREFIX)));
     ensure!(is_valid, "拒绝访问不受信任的更新地址：{raw_github_url}");
     let url = match source {
@@ -248,17 +281,34 @@ pub fn is_safe_release_html_url(raw: &str) -> bool {
         && parsed.as_str().starts_with(ALLOWED_HTML_PREFIX)
 }
 
-fn parse_release_json(bytes: &[u8], preferred_asset: &str) -> Result<Option<ReleaseInfo>> {
-    let dto: GithubReleaseDto =
-        serde_json::from_slice(bytes).context("解析 GitHub Release JSON 失败")?;
+fn parse_release_dto(
+    dto: GithubReleaseDto,
+    preferred_asset: &str,
+    allow_arm64_tag: bool,
+) -> Option<(ReleaseInfo, (u64, u64, u64), bool)> {
     if dto.draft || dto.prerelease {
-        return Ok(None);
+        return None;
     }
-    let Some((maj, min, pat)) = parse_semver(&dto.tag_name) else {
-        return Ok(None);
+    let trimmed = dto.tag_name.trim();
+    let (is_arm64_channel, version_part) = if allow_arm64_tag {
+        if let Some(rest) = trimmed.strip_prefix(ARM64_RELEASE_TAG_PREFIX) {
+            (true, rest)
+        } else {
+            (false, trimmed)
+        }
+    } else {
+        (false, trimmed)
     };
+    let (maj, min, pat) = parse_semver(version_part)?;
     let version = format!("{maj}.{min}.{pat}");
-    let tag = format!("v{version}");
+    let tag = if is_arm64_channel {
+        format!("{ARM64_RELEASE_TAG_PREFIX}{version}")
+    } else {
+        format!("v{version}")
+    };
+    if trimmed != tag && (is_arm64_channel || !trimmed.eq_ignore_ascii_case(&tag)) {
+        return None;
+    }
     let html_url = dto
         .html_url
         .filter(|u| is_safe_release_html_url(u))
@@ -295,16 +345,52 @@ fn parse_release_json(bytes: &[u8], preferred_asset: &str) -> Result<Option<Rele
         .take(10)
         .collect();
 
-    Ok(Some(ReleaseInfo {
-        tag: tag.clone(),
-        version,
-        name: dto.name.filter(|s| !s.trim().is_empty()).unwrap_or(tag),
-        body: dto.body.unwrap_or_default().trim().to_owned(),
-        published_at,
-        html_url,
-        asset,
-        checksums_url,
-    }))
+    Some((
+        ReleaseInfo {
+            tag: tag.clone(),
+            version,
+            name: dto.name.filter(|s| !s.trim().is_empty()).unwrap_or(tag),
+            body: dto.body.unwrap_or_default().trim().to_owned(),
+            published_at,
+            html_url,
+            asset,
+            checksums_url,
+        },
+        (maj, min, pat),
+        is_arm64_channel,
+    ))
+}
+
+fn parse_release_json(bytes: &[u8], preferred_asset: &str) -> Result<Option<ReleaseInfo>> {
+    let dto: GithubReleaseDto =
+        serde_json::from_slice(bytes).context("解析 GitHub Release JSON 失败")?;
+    Ok(parse_release_dto(dto, preferred_asset, false).map(|(info, _, _)| info))
+}
+
+/// Independent Windows ARM64 update feed parser.
+/// Selects the highest stable release (`arm64-vX.Y.Z` preferred over `vX.Y.Z` on ties)
+/// that ships BOTH the requested ARM64 archive and `SHA256SUMS.txt` from the official repo.
+pub fn parse_arm64_releases_json(
+    bytes: &[u8],
+    preferred_asset: &str,
+) -> Result<Option<ReleaseInfo>> {
+    let dtos: Vec<GithubReleaseDto> =
+        serde_json::from_slice(bytes).context("解析 GitHub Releases 列表 JSON 失败")?;
+    let mut best: Option<(ReleaseInfo, ((u64, u64, u64), bool))> = None;
+    for dto in dtos {
+        let Some((info, ver, is_arm64_channel)) = parse_release_dto(dto, preferred_asset, true)
+        else {
+            continue;
+        };
+        if info.asset.is_none() || info.checksums_url.is_none() {
+            continue;
+        }
+        let rank = (ver, is_arm64_channel);
+        if best.as_ref().is_none_or(|(_, best_rank)| rank > *best_rank) {
+            best = Some((info, rank));
+        }
+    }
+    Ok(best.map(|(info, _)| info))
 }
 
 /// Parses a `sha256sum` formatted manifest and returns the lowercase 64-char hex
@@ -371,9 +457,10 @@ fn apply_client_defaults(
         .https_only(true)
         .redirect(redirect_policy())
         .user_agent(format!(
-            "MiHyperConnectLite/{} ({})",
-            env!("CARGO_PKG_VERSION"),
-            std::env::consts::OS
+            "MiHyperConnectLite/{} ({}-{})",
+            crate::APP_VERSION,
+            std::env::consts::OS,
+            std::env::consts::ARCH
         ));
     if let Some(proxy_url) = detect_system_proxy(source)
         && let Ok(proxy) = reqwest::Proxy::all(&proxy_url)
@@ -481,7 +568,13 @@ async fn fetch_release_once(
     source: UpdateSource,
     preferred_asset: &str,
 ) -> Result<Option<ReleaseInfo>> {
-    let url = apply_source_url(GITHUB_RELEASES_API, source)?;
+    let is_arm64_win = cfg!(all(target_os = "windows", target_arch = "aarch64"));
+    let api_raw = if is_arm64_win {
+        GITHUB_ARM64_RELEASES_API
+    } else {
+        GITHUB_RELEASES_API
+    };
+    let url = apply_source_url(api_raw, source)?;
     let client = build_client(CHECK_TIMEOUT, source)?;
     let resp = client
         .get(&url)
@@ -493,7 +586,11 @@ async fn fetch_release_once(
         bail!("更新服务返回状态码 {}", resp.status());
     }
     let bytes = read_limited(resp, MAX_API_BYTES).await?;
-    parse_release_json(&bytes, preferred_asset)
+    if is_arm64_win {
+        parse_arm64_releases_json(&bytes, preferred_asset)
+    } else {
+        parse_release_json(&bytes, preferred_asset)
+    }
 }
 
 /// Checks GitHub Releases for a newer stable version.
@@ -820,22 +917,22 @@ pub fn launch_self_install(zip_path: &Path, expected_version: &str) -> Result<()
         })?;
     }
 
-    // Apply-script log: %LOCALAPPDATA%\aurum807\mi-hyperconnect-lite\data\logs\updater-apply.log
-    // (falling back to the resolved logs dir, then temp, if LOCALAPPDATA is unset).
-    let log_path = std::env::var_os("LOCALAPPDATA")
-        .filter(|local| !local.is_empty())
-        .map(|local| {
-            PathBuf::from(local)
-                .join("aurum807")
-                .join("mi-hyperconnect-lite")
-                .join("data")
-                .join("logs")
-                .join("updater-apply.log")
-        })
+    // Apply-script log: prefer the active resolved logs dir (supports portable/custom modes),
+    // falling back to %LOCALAPPDATA%\aurum807\mi-hyperconnect-lite\data\logs, then temp.
+    let log_path = crate::paths::try_logs_dir()
+        .ok()
+        .map(|dir| dir.join("updater-apply.log"))
         .or_else(|| {
-            crate::paths::try_logs_dir()
-                .ok()
-                .map(|dir| dir.join("updater-apply.log"))
+            std::env::var_os("LOCALAPPDATA")
+                .filter(|local| !local.is_empty())
+                .map(|local| {
+                    PathBuf::from(local)
+                        .join("aurum807")
+                        .join("mi-hyperconnect-lite")
+                        .join("data")
+                        .join("logs")
+                        .join("updater-apply.log")
+                })
         })
         .unwrap_or_else(|| std::env::temp_dir().join("mi-hyperconnect-updater-apply.log"));
 
@@ -897,6 +994,12 @@ try {
 
     let new_exe = find_exe_recursive(&stage_dir, "mi-hyperconnect.exe")
         .ok_or_else(|| anyhow::anyhow!("更新包内未找到 mi-hyperconnect.exe"))?;
+    if let Some(expected_arch) = crate::pe::expected_native_pe_arch()
+        && let Err(err) = verify_update_binary_arch(&new_exe, &current_exe, expected_arch)
+    {
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        return Err(err);
+    }
     let ver_out = std::process::Command::new(&new_exe)
         .arg("--version")
         .creation_flags(CREATE_NO_WINDOW)
@@ -914,7 +1017,129 @@ try {
     // -> verified start -> only then delete .bak and StageDir. Any failure
     // restores .bak, relaunches the old version, keeps StageDir, logs to
     // LogPath, and prompts with a MessageBox.
-    let ps_apply = r#"
+    let ps_apply = SELF_INSTALL_PS_SCRIPT;
+    let apply_script = std::env::temp_dir().join(format!(
+        "mi-hc-apply-{}-{}.ps1",
+        clean_ver,
+        std::process::id()
+    ));
+    // UTF-8 BOM so Windows PowerShell 5.1 decodes the Chinese MessageBox
+    // text as UTF-8 instead of the system ANSI code page.
+    let mut apply_bytes = Vec::with_capacity(ps_apply.len() + 3);
+    apply_bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    apply_bytes.extend_from_slice(ps_apply.as_bytes());
+    std::fs::write(&apply_script, apply_bytes).with_context(|| {
+        format!(
+            "写入安装脚本失败（暂存目录已保留：{}）",
+            stage_dir.display()
+        )
+    })?;
+    let current_pid = std::process::id().to_string();
+    let mut child = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+            &apply_script.to_string_lossy(),
+            "-NewExe",
+            &new_exe.to_string_lossy(),
+            "-TargetExe",
+            &current_exe.to_string_lossy(),
+            "-StageDir",
+            &stage_dir.to_string_lossy(),
+            "-CurrentPid",
+            &current_pid,
+            "-LogPath",
+            &log_path.to_string_lossy(),
+            "-ZipPath",
+            &zip_path.to_string_lossy(),
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
+        .spawn()
+        .with_context(|| {
+            format!(
+                "启动自动安装脚本失败（暂存目录已保留：{}）",
+                stage_dir.display()
+            )
+        })?;
+    // Catch immediate PowerShell startup failures (e.g. policy/AV/console init)
+    // before the update window closes itself.
+    std::thread::sleep(Duration::from_millis(250));
+    if let Ok(Some(status)) = child.try_wait() {
+        anyhow::bail!(
+            "自动安装脚本启动后立即退出（退出代码：{}），暂存目录已保留：{}，日志：{}",
+            status
+                .code()
+                .map_or_else(|| "unknown".into(), |c| c.to_string()),
+            stage_dir.display(),
+            log_path.display()
+        );
+    }
+    Ok(())
+}
+
+/// Verifies that the extracted update binary matches the expected native Windows PE
+/// architecture and matches the currently running executable, preventing cross-arch overwrite.
+pub fn verify_update_binary_arch(
+    new_exe: &Path,
+    current_exe: &Path,
+    expected: crate::pe::PeBinaryArch,
+) -> Result<()> {
+    let new_arch = crate::pe::inspect_pe_file(new_exe)
+        .with_context(|| format!("读取更新程序 PE 头失败：{}", new_exe.display()))?;
+    ensure!(
+        new_arch == expected,
+        "更新包架构不匹配，已拒绝安装（预期 {}，更新包为 {}）",
+        crate::pe::pe_machine_name(expected),
+        crate::pe::pe_machine_name(new_arch)
+    );
+    if current_exe.is_file() {
+        let cur_arch = crate::pe::inspect_pe_file(current_exe)
+            .with_context(|| format!("读取当前程序 PE 头失败：{}", current_exe.display()))?;
+        ensure!(
+            cur_arch == new_arch,
+            "禁止跨架构覆盖当前程序（当前为 {}，更新包为 {}）",
+            crate::pe::pe_machine_name(cur_arch),
+            crate::pe::pe_machine_name(new_arch)
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn find_exe_recursive(dir: &Path, name: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file()
+            && p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        {
+            return Some(p);
+        }
+        if p.is_dir()
+            && let Some(found) = find_exe_recursive(&p, name)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn launch_self_install(_zip_path: &Path, _expected_version: &str) -> Result<()> {
+    anyhow::bail!("Linux 暂不支持自动覆盖安装，请点击「打开文件夹」解压替换二进制。")
+}
+
+#[cfg(windows)]
+const SELF_INSTALL_PS_SCRIPT: &str = r#"
 param([string]$NewExe, [string]$TargetExe, [string]$StageDir, [int]$CurrentPid, [string]$LogPath, [string]$ZipPath)
 $ErrorActionPreference = "Continue"
 $BakExe = "$TargetExe.bak"
@@ -1023,9 +1248,26 @@ function Remove-SelfScript {
     Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
 }
 
+function Get-PeMachine([string]$Path) {
+    $fs = [System.IO.File]::OpenRead($Path)
+    try {
+        if ($fs.Length -lt 64) { return -1 }
+        $br = New-Object System.IO.BinaryReader($fs)
+        if ($br.ReadUInt16() -ne 0x5A4D) { return -1 }
+        $fs.Position = 0x3C
+        $peOff = $br.ReadInt32()
+        if ($peOff -lt 0 -or ($peOff + 6) -gt $fs.Length) { return -1 }
+        $fs.Position = $peOff
+        if ($br.ReadUInt32() -ne 0x00004550) { return -1 }
+        return [int]$br.ReadUInt16()
+    } finally {
+        $fs.Dispose()
+    }
+}
+
 Write-ApplyLog "Self-install started: target=$TargetExe new=$NewExe stage=$StageDir currentPid=$CurrentPid zip=$ZipPath"
 
-# Write-permission / presence precheck before stopping anything: on failure
+# Write-permission / presence / PE-architecture precheck before stopping anything: on failure
 # the old version keeps running untouched and StageDir is retained.
 $precheckError = $null
 if (-not (Test-Path -LiteralPath $NewExe)) {
@@ -1033,6 +1275,15 @@ if (-not (Test-Path -LiteralPath $NewExe)) {
 } elseif (-not (Test-Path -LiteralPath $TargetExe)) {
     $precheckError = "找不到当前程序：" + $TargetExe
 } else {
+    $newMachine = Get-PeMachine $NewExe
+    $targetMachine = Get-PeMachine $TargetExe
+    if ($newMachine -le 0 -or $targetMachine -le 0 -or $newMachine -ne $targetMachine) {
+        $newHex = ("0x{0:X4}" -f $newMachine)
+        $targetHex = ("0x{0:X4}" -f $targetMachine)
+        $precheckError = "架构不匹配，已拒绝跨架构覆盖：当前程序 PE Machine=$targetHex，更新包 PE Machine=$newHex。"
+    }
+}
+if (-not $precheckError) {
     $probe = Join-Path $TargetDir (".mi-hc-update-write-probe-" + $PID + ".tmp")
     try {
         [System.IO.File]::WriteAllText($probe, "probe")
@@ -1158,97 +1409,6 @@ try {
     Remove-SelfScript
 }
 "#;
-    let apply_script = std::env::temp_dir().join(format!(
-        "mi-hc-apply-{}-{}.ps1",
-        clean_ver,
-        std::process::id()
-    ));
-    // UTF-8 BOM so Windows PowerShell 5.1 decodes the Chinese MessageBox
-    // text as UTF-8 instead of the system ANSI code page.
-    let mut apply_bytes = Vec::with_capacity(ps_apply.len() + 3);
-    apply_bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
-    apply_bytes.extend_from_slice(ps_apply.as_bytes());
-    std::fs::write(&apply_script, apply_bytes).with_context(|| {
-        format!(
-            "写入安装脚本失败（暂存目录已保留：{}）",
-            stage_dir.display()
-        )
-    })?;
-    let current_pid = std::process::id().to_string();
-    let mut child = std::process::Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-WindowStyle",
-            "Hidden",
-            "-File",
-            &apply_script.to_string_lossy(),
-            "-NewExe",
-            &new_exe.to_string_lossy(),
-            "-TargetExe",
-            &current_exe.to_string_lossy(),
-            "-StageDir",
-            &stage_dir.to_string_lossy(),
-            "-CurrentPid",
-            &current_pid,
-            "-LogPath",
-            &log_path.to_string_lossy(),
-            "-ZipPath",
-            &zip_path.to_string_lossy(),
-        ])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
-        .spawn()
-        .with_context(|| {
-            format!(
-                "启动自动安装脚本失败（暂存目录已保留：{}）",
-                stage_dir.display()
-            )
-        })?;
-    // Catch immediate PowerShell startup failures (e.g. policy/AV/console init)
-    // before the update window closes itself.
-    std::thread::sleep(Duration::from_millis(250));
-    if let Ok(Some(status)) = child.try_wait() {
-        anyhow::bail!(
-            "自动安装脚本启动后立即退出（退出代码：{}），暂存目录已保留：{}，日志：{}",
-            status
-                .code()
-                .map_or_else(|| "unknown".into(), |c| c.to_string()),
-            stage_dir.display(),
-            log_path.display()
-        );
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "windows")]
-fn find_exe_recursive(dir: &Path, name: &str) -> Option<PathBuf> {
-    let entries = std::fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_file()
-            && p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.eq_ignore_ascii_case(name))
-        {
-            return Some(p);
-        }
-        if p.is_dir()
-            && let Some(found) = find_exe_recursive(&p, name)
-        {
-            return Some(found);
-        }
-    }
-    None
-}
-
-#[cfg(not(target_os = "windows"))]
-pub fn launch_self_install(_zip_path: &Path, _expected_version: &str) -> Result<()> {
-    anyhow::bail!("Linux 暂不支持自动覆盖安装，请点击「打开文件夹」解压替换二进制。")
-}
 
 #[cfg(test)]
 mod tests {
@@ -1256,6 +1416,9 @@ mod tests {
 
     #[test]
     fn semver_parsing_and_comparison() {
+        assert!(is_newer_version("v2.7.0", "2.7.0-dev.15"));
+        assert!(!is_newer_version("v2.7.0-dev.15", "2.7.0-dev.14"));
+        assert!(!newer_local_build("2.7.0+build2", "2.7.0+build1"));
         assert_eq!(parse_semver("v2.4.0"), Some((2, 4, 0)));
         assert_eq!(parse_semver("V10.0.12"), Some((10, 0, 12)));
         assert_eq!(parse_semver("2.3.2"), Some((2, 3, 2)));
@@ -1511,5 +1674,197 @@ mod tests {
             assert!(msg.contains("拒绝未经校验"), "{source:?}: {msg}");
             assert!(!dest_created, "{source:?}: dest dir must not be created");
         }
+    }
+
+    #[test]
+    fn asset_selection_handles_x64_and_arm64() {
+        assert_eq!(
+            expected_asset_name_for("windows", "x86_64"),
+            "mi-hyperconnect-win64.zip"
+        );
+        assert_eq!(
+            expected_asset_name_for("windows", "aarch64"),
+            "mi-hyperconnect-win-arm64.zip"
+        );
+        assert_eq!(
+            expected_asset_name_for("linux", "x86_64"),
+            "mi-hyperconnect-linux-x86_64.tar.gz"
+        );
+        assert_eq!(
+            expected_asset_name_for("linux", "aarch64"),
+            "mi-hyperconnect-linux-aarch64.tar.gz"
+        );
+
+        let h_arm = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let h_x64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let sums = format!(
+            "{h_x64}  mi-hyperconnect-win64.zip\n{h_arm}  mi-hyperconnect-win-arm64.zip\n"
+        );
+        assert_eq!(
+            parse_sha256sums(&sums, "mi-hyperconnect-win-arm64.zip"),
+            Some(h_arm.to_owned())
+        );
+        assert_eq!(
+            parse_sha256sums(&sums, "mi-hyperconnect-win64.zip"),
+            Some(h_x64.to_owned())
+        );
+
+        let ok = br#"{
+            "tag_name": "v2.8.0",
+            "name": "v2.8.0 Release",
+            "body": "ARM64 + x64",
+            "published_at": "2026-12-30T10:00:00Z",
+            "html_url": "https://github.com/Aurum807/mi-hyperconnect-lite/releases/tag/v2.8.0",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {"name": "mi-hyperconnect-win64.zip", "browser_download_url": "https://github.com/Aurum807/mi-hyperconnect-lite/releases/download/v2.8.0/mi-hyperconnect-win64.zip", "size": 5000},
+                {"name": "mi-hyperconnect-win-arm64.zip", "browser_download_url": "https://github.com/Aurum807/mi-hyperconnect-lite/releases/download/v2.8.0/mi-hyperconnect-win-arm64.zip", "size": 4800},
+                {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/Aurum807/mi-hyperconnect-lite/releases/download/v2.8.0/SHA256SUMS.txt", "size": 256}
+            ]
+        }"#;
+        let arm_info = parse_release_json(ok, "mi-hyperconnect-win-arm64.zip")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            arm_info.asset.unwrap().name,
+            "mi-hyperconnect-win-arm64.zip"
+        );
+        let x64_info = parse_release_json(ok, "mi-hyperconnect-win64.zip")
+            .unwrap()
+            .unwrap();
+        assert_eq!(x64_info.asset.unwrap().name, "mi-hyperconnect-win64.zip");
+    }
+
+    #[test]
+    fn verify_update_binary_arch_blocks_cross_arch_overwrite() {
+        let dir = std::env::temp_dir().join(format!("mi-upd-pe-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let x64_exe = dir.join("x64.exe");
+        let arm64_exe = dir.join("arm64.exe");
+        std::fs::write(
+            &x64_exe,
+            crate::pe::synthetic_pe(crate::pe::IMAGE_FILE_MACHINE_AMD64, None),
+        )
+        .unwrap();
+        std::fs::write(
+            &arm64_exe,
+            crate::pe::synthetic_pe(crate::pe::IMAGE_FILE_MACHINE_ARM64, None),
+        )
+        .unwrap();
+
+        assert!(
+            verify_update_binary_arch(&arm64_exe, &arm64_exe, crate::pe::PeBinaryArch::NativeArm64)
+                .is_ok()
+        );
+        assert!(
+            verify_update_binary_arch(&x64_exe, &x64_exe, crate::pe::PeBinaryArch::NativeAmd64)
+                .is_ok()
+        );
+        assert!(
+            verify_update_binary_arch(&x64_exe, &arm64_exe, crate::pe::PeBinaryArch::NativeArm64)
+                .is_err()
+        );
+        assert!(
+            verify_update_binary_arch(&arm64_exe, &x64_exe, crate::pe::PeBinaryArch::NativeAmd64)
+                .is_err()
+        );
+        assert!(
+            verify_update_binary_arch(&x64_exe, &arm64_exe, crate::pe::PeBinaryArch::NativeAmd64)
+                .is_err()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn arm64_independent_feed_isolates_from_x64_only_releases() {
+        assert!(apply_source_url(GITHUB_ARM64_RELEASES_API, UpdateSource::GitHub).is_ok());
+        assert!(apply_source_url(GITHUB_ARM64_RELEASES_API, UpdateSource::Mirror).is_ok());
+        assert!(
+            apply_source_url(
+                "https://api.github.com/repos/Aurum807/mi-hyperconnect-lite/releases?per_page=100",
+                UpdateSource::GitHub
+            )
+            .is_err()
+        );
+
+        let arm_only_tag = br#"{
+            "tag_name": "arm64-v2.7.0",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {"name": "mi-hyperconnect-win-arm64.zip", "browser_download_url": "https://github.com/Aurum807/mi-hyperconnect-lite/releases/download/arm64-v2.7.0/mi-hyperconnect-win-arm64.zip", "size": 5000},
+                {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/Aurum807/mi-hyperconnect-lite/releases/download/arm64-v2.7.0/SHA256SUMS.txt", "size": 100}
+            ]
+        }"#;
+        // x64 channel must ignore arm64-v* tags completely.
+        assert_eq!(
+            parse_release_json(arm_only_tag, "mi-hyperconnect-win64.zip").unwrap(),
+            None
+        );
+
+        let feed = br#"[
+            {
+                "tag_name": "v2.8.0",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    {"name": "mi-hyperconnect-win64.zip", "browser_download_url": "https://github.com/Aurum807/mi-hyperconnect-lite/releases/download/v2.8.0/mi-hyperconnect-win64.zip", "size": 5000},
+                    {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/Aurum807/mi-hyperconnect-lite/releases/download/v2.8.0/SHA256SUMS.txt", "size": 100}
+                ]
+            },
+            {
+                "tag_name": "arm64-v2.7.1",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    {"name": "mi-hyperconnect-win-arm64.zip", "browser_download_url": "https://github.com/Aurum807/mi-hyperconnect-lite/releases/download/arm64-v2.7.1/mi-hyperconnect-win-arm64.zip", "size": 5100},
+                    {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/Aurum807/mi-hyperconnect-lite/releases/download/arm64-v2.7.1/SHA256SUMS.txt", "size": 100}
+                ]
+            },
+            {
+                "tag_name": "v2.7.1",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    {"name": "mi-hyperconnect-win-arm64.zip", "browser_download_url": "https://github.com/Aurum807/mi-hyperconnect-lite/releases/download/v2.7.1/mi-hyperconnect-win-arm64.zip", "size": 4900},
+                    {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/Aurum807/mi-hyperconnect-lite/releases/download/v2.7.1/SHA256SUMS.txt", "size": 100}
+                ]
+            },
+            {
+                "tag_name": "arm64-v2.9.0",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    {"name": "mi-hyperconnect-win-arm64.zip", "browser_download_url": "https://github.com/Aurum807/mi-hyperconnect-lite/releases/download/arm64-v2.9.0/mi-hyperconnect-win-arm64.zip", "size": 5100}
+                ]
+            },
+            {
+                "tag_name": "arm64-v2.9.1",
+                "draft": false,
+                "prerelease": true,
+                "assets": [
+                    {"name": "mi-hyperconnect-win-arm64.zip", "browser_download_url": "https://github.com/Aurum807/mi-hyperconnect-lite/releases/download/arm64-v2.9.1/mi-hyperconnect-win-arm64.zip", "size": 5100},
+                    {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/Aurum807/mi-hyperconnect-lite/releases/download/arm64-v2.9.1/SHA256SUMS.txt", "size": 100}
+                ]
+            }
+        ]"#;
+        let picked = parse_arm64_releases_json(feed, "mi-hyperconnect-win-arm64.zip")
+            .unwrap()
+            .unwrap();
+        assert_eq!(picked.tag, "arm64-v2.7.1");
+        assert_eq!(picked.version, "2.7.1");
+        assert_eq!(picked.asset.unwrap().name, "mi-hyperconnect-win-arm64.zip");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn self_install_script_preserves_portable_and_custom_storage() {
+        assert!(!SELF_INSTALL_PS_SCRIPT.contains("portable-data"));
+        assert!(!SELF_INSTALL_PS_SCRIPT.contains("portable.flag"));
+        assert!(!SELF_INSTALL_PS_SCRIPT.contains("storage-bootstrap.json"));
+        assert!(SELF_INSTALL_PS_SCRIPT.contains("Copy-Item -LiteralPath $NewExe -Destination $TargetExe"));
+        assert!(SELF_INSTALL_PS_SCRIPT.contains("mi-hyperconnect.exe") || SELF_INSTALL_PS_SCRIPT.contains("$TargetExe"));
+        assert!(SELF_INSTALL_PS_SCRIPT.contains("Invoke-Rollback"));
     }
 }

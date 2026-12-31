@@ -1,5 +1,7 @@
 ﻿param(
-    [string]$Version = "2.6.0",
+    [string]$Version = "",
+    [string]$Target = "",
+    [string]$Toolchain = "",
     [string]$DistRoot = "",
     [switch]$SkipBuild,
     [switch]$AllowStale
@@ -7,17 +9,59 @@
 
 $ErrorActionPreference = "Stop"
 
+if ([string]::IsNullOrWhiteSpace($PSScriptRoot)) {
+    throw "PSScriptRoot is empty; run this script via -File scripts\package-release.ps1"
+}
+$RepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..")).Path
+
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    if ($Target -like "aarch64-*") {
+        $libRs = Get-Content -Raw (Join-Path $RepoRoot "crates\core\src\lib.rs")
+        if ($libRs -match '(?ms)#\[cfg\(all\(target_os\s*=\s*"windows",\s*target_arch\s*=\s*"aarch64"\)\)\]\s*pub\s+const\s+APP_VERSION:\s*&str\s*=\s*"([^"]+)"') {
+            $Version = $Matches[1]
+        } else {
+            throw "Could not parse ARM64 APP_VERSION from crates\core\src\lib.rs"
+        }
+    } else {
+        $cargoToml = Get-Content -Raw (Join-Path $RepoRoot "Cargo.toml")
+        if ($cargoToml -match '(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"') {
+            $Version = $Matches[1]
+        } else {
+            throw "Could not parse workspace.package version from Cargo.toml"
+        }
+    }
+}
+
 # Strictly validate semver (ASCII digits only, \z avoids trailing newline bypass).
 if ([string]::IsNullOrWhiteSpace($Version) -or $Version -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?\z' -or $Version.Contains('..')) {
     throw "Invalid -Version '$Version'. Expected semver matching ^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$"
 }
 
-if ([string]::IsNullOrWhiteSpace($PSScriptRoot)) {
-    throw "PSScriptRoot is empty; run this script via -File scripts\package-release.ps1"
-}
-$RepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..")).Path
 if ([string]::IsNullOrWhiteSpace($DistRoot)) {
     $DistRoot = Join-Path $RepoRoot "dist"
+}
+
+$isArm64 = $Target -like "aarch64-*"
+$pkgName = if ($isArm64) { "mi-hyperconnect-win-arm64" } else { "mi-hyperconnect-win64" }
+$expectedMachine = if ($isArm64) { 0xAA64 } else { 0x8664 }
+$hostArch = if (-not [string]::IsNullOrWhiteSpace($env:PROCESSOR_ARCHITEW6432)) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+if ([string]::IsNullOrWhiteSpace($hostArch)) { $hostArch = "AMD64" }
+$isCross = ($isArm64 -and $hostArch -ne "ARM64") -or (-not $isArm64 -and $hostArch -eq "ARM64")
+
+function Get-PeMachine([string]$Path) {
+    $fs = [System.IO.File]::OpenRead($Path)
+    try {
+        if ($fs.Length -lt 64) { throw "PE file too small: $Path" }
+        $br = New-Object System.IO.BinaryReader($fs)
+        if ($br.ReadUInt16() -ne 0x5A4D) { throw "Invalid PE (missing MZ): $Path" }
+        $fs.Position = 0x3C
+        $peOff = $br.ReadInt32()
+        $fs.Position = $peOff
+        if ($br.ReadUInt32() -ne 0x00004550) { throw "Invalid PE signature: $Path" }
+        return [int]$br.ReadUInt16()
+    } finally {
+        $fs.Dispose()
+    }
 }
 
 function Assert-NoReparsePointInPath {
@@ -62,7 +106,11 @@ function Assert-NoReparsePointInTree {
 if (-not $SkipBuild) {
     Push-Location -LiteralPath $RepoRoot
     try {
-        & cargo build --release
+        $cargoArgs = @()
+        if (-not [string]::IsNullOrWhiteSpace($Toolchain)) { $cargoArgs += "+$Toolchain" }
+        $cargoArgs += @("build", "--release", "--locked", "-p", "mi-hyperconnect")
+        if (-not [string]::IsNullOrWhiteSpace($Target)) { $cargoArgs += @("--target", $Target) }
+        & cargo @cargoArgs
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build --release failed with exit code $LASTEXITCODE"
         }
@@ -71,8 +119,18 @@ if (-not $SkipBuild) {
     }
 }
 
-$exe = Join-Path $RepoRoot "target\release\mi-hyperconnect.exe"
+$exe = if (-not [string]::IsNullOrWhiteSpace($Target)) {
+    Join-Path $RepoRoot "target\$Target\release\mi-hyperconnect.exe"
+} else {
+    Join-Path $RepoRoot "target\release\mi-hyperconnect.exe"
+}
 if (-not (Test-Path -LiteralPath $exe)) { throw "Release binary missing: $exe" }
+
+$actualMachine = Get-PeMachine $exe
+if ($actualMachine -ne $expectedMachine) {
+    throw ("PE Machine mismatch for '$exe': got 0x{0:X4}, expected 0x{1:X4} for $pkgName" -f $actualMachine, $expectedMachine)
+}
+Write-Host ("Verified PE Machine for '$exe': 0x{0:X4}" -f $actualMachine)
 
 if ($SkipBuild -and -not $AllowStale) {
     $exeTime = (Get-Item -LiteralPath $exe).LastWriteTimeUtc
@@ -93,40 +151,43 @@ if ($SkipBuild -and -not $AllowStale) {
     }
 }
 
-# Capture stdout/stderr via ProcessStartInfo because release exe uses windows_subsystem = "windows".
-$psi = New-Object System.Diagnostics.ProcessStartInfo
-$psi.FileName = $exe
-$psi.Arguments = "--version"
-$psi.UseShellExecute = $false
-$psi.RedirectStandardOutput = $true
-$psi.RedirectStandardError = $true
-$psi.CreateNoWindow = $true
-$proc = [System.Diagnostics.Process]::Start($psi)
-if ($null -eq $proc) {
-    throw "Failed to start '$exe --version'"
-}
-try {
-    $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
-    $stderrTask = $proc.StandardError.ReadToEndAsync()
-    if (-not $proc.WaitForExit(10000)) {
-        try { $proc.Kill() } catch {}
-        throw "Timed out running '$exe --version'"
+if (-not $isCross) {
+    # Capture stdout/stderr via ProcessStartInfo because release exe uses windows_subsystem = "windows".
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $exe
+    $psi.Arguments = "--version"
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    if ($null -eq $proc) {
+        throw "Failed to start '$exe --version'"
     }
-    $exeVersionOut = $stdoutTask.Result.Trim()
-    $exeVersionErr = $stderrTask.Result.Trim()
-    $exeExitCode = $proc.ExitCode
-} finally {
-    $proc.Dispose()
-}
-if ($exeExitCode -ne 0) {
-    throw "'$exe --version' failed with exit code $exeExitCode`: $exeVersionErr"
-}
-$expectedVersionLine = "mi-hyperconnect $Version"
-if ($exeVersionOut -cne $expectedVersionLine -and $exeVersionOut -cne $Version) {
-    throw "Binary version mismatch: '$exe --version' reported '$exeVersionOut', expected '$expectedVersionLine' (for -Version '$Version')"
+    try {
+        $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+        $stderrTask = $proc.StandardError.ReadToEndAsync()
+        if (-not $proc.WaitForExit(10000)) {
+            try { $proc.Kill() } catch {}
+            throw "Timed out running '$exe --version'"
+        }
+        $exeVersionOut = $stdoutTask.Result.Trim()
+        $exeVersionErr = $stderrTask.Result.Trim()
+        $exeExitCode = $proc.ExitCode
+    } finally {
+        $proc.Dispose()
+    }
+    if ($exeExitCode -ne 0) {
+        throw "'$exe --version' failed with exit code $exeExitCode`: $exeVersionErr"
+    }
+    $expectedVersionLine = "mi-hyperconnect $Version"
+    if ($exeVersionOut -cne $expectedVersionLine -and $exeVersionOut -cne $Version) {
+        throw "Binary version mismatch: '$exe --version' reported '$exeVersionOut', expected '$expectedVersionLine' (for -Version '$Version')"
+    }
+} else {
+    Write-Host "Cross-compiled target '$Target' on host '$hostArch': skipping '--version' execution."
 }
 
-$pkgName = "mi-hyperconnect-win64"
 $pkgDir = Join-Path $DistRoot $pkgName
 $zipPath = Join-Path $DistRoot "$pkgName.zip"
 $sumPath = Join-Path $DistRoot "SHA256SUMS.txt"
@@ -187,8 +248,8 @@ foreach ($rel in $requiredWinDistFiles) {
 
 Compress-Archive -Path "$pkgDir\*" -DestinationPath $zipPath -Force
 
-$exeHash = (Get-FileHash -Algorithm SHA256 $exe).Hash
-$zipHash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash
+$exeHash = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLowerInvariant()
+$zipHash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLowerInvariant()
 @"
 $zipHash  $pkgName.zip
 "@ | Set-Content -Path $sumPath -Encoding ASCII

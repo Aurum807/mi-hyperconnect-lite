@@ -54,20 +54,26 @@ pub struct PluginLaunchConfig {
     pub height: u32,
     pub volume: i32,
     pub supports_volume: bool,
+    pub plugin_pid: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
 }
 
 struct ChildGuard {
     child: Child,
+    pid_slot: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
     #[cfg(windows)]
     _job: Option<WinJobObject>,
 }
 
 impl ChildGuard {
-    fn new(child: Child) -> Self {
+    fn new(child: Child, pid_slot: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>) -> Self {
+        if let Some(ref slot) = pid_slot {
+            slot.store(child.id(), std::sync::atomic::Ordering::Release);
+        }
         #[cfg(windows)]
         let _job = WinJobObject::attach(&child);
         Self {
             child,
+            pid_slot,
             #[cfg(windows)]
             _job,
         }
@@ -91,6 +97,9 @@ impl Drop for ChildGuard {
         if !matches!(self.child.try_wait(), Ok(Some(_))) {
             let _ = self.child.kill();
             let _ = self.child.wait();
+        }
+        if let Some(ref slot) = self.pid_slot {
+            slot.store(0, std::sync::atomic::Ordering::Release);
         }
     }
 }
@@ -203,7 +212,7 @@ async fn auth_plugin(s: &mut BufReader<TcpStream>, token: &str) -> Result<()> {
         wire::HelloChallenge {
             server_nonce: server_nonce.clone(),
             server_proof,
-            host_version: env!("CARGO_PKG_VERSION").into(),
+            host_version: mi_core::APP_VERSION.into(),
         },
     )
     .await?;
@@ -330,7 +339,13 @@ pub async fn run_plugin(
 
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
     let token = hex::encode(rand::random::<[u8; 32]>());
+    let settings = mi_core::AppConfig::load();
     let mut cmd = Command::new(&launch.entry_path);
+    cmd.env("MI_MIRROR_NAV_PINNED", if settings.mirror_nav_pinned { "1" } else { "0" });
+    cmd.env_remove("MI_MIRROR_NAV_STATE");
+    if let Some(path) = mi_core::config::publish_mirror_nav(settings.mirror_nav_pinned) {
+        cmd.env("MI_MIRROR_NAV_STATE", path);
+    }
     if let Some(parent) = launch.entry_path.parent() {
         cmd.current_dir(parent);
     }
@@ -343,19 +358,26 @@ pub async fn run_plugin(
         .arg(&launch.log_dir)
         .env(
             "MI_MIRROR_MOUSE",
-            mi_core::AppConfig::load()
+            settings
                 .mirror_mouse
                 .map(|v| v.to_string())
                 .join(","),
         )
-        .env("MI_MIRROR_IPC_TOKEN", &token);
+        .env("MI_MIRROR_IPC_TOKEN", &token)
+        .env(
+            mi_core::paths::ENV_DATA_DIR_OVERRIDE,
+            mi_core::paths::data_dir(),
+        );
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let mut child = ChildGuard::new(cmd.spawn().context("launch mi-mirror plugin")?);
+    let mut child = ChildGuard::new(
+        cmd.spawn().context("launch mi-mirror plugin")?,
+        launch.plugin_pid.clone(),
+    );
 
     let connect = async {
         let (stream, _) = listener.accept().await?;

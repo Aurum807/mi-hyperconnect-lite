@@ -9,7 +9,10 @@ reg delete "HKCU\Software\Classes\Directory\shell\MiHyperConnectLiteSend" /f >nu
 if exist "%APPDATA%\Microsoft\Windows\SendTo\小米互联发送.lnk" del /f /q "%APPDATA%\Microsoft\Windows\SendTo\小米互联发送.lnk" >nul 2>&1
 echo 已停止进程并移除开机自启、右键菜单与「发送到」入口。
 echo.
-echo 如选择彻底删除，将删除以下本地数据目录（如存在）：
+echo 说明：本脚本不会自动删除便携模式目录（portable-data / portable.flag / storage-bootstrap.json）
+echo 或您在设置中指定的自定义数据目录，也不会删除已接收的个人文件；如需清理请手动核对后删除。
+echo.
+echo 如选择彻底删除，将删除以下默认 AppData 本地数据目录（如存在）：
 echo   %LOCALAPPDATA%\aurum807\mi-hyperconnect-lite
 echo   %APPDATA%\aurum807\mi-hyperconnect-lite
 set "DELETE_DATA="

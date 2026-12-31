@@ -51,6 +51,16 @@ impl MirrorSession {
         Ok(Self::from_channel(channel))
     }
 
+    /// Returns an already-closed session handle for unit/regression tests.
+    #[doc(hidden)]
+    pub fn closed_for_test() -> Self {
+        let (cancel_tx, _) = watch::channel(true);
+        Self {
+            channel: Channel::closed_for_test(),
+            cancel_tx,
+        }
+    }
+
     /// Waits for a phone-initiated inbound `com.xiaomi.mirror:cast` channel (e.g. triggered
     /// from HyperOS Control Center "妙享桌面") and wraps it into a `MirrorSession`.
     pub async fn accept(session: &Session) -> Result<(Self, mpsc::Receiver<MirrorEvent>)> {

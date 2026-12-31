@@ -480,6 +480,14 @@ impl PhysicalActor {
                                 self.retire_primary().await?;
                                 continue;
                             } else {
+                                tracing::warn!(
+                                    target: "session",
+                                    "[session-diag] session={} stage=idle_timeout link={} elapsed_ms={} limit_ms={}",
+                                    self.session.log_id(),
+                                    self.transport.kind(),
+                                    last.elapsed().as_millis(),
+                                    self.session.inner.options.idle_timeout.as_millis()
+                                );
                                 anyhow::bail!("Physical link timed out: peer offline");
                             }
                         }
@@ -507,9 +515,28 @@ impl PhysicalActor {
                                 anyhow::bail!("P2P Physical link timed out");
                             }
                         }
-                        if self.closing.is_none()
-                            && last_heartbeat.elapsed() >= Duration::from_secs(5)
-                        {
+                        let idle_half = self.session.inner.options.idle_timeout / 2;
+                        let primary_overdue = self
+                            .transport
+                            .last_received()
+                            .is_some_and(|t| t.elapsed() >= idle_half);
+                        let hb_interval = if primary_overdue {
+                            Duration::from_secs(2)
+                        } else {
+                            Duration::from_secs(5)
+                        };
+                        if self.closing.is_none() && last_heartbeat.elapsed() >= hb_interval {
+                            if primary_overdue && self.physical_ready {
+                                tracing::debug!(
+                                    target: "session",
+                                    "[session-diag] session={} stage=heartbeat_probe_overdue link={} idle_ms={}",
+                                    self.session.log_id(),
+                                    self.transport.kind(),
+                                    self.transport
+                                        .last_received()
+                                        .map_or(0, |t| t.elapsed().as_millis())
+                                );
+                            }
                             let uptime = self.started.elapsed().as_millis() as u64;
                             if self.physical_ready && self.transport.is_active() {
                                 match PhysicalFrame::heartbeat(uptime, 1)
@@ -791,6 +818,25 @@ impl PhysicalActor {
     }
 
     async fn reap_stale_logicals(&mut self) {
+        // Cancel by full logical ID, even before the media actor has a channel.
+        let abandoned: Vec<_> = self.connections.iter().filter_map(|(&full, c)| {
+            (c.outgoing && !c.closing && !c.channel_ready
+                && c.upgrade == UpgradeState::None
+                && matches!(c.service.as_str(), crate::protocol::service::CAMERA_METADATA
+                    | "com.milink.service:cameraControllerService" | super::PHONE_PREVIEW)
+                && c.reply.as_ref().is_some_and(|r| r.is_closed()))
+                .then_some(full)
+        }).collect();
+        for full in abandoned {
+            if let Some(c) = self.connections.get(&full) {
+                tracing::warn!(target: "session", "[mi-camera] cancelled open service={} authenticated={} media_started={}",
+                    c.service, c.auth.complete(), c.channel.is_some());
+            }
+            self.close_logical_by_full(full, "camera open cancelled");
+        }
+        if let Some(q) = self.waiters.get_mut(crate::protocol::service::CAMERA_METADATA) {
+            q.retain(|w| !w.is_closed());
+        }
         let now = Instant::now();
         let expired_unauth: Vec<u32> = self
             .connections

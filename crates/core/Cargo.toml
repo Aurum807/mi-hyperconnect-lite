@@ -29,6 +29,7 @@ pkcs8.workspace = true
 prost.workspace = true
 rand.workspace = true
 reqwest.workspace = true
+semver = "1"
 serde.workspace = true
 serde_json.workspace = true
 sha1.workspace = true
@@ -45,13 +46,3 @@ zeroize.workspace = true
 
 [build-dependencies]
 cc = "1"
-
-[target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.58", features = [
-    "Devices_Bluetooth",
-    "Devices_Bluetooth_Advertisement",
-    "Devices_Bluetooth_GenericAttributeProfile",
-    "Foundation",
-    "Foundation_Collections",
-    "Storage_Streams",
-] }

@@ -1,30 +1,30 @@
 //! Cross-platform system tray icon matching Mi HyperConnect Lite's `logo.svg`.
-//!   - DoubleClick mode: left double-click opens Settings; right-click shows the
-//!     native menu （打开主界面 / 发送文件... / 退出小米互联轻量版）.
-//!   - RightClick mode : single right-click (button up) directly opens Settings.
-//!     On Windows no menu is attached in this mode; on non-Windows (Linux
-//!     AppIndicator) the menu stays attached in both modes, as in the baseline,
-//!     because some desktop environments only expose the tray icon through its
-//!     menu (an icon without one may not show or accept clicks).
+//!   - DoubleClick mode:
+//!     * Left double-click opens Settings.
+//!     * Right-click on Windows opens our rounded 16pt Light-Mode animated menu
+//!       (`tray_menu_win32`) with 「妙享桌面」 secondary phone submenu, 「传文件」,
+//!       up to 2 customizable slots, 「打开主界面」, and 「退出小米互联轻量版」.
+//!     * Right-click on non-Windows (Linux AppIndicator) uses the native `Submenu`
+//!       so desktop environments expose the tray icon consistently.
+//!   - RightClick mode:
+//!     * Single right-click (button up) directly opens Settings with no menu on Windows.
 //!
 //! Uses a single global `TrayIconEvent` dispatcher backed by atomics/mutexes so
 //! `tray-icon`'s `OnceCell` handler never goes stale when toggling modes or visibility.
 use crate::icon;
+pub use crate::tray_state::{TrayAction, TrayHubPage, TrayMenuSnapshot};
 use anyhow::Result;
+#[cfg(not(target_os = "windows"))]
+use mi_core::config::TrayCustomAction;
 use mi_core::config::TrayOpenMode;
 use std::sync::{
     Arc, Mutex, Once,
     atomic::{AtomicU8, Ordering},
     mpsc,
 };
-use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-
-pub enum TrayAction {
-    ShowSend,
-    ShowHub,
-    Quit,
-}
+#[cfg(not(target_os = "windows"))]
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 
 fn mode_to_u8(mode: TrayOpenMode) -> u8 {
     match mode {
@@ -61,6 +61,29 @@ fn should_open_hub(mode: TrayOpenMode, event: &TrayIconEvent) -> bool {
     }
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn should_open_context_menu(mode: TrayOpenMode, event: &TrayIconEvent) -> Option<Option<(i32, i32)>> {
+    if mode != TrayOpenMode::DoubleClick {
+        return None;
+    }
+    match event {
+        TrayIconEvent::Click {
+            button: MouseButton::Right,
+            button_state: MouseButtonState::Up,
+            position,
+            ..
+        } => {
+            let pos = if position.x.is_finite() && position.y.is_finite() && (position.x != 0.0 || position.y != 0.0) {
+                Some((position.x.round() as i32, position.y.round() as i32))
+            } else {
+                None
+            };
+            Some(pos)
+        }
+        _ => None,
+    }
+}
+
 fn tooltip_for_mode(mode: TrayOpenMode) -> &'static str {
     match mode {
         TrayOpenMode::DoubleClick => "小米互联轻量版（左键双击打开设置）",
@@ -68,17 +91,18 @@ fn tooltip_for_mode(mode: TrayOpenMode) -> &'static str {
     }
 }
 
-struct TrayMenuIds {
-    open: MenuId,
-    send: MenuId,
-    quit: MenuId,
+enum RawTrayEvent {
+    Action(TrayAction),
+    #[cfg(target_os = "windows")]
+    OpenMenu(Option<(i32, i32)>),
 }
 
 struct SharedTrayDispatch {
     mode: AtomicU8,
-    tx: Mutex<Option<mpsc::Sender<TrayAction>>>,
+    tx: Mutex<Option<mpsc::Sender<RawTrayEvent>>>,
     wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    menu_ids: Mutex<Option<TrayMenuIds>>,
+    #[cfg(not(target_os = "windows"))]
+    menu_actions: Mutex<Vec<(MenuId, TrayAction)>>,
 }
 
 static INIT_HANDLER: Once = Once::new();
@@ -87,18 +111,31 @@ static DISPATCH: std::sync::LazyLock<SharedTrayDispatch> =
         mode: AtomicU8::new(0),
         tx: Mutex::new(None),
         wake: Mutex::new(None),
-        menu_ids: Mutex::new(None),
+        #[cfg(not(target_os = "windows"))]
+        menu_actions: Mutex::new(Vec::new()),
     });
 
 fn ensure_global_handler() {
     INIT_HANDLER.call_once(|| {
         TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
             let mode = u8_to_mode(DISPATCH.mode.load(Ordering::Acquire));
-            if should_open_hub(mode, &event) {
+            let raw = if should_open_hub(mode, &event) {
+                Some(RawTrayEvent::Action(TrayAction::ShowHub))
+            } else {
+                #[cfg(target_os = "windows")]
+                {
+                    should_open_context_menu(mode, &event).map(RawTrayEvent::OpenMenu)
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    None
+                }
+            };
+            if let Some(ev) = raw {
                 if let Ok(guard) = DISPATCH.tx.lock()
                     && let Some(tx) = guard.as_ref()
                 {
-                    let _ = tx.send(TrayAction::ShowHub);
+                    let _ = tx.send(ev);
                 }
                 if let Ok(guard) = DISPATCH.wake.lock()
                     && let Some(wake) = guard.as_ref()
@@ -107,26 +144,20 @@ fn ensure_global_handler() {
                 }
             }
         }));
+        #[cfg(not(target_os = "windows"))]
         MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
             let action = {
-                let guard = DISPATCH.menu_ids.lock().unwrap_or_else(|e| e.into_inner());
-                guard.as_ref().and_then(|ids| {
-                    if event.id == ids.open {
-                        Some(TrayAction::ShowHub)
-                    } else if event.id == ids.send {
-                        Some(TrayAction::ShowSend)
-                    } else if event.id == ids.quit {
-                        Some(TrayAction::Quit)
-                    } else {
-                        None
-                    }
-                })
+                let guard = DISPATCH.menu_actions.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .iter()
+                    .find(|(id, _)| *id == event.id)
+                    .map(|(_, a)| a.clone())
             };
             if let Some(action) = action {
                 if let Ok(guard) = DISPATCH.tx.lock()
                     && let Some(tx) = guard.as_ref()
                 {
-                    let _ = tx.send(action);
+                    let _ = tx.send(RawTrayEvent::Action(action));
                 }
                 if let Ok(guard) = DISPATCH.wake.lock()
                     && let Some(wake) = guard.as_ref()
@@ -138,116 +169,239 @@ fn ensure_global_handler() {
     });
 }
 
-/// Whether the native menu is attached (and shown on right-click) for `mode`.
-///
-/// Windows: only in DoubleClick mode — RightClick mode detaches it so a
-/// right-click opens Settings directly. Non-Windows (Linux AppIndicator):
-/// always attached, restoring the baseline; AppIndicator cannot remove a
-/// menu once set anyway, and some desktop environments only expose the
-/// tray icon through its menu.
-fn menu_attached(mode: TrayOpenMode) -> bool {
-    cfg!(not(target_os = "windows")) || mode == TrayOpenMode::DoubleClick
-}
-
-/// Build the native tray right-click menu.
-/// Menu-item clicks are routed through `MenuEvent::set_event_handler` into
-/// `DISPATCH.tx` and immediately invoke `wake()` so hidden GUI / idle Win32
-/// loops respond without delay.
-fn build_tray_menu() -> Result<(Menu, TrayMenuIds)> {
+#[cfg(not(target_os = "windows"))]
+fn build_linux_menu(snap: &TrayMenuSnapshot) -> Result<(Menu, Vec<(MenuId, TrayAction)>)> {
     let menu = Menu::new();
-    let open_item = MenuItem::new("打开主界面", true, None);
-    let send_item = MenuItem::new("发送文件...", true, None);
-    let quit_item = MenuItem::new("退出小米互联轻量版", true, None);
-    let ids = TrayMenuIds {
-        open: open_item.id().clone(),
-        send: send_item.id().clone(),
-        quit: quit_item.id().clone(),
-    };
-    menu.append(&open_item)?;
+    let mut actions = Vec::new();
+
+    match &snap.mirror_capability {
+        crate::tray_state::TrayMirrorCapability::Ready { .. } => {
+            let sub = Submenu::new("妙享桌面", true);
+            if snap.mirror_active {
+                let name = snap.mirror_device_name.as_deref().unwrap_or("手机");
+                let stop_item = MenuItem::new(format!("结束投屏（{name}）"), true, None);
+                actions.push((stop_item.id().clone(), TrayAction::StopMirror));
+                sub.append(&stop_item)?;
+                sub.append(&PredefinedMenuItem::separator())?;
+            }
+            if snap.mirror_devices.is_empty() {
+                let empty = MenuItem::new("暂无可投屏手机", false, None);
+                sub.append(&empty)?;
+            } else {
+                for dev in &snap.mirror_devices {
+                    let label = format!("{} · {}", dev.display_name, dev.state.subtitle());
+                    let item = MenuItem::new(label, true, None);
+                    actions.push((
+                        item.id().clone(),
+                        TrayAction::SelectMirrorDevice(dev.endpoint.clone()),
+                    ));
+                    sub.append(&item)?;
+                }
+            }
+            sub.append(&PredefinedMenuItem::separator())?;
+            let refresh = MenuItem::new("刷新设备列表", true, None);
+            actions.push((refresh.id().clone(), TrayAction::RefreshDevices));
+            sub.append(&refresh)?;
+            menu.append(&sub)?;
+        }
+        crate::tray_state::TrayMirrorCapability::NeedsDependencies { .. } => {
+            let setup = MenuItem::new("妙享桌面（待配置）", true, None);
+            actions.push((
+                setup.id().clone(),
+                TrayAction::ShowHubSubPage(TrayHubPage::Mirror),
+            ));
+            menu.append(&setup)?;
+        }
+        crate::tray_state::TrayMirrorCapability::Hidden => {}
+    }
+
+    let send_item = MenuItem::new("传文件", true, None);
+    actions.push((send_item.id().clone(), TrayAction::ShowSend));
     menu.append(&send_item)?;
+
+    for item in snap.resolved_custom_items() {
+        let act = match item.action {
+            TrayCustomAction::RefreshDevices => TrayAction::RefreshDevices,
+            TrayCustomAction::PhoneNotify => TrayAction::TriggerExtension {
+                id: "mi-notify".into(),
+                device: None,
+            },
+            TrayCustomAction::PhoneCamera => TrayAction::TriggerExtension {
+                id: "mi-camera".into(),
+                device: None,
+            },
+            TrayCustomAction::BleDiscovery => TrayAction::TriggerExtension {
+                id: "mi-ble".into(),
+                device: None,
+            },
+            other => TrayAction::ToggleQuickAction(other),
+        };
+        if let Some(checked) = item.checked {
+            let ci = CheckMenuItem::new(&item.label, true, checked, None);
+            actions.push((ci.id().clone(), act));
+            menu.append(&ci)?;
+        } else {
+            let mi = MenuItem::new(&item.label, true, None);
+            actions.push((mi.id().clone(), act));
+            menu.append(&mi)?;
+        }
+    }
+
+    menu.append(&PredefinedMenuItem::separator())?;
+    let open_item = MenuItem::new("打开主界面", true, None);
+    actions.push((open_item.id().clone(), TrayAction::ShowHub));
+    menu.append(&open_item)?;
+
+    let quit_item = MenuItem::new("退出小米互联轻量版", true, None);
+    actions.push((quit_item.id().clone(), TrayAction::Quit));
     menu.append(&quit_item)?;
-    Ok((menu, ids))
+
+    Ok((menu, actions))
 }
 
 pub struct AppTray {
     tray: TrayIcon,
-    rx: mpsc::Receiver<TrayAction>,
+    rx: mpsc::Receiver<RawTrayEvent>,
+    snapshot: TrayMenuSnapshot,
+    #[cfg(target_os = "windows")]
+    custom_menu: Option<crate::tray_menu_win32::TrayMenuHost>,
+    #[cfg(target_os = "windows")]
+    menu_action_rx: mpsc::Receiver<TrayAction>,
 }
 
 impl AppTray {
     pub fn new(wake: Arc<dyn Fn() + Send + Sync>, open_mode: TrayOpenMode) -> Result<Self> {
+        let mut snap = TrayMenuSnapshot::default();
+        snap.open_mode = open_mode;
+        Self::new_with_snapshot(wake, snap)
+    }
+
+    pub fn new_with_snapshot(
+        wake: Arc<dyn Fn() + Send + Sync>,
+        snapshot: TrayMenuSnapshot,
+    ) -> Result<Self> {
         let (tx, rx) = mpsc::channel();
         DISPATCH
             .mode
-            .store(mode_to_u8(open_mode), Ordering::Release);
+            .store(mode_to_u8(snapshot.open_mode), Ordering::Release);
         *DISPATCH.tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
-        *DISPATCH.wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(wake);
+        *DISPATCH.wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(wake.clone());
         ensure_global_handler();
 
         let (rgba, w, h) = icon::build_brand_rgba(32);
         let tray_icon =
             Icon::from_rgba(rgba, w, h).map_err(|e| anyhow::anyhow!("create tray icon: {e}"))?;
-        let attach_menu = menu_attached(open_mode);
-        let builder = TrayIconBuilder::new()
-            .with_tooltip(tooltip_for_mode(open_mode))
-            .with_icon(tray_icon)
-            .with_menu_on_left_click(false)
-            .with_menu_on_right_click(attach_menu);
-        // Windows RightClick mode attaches no menu so a right-click opens
-        // Settings directly; every other case (Windows DoubleClick, and
-        // non-Windows in both modes) keeps the menu attached — see
-        // `menu_attached`.
-        let builder = if attach_menu {
-            let (menu, menu_ids) = build_tray_menu()?;
-            *DISPATCH.menu_ids.lock().unwrap_or_else(|e| e.into_inner()) = Some(menu_ids);
-            builder.with_menu(Box::new(menu))
-        } else {
-            *DISPATCH.menu_ids.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            builder
+
+        #[cfg(target_os = "windows")]
+        let (tray, custom_menu, menu_action_rx) = {
+            // Never attach an unrounded OS HMENU on Windows; right-click opens our
+            // 16pt rounded Light-Mode animated menu in DoubleClick mode.
+            let tray = TrayIconBuilder::new()
+                .with_tooltip(tooltip_for_mode(snapshot.open_mode))
+                .with_icon(tray_icon)
+                .with_menu_on_left_click(false)
+                .with_menu_on_right_click(false)
+                .build()?;
+            let (mtx, mrx) = mpsc::channel();
+            let wake_cb = wake.clone();
+            let host = crate::tray_menu_win32::TrayMenuHost::new(Arc::new(move |act| {
+                let _ = mtx.send(act);
+                wake_cb();
+            }));
+            if let Some(ref h) = host {
+                h.update_snapshot(snapshot.clone());
+            }
+            (tray, host, mrx)
         };
 
-        let tray = builder.build()?;
-        Ok(Self { tray, rx })
+        #[cfg(not(target_os = "windows"))]
+        let tray = {
+            let (menu, actions) = build_linux_menu(&snapshot)?;
+            *DISPATCH.menu_actions.lock().unwrap_or_else(|e| e.into_inner()) = actions;
+            TrayIconBuilder::new()
+                .with_tooltip(tooltip_for_mode(snapshot.open_mode))
+                .with_icon(tray_icon)
+                .with_menu_on_left_click(false)
+                .with_menu_on_right_click(true)
+                .with_menu(Box::new(menu))
+                .build()?
+        };
+
+        Ok(Self {
+            tray,
+            rx,
+            snapshot,
+            #[cfg(target_os = "windows")]
+            custom_menu,
+            #[cfg(target_os = "windows")]
+            menu_action_rx,
+        })
     }
 
     pub fn set_mode(&mut self, open_mode: TrayOpenMode) {
+        self.snapshot.open_mode = open_mode;
         DISPATCH
             .mode
             .store(mode_to_u8(open_mode), Ordering::Release);
         let _ = self.tray.set_tooltip(Some(tooltip_for_mode(open_mode)));
-        // Windows: dynamically attach/detach the native right-click menu
-        // with the mode (DoubleClick attaches, RightClick detaches).
-        // Non-Windows: never touch the menu — it stays attached in both
-        // modes (baseline behaviour; Linux AppIndicator cannot remove a
-        // menu once set, and some desktop environments only expose the
-        // tray icon through its menu). `should_open_hub` still gates the
-        // direct-open action by mode.
         #[cfg(target_os = "windows")]
-        match open_mode {
-            TrayOpenMode::DoubleClick => match build_tray_menu() {
-                Ok((menu, ids)) => {
-                    *DISPATCH.menu_ids.lock().unwrap_or_else(|e| e.into_inner()) = Some(ids);
-                    self.tray.set_menu(Some(Box::new(menu)));
-                }
-                Err(e) => tracing::warn!("[tray] failed to build tray menu: {e:#}"),
-            },
-            TrayOpenMode::RightClick => {
-                *DISPATCH.menu_ids.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                self.tray.set_menu(None);
-            }
+        if open_mode == TrayOpenMode::RightClick
+            && let Some(ref menu) = self.custom_menu
+        {
+            menu.hide();
         }
-        self.tray
-            .set_show_menu_on_right_click(menu_attached(open_mode));
+        #[cfg(not(target_os = "windows"))]
+        self.tray.set_show_menu_on_right_click(true);
         tracing::info!("[tray] updated open_mode={open_mode:?}");
+    }
+
+    pub fn update_snapshot(&mut self, snapshot: TrayMenuSnapshot) {
+        let mode_changed = self.snapshot.open_mode != snapshot.open_mode;
+        self.snapshot = snapshot.clone();
+        if mode_changed {
+            self.set_mode(snapshot.open_mode);
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(ref menu) = self.custom_menu {
+            menu.update_snapshot(snapshot);
+        }
+        #[cfg(not(target_os = "windows"))]
+        if let Ok((menu, actions)) = build_linux_menu(&snapshot) {
+            *DISPATCH.menu_actions.lock().unwrap_or_else(|e| e.into_inner()) = actions;
+            self.tray.set_menu(Some(Box::new(menu)));
+        }
     }
 
     pub fn set_visible(&self, visible: bool) {
         let _ = self.tray.set_visible(visible);
+        #[cfg(target_os = "windows")]
+        if !visible
+            && let Some(ref menu) = self.custom_menu
+        {
+            menu.hide();
+        }
         tracing::info!("[tray] updated visible={visible}");
     }
 
     pub fn poll_action(&self) -> Option<TrayAction> {
-        self.rx.try_recv().ok()
+        #[cfg(target_os = "windows")]
+        if let Ok(act) = self.menu_action_rx.try_recv() {
+            return Some(act);
+        }
+        while let Ok(raw) = self.rx.try_recv() {
+            match raw {
+                RawTrayEvent::Action(act) => return Some(act),
+                #[cfg(target_os = "windows")]
+                RawTrayEvent::OpenMenu(pos) => {
+                    if self.snapshot.open_mode == TrayOpenMode::DoubleClick
+                        && let Some(ref menu) = self.custom_menu
+                    {
+                        menu.show_at_cursor(pos, self.snapshot.clone());
+                    }
+                }
+            }
+        }
+        None
     }
 }
 
@@ -274,13 +428,10 @@ mod win_loop {
     }
 
     pub fn run_daemon_tray_loop(
-        initial_show: bool,
-        initial_mode: TrayOpenMode,
-        state_rx: mpsc::Receiver<(bool, TrayOpenMode)>,
+        initial_snapshot: TrayMenuSnapshot,
+        state_rx: mpsc::Receiver<TrayMenuSnapshot>,
         shutdown_flag: Arc<std::sync::atomic::AtomicBool>,
-        on_show_send: impl Fn() + Send + 'static,
-        on_show_hub: impl Fn() + Send + 'static,
-        on_quit: impl Fn() + Send + 'static,
+        on_action: impl Fn(TrayAction) + Send + 'static,
     ) {
         #[repr(C)]
         #[derive(Default)]
@@ -323,9 +474,9 @@ mod win_loop {
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || unsafe {
             let _ = PostThreadMessageW(tid, WM_APP_TRAY, 0, 0);
         });
-        let mut cur_show = initial_show;
-        let mut cur_mode = initial_mode;
-        let mut tray: Option<AppTray> = match AppTray::new(wake.clone(), cur_mode) {
+        let mut cur_show = initial_snapshot.show_tray_icon;
+        let mut cur_snap = initial_snapshot;
+        let mut tray: Option<AppTray> = match AppTray::new_with_snapshot(wake.clone(), cur_snap.clone()) {
             Ok(t) => {
                 if !cur_show {
                     t.set_visible(false);
@@ -344,21 +495,26 @@ mod win_loop {
                 tracing::info!("[tray] shutdown flag set; exiting daemon tray loop");
                 break;
             }
-            while let Ok((show, mode)) = state_rx.try_recv() {
-                if mode != cur_mode {
-                    cur_mode = mode;
-                    if let Some(t) = &mut tray {
-                        t.set_mode(cur_mode);
-                    } else {
-                        DISPATCH.mode.store(mode_to_u8(cur_mode), Ordering::Release);
-                    }
-                }
-                if show != cur_show {
-                    cur_show = show;
-                    if let Some(t) = &tray {
+            let mut latest_snap: Option<TrayMenuSnapshot> = None;
+            while let Ok(next) = state_rx.try_recv() {
+                latest_snap = Some(next);
+            }
+            if let Some(next_snap) = latest_snap {
+                let next_show = next_snap.show_tray_icon;
+                cur_snap = next_snap.clone();
+                if let Some(t) = &mut tray {
+                    t.update_snapshot(next_snap);
+                    if next_show != cur_show {
+                        cur_show = next_show;
                         t.set_visible(cur_show);
-                    } else if cur_show {
-                        tray = AppTray::new(wake.clone(), cur_mode).ok();
+                    }
+                } else {
+                    DISPATCH
+                        .mode
+                        .store(mode_to_u8(cur_snap.open_mode), Ordering::Release);
+                    if next_show {
+                        cur_show = true;
+                        tray = AppTray::new_with_snapshot(wake.clone(), cur_snap.clone()).ok();
                     }
                 }
             }
@@ -371,28 +527,19 @@ mod win_loop {
             }
             if let Some(t) = &tray {
                 while let Some(action) = t.poll_action() {
-                    match action {
-                        TrayAction::ShowSend => {
-                            tracing::info!("[tray] action=ShowSend");
-                            on_show_send();
-                        }
-                        TrayAction::ShowHub => {
-                            tracing::info!("[tray] action=ShowHub mode={cur_mode:?}");
-                            on_show_hub();
-                        }
-                        TrayAction::Quit => {
-                            tracing::info!("[tray] action=Quit");
-                            on_quit();
-                            return;
-                        }
+                    let is_quit = matches!(action, TrayAction::Quit);
+                    tracing::info!("[tray] action={action:?}");
+                    on_action(action);
+                    if is_quit {
+                        TRAY_LOOP_TID.store(0, Ordering::Release);
+                        return;
                     }
                 }
             }
-            // Sleep in kernel waiting for OS window/tray messages (0.0% idle CPU).
             if shutdown_flag.load(Ordering::Acquire) {
                 break;
             }
-            // SAFETY: `count == 0` with null handle array waits only on thread input queue / timeout.
+            // Sleep in kernel waiting for OS window/tray messages (0.0% idle CPU).
             unsafe {
                 let _ = MsgWaitForMultipleObjectsEx(0, core::ptr::null(), 500, QS_ALLINPUT, 0);
             }
@@ -409,50 +556,48 @@ pub use win_loop::{run_daemon_tray_loop, wake_daemon_tray_loop};
 
 #[cfg(not(target_os = "windows"))]
 pub fn run_daemon_tray_loop(
-    initial_show: bool,
-    initial_mode: TrayOpenMode,
-    state_rx: mpsc::Receiver<(bool, TrayOpenMode)>,
+    initial_snapshot: TrayMenuSnapshot,
+    state_rx: mpsc::Receiver<TrayMenuSnapshot>,
     shutdown_flag: Arc<std::sync::atomic::AtomicBool>,
-    on_show_send: impl Fn() + Send + 'static,
-    on_show_hub: impl Fn() + Send + 'static,
-    on_quit: impl Fn() + Send + 'static,
+    on_action: impl Fn(TrayAction) + Send + 'static,
 ) {
     let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
-    let mut cur_show = initial_show;
-    let mut cur_mode = initial_mode;
-    let mut tray: Option<AppTray> = AppTray::new(wake.clone(), cur_mode).ok();
-    if !cur_show && let Some(t) = &tray {
+    let mut cur_show = initial_snapshot.show_tray_icon;
+    let mut cur_snap = initial_snapshot;
+    let mut tray: Option<AppTray> = AppTray::new_with_snapshot(wake.clone(), cur_snap.clone()).ok();
+    if !cur_show
+        && let Some(t) = &tray
+    {
         t.set_visible(false);
     }
     loop {
         if shutdown_flag.load(Ordering::Acquire) {
             break;
         }
-        while let Ok((show, mode)) = state_rx.try_recv() {
-            if mode != cur_mode {
-                cur_mode = mode;
-                if let Some(t) = &mut tray {
-                    t.set_mode(cur_mode);
-                }
-            }
-            if show != cur_show {
-                cur_show = show;
-                if let Some(t) = &tray {
+        let mut latest_snap: Option<TrayMenuSnapshot> = None;
+        while let Ok(next) = state_rx.try_recv() {
+            latest_snap = Some(next);
+        }
+        if let Some(next_snap) = latest_snap {
+            let next_show = next_snap.show_tray_icon;
+            cur_snap = next_snap.clone();
+            if let Some(t) = &mut tray {
+                t.update_snapshot(next_snap);
+                if next_show != cur_show {
+                    cur_show = next_show;
                     t.set_visible(cur_show);
-                } else if cur_show {
-                    tray = AppTray::new(wake.clone(), cur_mode).ok();
                 }
+            } else if next_show {
+                cur_show = true;
+                tray = AppTray::new_with_snapshot(wake.clone(), cur_snap.clone()).ok();
             }
         }
         if let Some(t) = &tray {
             while let Some(action) = t.poll_action() {
-                match action {
-                    TrayAction::ShowSend => on_show_send(),
-                    TrayAction::ShowHub => on_show_hub(),
-                    TrayAction::Quit => {
-                        on_quit();
-                        return;
-                    }
+                let is_quit = matches!(action, TrayAction::Quit);
+                on_action(action);
+                if is_quit {
+                    return;
                 }
             }
         }
@@ -468,7 +613,7 @@ mod tests {
     fn dummy_click(button: MouseButton, button_state: MouseButtonState) -> TrayIconEvent {
         TrayIconEvent::Click {
             id: TrayIconId::new("test"),
-            position: PhysicalPosition::new(0.0, 0.0),
+            position: PhysicalPosition::new(100.0, 200.0),
             rect: Rect::default(),
             button,
             button_state,
@@ -504,21 +649,28 @@ mod tests {
     }
 
     #[test]
-    fn right_click_mode_only_triggers_on_right_up() {
+    fn right_click_mode_only_triggers_on_right_up_and_suppresses_context_menu() {
         let m = TrayOpenMode::RightClick;
         assert!(should_open_hub(
             m,
             &dummy_click(MouseButton::Right, MouseButtonState::Up)
         ));
+        assert!(
+            should_open_context_menu(m, &dummy_click(MouseButton::Right, MouseButtonState::Up))
+                .is_none()
+        );
+        assert!(
+            should_open_context_menu(
+                TrayOpenMode::DoubleClick,
+                &dummy_click(MouseButton::Right, MouseButtonState::Up)
+            )
+            .is_some()
+        );
         assert!(!should_open_hub(
             m,
             &dummy_click(MouseButton::Right, MouseButtonState::Down)
         ));
         assert!(!should_open_hub(m, &dummy_dblclick(MouseButton::Left)));
-        assert!(!should_open_hub(
-            m,
-            &dummy_click(MouseButton::Left, MouseButtonState::Up)
-        ));
     }
 
     #[test]

@@ -4,6 +4,7 @@
 )]
 
 mod autostart;
+mod blur_glow;
 mod daemon;
 mod diagnostics;
 mod firewall;
@@ -13,6 +14,8 @@ mod popup_win32;
 mod shell_menu;
 mod single_instance;
 mod tray;
+mod tray_menu_win32;
+mod tray_state;
 mod ui;
 mod win32_window;
 
@@ -26,7 +29,7 @@ use ui::{MiApp, Screen, SendUiMode};
 #[derive(Parser, Debug)]
 #[command(
     name = "mi-hyperconnect",
-    version,
+    version = mi_core::APP_VERSION,
     about = "Mi HyperConnect Lite (Rust Edition)"
 )]
 struct Cli {
@@ -38,6 +41,14 @@ struct Cli {
     #[arg(long)]
     settings: bool,
 
+    /// Optional initial settings subpage (`mirror`, `modules`, `tray_menu`, `local`).
+    #[arg(long)]
+    subpage: Option<String>,
+
+    /// Override application data directory for this launch (highest storage-mode priority).
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+
     /// Open the Light-Mode Send Files window, optionally preloaded with files/folders.
     #[arg(long, num_args = 0..)]
     send_ui: Option<Vec<PathBuf>>,
@@ -46,10 +57,6 @@ struct Cli {
     #[arg(long)]
     status: bool,
 
-    /// Scan nearby Xiaomi Lyra BLE devices for SECS seconds (non-LAN discovery test).
-    #[arg(long)]
-    ble_scan: Option<u64>,
-
     /// Send one or more files directly to the first discovered Xiaomi device (headless CLI).
     #[arg(long, num_args = 1..)]
     send: Vec<PathBuf>,
@@ -57,6 +64,9 @@ struct Cli {
     /// Open the standalone Light-Mode Update window (spawned when a newer release is found).
     #[arg(long)]
     update_ui: bool,
+
+    #[arg(long, hide = true)]
+    whats_new: bool,
 
     /// Internal path to a transient release payload JSON inside the app data directory.
     #[arg(long)]
@@ -82,6 +92,11 @@ struct Cli {
 fn main() -> Result<()> {
     win32_window::enable_dpi_awareness();
     let cli = Cli::parse();
+    let update_candidate = std::env::current_exe().ok().filter(|exe| {
+        let mut backup = exe.as_os_str().to_owned();
+        backup.push(".bak");
+        std::path::Path::new(&backup).is_file()
+    });
     if cli.configure_firewall {
         match firewall::apply_firewall_rules_elevated() {
             Ok(()) => std::process::exit(0),
@@ -95,14 +110,13 @@ fn main() -> Result<()> {
         }
     }
     // Attach parent console ONLY for CLI commands in Windows Release builds (fixes AUDIT 3.3).
-    let is_cli =
-        cli.status || cli.ble_scan.is_some() || !cli.send.is_empty() || cli.version_verbose;
+    let is_cli = cli.status || !cli.send.is_empty() || cli.version_verbose;
     if is_cli {
         win32_window::attach_parent_console();
     }
     if cli.version_verbose {
         let sha = option_env!("MI_HC_BUILD_SHA").unwrap_or("unknown");
-        println!("mi-hyperconnect {} ({sha})", env!("CARGO_PKG_VERSION"));
+        println!("mi-hyperconnect {} ({sha})", mi_core::APP_VERSION);
         return Ok(());
     }
     // Use distinct log files per GUI window mode so concurrent Settings,
@@ -119,9 +133,29 @@ fn main() -> Result<()> {
         "ui"
     };
     let config = if cli.preview_step.is_none() {
-        paths::ensure_trusted_app_dirs()?;
-        mi_core::common::logging::init_logging_for(log_role, "info");
-        AppConfig::load()
+        let storage = paths::init_storage(cli.data_dir.clone());
+        let storage_unavailable = paths::is_storage_unavailable();
+        if !storage_unavailable {
+            paths::ensure_trusted_app_dirs()?;
+            mi_core::common::logging::init_logging_for(log_role, "info");
+            AppConfig::load()
+        } else {
+            // Do NOT touch default AppData or create empty account data when a
+            // configured portable/custom target is unavailable or unplugged.
+            mi_core::common::logging::init_logging_for(log_role, "info");
+            if let mi_core::StorageHealth::TargetUnavailable {
+                ref configured_root,
+                ref reason,
+                ..
+            } = storage.health
+            {
+                tracing::error!(
+                    "[storage] target unavailable: {} ({reason}); recovery mode active",
+                    configured_root.display()
+                );
+            }
+            AppConfig::default()
+        }
     } else {
         mi_core::common::logging::init_logging_for(log_role, "info");
         AppConfig {
@@ -134,76 +168,6 @@ fn main() -> Result<()> {
             ..AppConfig::default()
         }
     };
-
-    if let Some(secs) = cli.ble_scan {
-        let rt = tokio::runtime::Runtime::new()?;
-        rt.block_on(async move {
-            let store = AccountStore::default_store();
-            let uid = store
-                .active_record()
-                .ok()
-                .flatten()
-                .map(|a| a.user_id)
-                .unwrap_or_default();
-            let dur = Duration::from_secs(secs.clamp(2, 60));
-            println!(
-                "Scanning nearby Xiaomi Lyra BLE devices for {}s (account filter={})...",
-                dur.as_secs(),
-                if uid.is_empty() { "none" } else { "active" }
-            );
-            let (watcher, mut rx) = mi_core::ble::BleWatcher::start(&uid)?;
-            let mut seen = std::collections::BTreeMap::<String, mi_core::ble::BleDevice>::new();
-            let deadline = tokio::time::Instant::now() + dur;
-            let mut diag_tick = tokio::time::interval(Duration::from_secs(2));
-            diag_tick.tick().await;
-            let mut cycled = false;
-            loop {
-                tokio::select! {
-                    _ = tokio::time::sleep_until(deadline) => break,
-                    _ = diag_tick.tick() => {
-                        let st = watcher.stats();
-                        println!(
-                            "  [tick] status={:?} ext={} stopped={} raw_ads={} lyra_ads={} restarts={}",
-                            st.status_code, st.allow_extended, st.stopped, st.raw_ads, st.lyra_ads, st.restarts
-                        );
-                        if !cycled && st.raw_ads == 0 {
-                            cycled = true;
-                            println!("  [tick] raw_ads=0, cycling watcher with ext toggle...");
-                            if let Err(err) = watcher.restart(true) {
-                                println!("  [tick] restart error: {err:#}");
-                            }
-                        }
-                    }
-                    ev = rx.recv() => match ev {
-                        Some(mi_core::ble::BleEvent::Upsert(dev)) => {
-                            let is_new = !seen.contains_key(&dev.address);
-                            if is_new {
-                                println!(
-                                    "  + {} ({}) uuid=0x{:04X} type={} rssi={:?} same_account={:?}",
-                                    dev.name,
-                                    dev.address,
-                                    dev.service_uuid,
-                                    dev.advertisement.device_type,
-                                    dev.rssi,
-                                    dev.advertisement.same_account
-                                );
-                            }
-                            seen.insert(dev.address.clone(), dev);
-                        }
-                        Some(mi_core::ble::BleEvent::Removed { .. }) => {}
-                        None => break,
-                    }
-                }
-            }
-            let st = watcher.stats();
-            println!(
-                "BLE summary: status={:?} ext={} raw_ads={} lyra_ads={} restarts={} found={}",
-                st.status_code, st.allow_extended, st.raw_ads, st.lyra_ads, st.restarts, seen.len()
-            );
-            Ok::<(), anyhow::Error>(())
-        })?;
-        return Ok(());
-    }
 
     if cli.status {
         let rt = tokio::runtime::Runtime::new()?;
@@ -292,12 +256,16 @@ fn main() -> Result<()> {
             config,
             Screen::SendFiles,
             None,
+            None,
             files,
             send_mode,
             _send_guard,
         );
     }
 
+    if cli.whats_new {
+        return open_update_gui(config, ui::local_release_info(mi_core::APP_VERSION), false, true);
+    }
     if cli.update_ui {
         let Some(_update_guard) = single_instance::acquire_update() else {
             let _ = win32_window::focus_existing_window_by_title("发现新版本 · 小米互联轻量版");
@@ -310,7 +278,7 @@ fn main() -> Result<()> {
             .or_else(|| {
                 let rt = tokio::runtime::Runtime::new().ok()?;
                 match rt.block_on(mi_core::updater::check_for_updates(
-                    env!("CARGO_PKG_VERSION"),
+                    mi_core::APP_VERSION,
                     config.update_source,
                 )) {
                     Ok(mi_core::updater::CheckOutcome::UpdateAvailable(found)) => Some(found),
@@ -321,24 +289,49 @@ fn main() -> Result<()> {
             tracing::info!("no update payload or newer release available; exiting --update-ui");
             return Ok(());
         };
-        return open_update_gui(config, info, false);
+        return open_update_gui(config, info, false, false);
     }
 
-    if cli.preview_step == Some(7) {
-        return open_update_gui(config, ui::demo_release_info(), true);
+    if let Some(step @ (7 | 8)) = cli.preview_step {
+        let mut info = ui::local_release_info("2.7.0");
+        if step == 7 {
+            info.asset = Some(mi_core::updater::ReleaseAsset {
+                name: mi_core::updater::expected_asset_name().into(),
+                url: String::new(),
+                size: std::env::current_exe()?.metadata()?.len(),
+            });
+        }
+        return open_update_gui(config, info, true, step == 8);
     }
 
     // Normal launch / --settings: single settings window instance.
     if cli.preview_step.is_none() {
         // If an older version's daemon/tray is still running, shut it down and clean up its exe
         // before acquiring the settings lock so the newly launched binary fully takes over.
-        let _ = ipc::takeover_older_daemon_if_needed();
-        let Some(_settings_guard) = single_instance::acquire_settings() else {
+        let took_over = ipc::takeover_older_daemon_if_needed();
+        // The old window releases its lock asynchronously after daemon disconnect.
+        let mut settings_lock = single_instance::acquire_settings();
+        if took_over {
+            for _ in 0..40 {
+                if settings_lock.is_some() { break; }
+                std::thread::sleep(std::time::Duration::from_millis(75));
+                settings_lock = single_instance::acquire_settings();
+            }
+        }
+        let Some(_settings_guard) = settings_lock else {
             let _ = win32_window::focus_existing_window_by_title("小米互联轻量版");
             let _ = ipc::ping_existing_show();
             return Ok(());
         };
-        let initial_screen = if cli.settings || config.setup_completed {
+        if let Some(exe) = update_candidate {
+            show_notes_after_update(exe);
+        }
+        let initial_subpage = if paths::is_storage_unavailable() {
+            Some("local")
+        } else {
+            cli.subpage.as_deref()
+        };
+        let initial_screen = if cli.settings || config.setup_completed || initial_subpage.is_some() {
             Screen::Settings
         } else {
             Screen::Login
@@ -346,6 +339,7 @@ fn main() -> Result<()> {
         open_gui(
             config,
             initial_screen,
+            initial_subpage,
             None,
             Vec::new(),
             SendUiMode::InApp,
@@ -373,6 +367,7 @@ fn main() -> Result<()> {
         open_gui(
             config,
             initial_screen,
+            None,
             cli.preview_step,
             demo_files,
             mode,
@@ -384,11 +379,13 @@ fn main() -> Result<()> {
 fn open_gui(
     config: AppConfig,
     initial_screen: Screen,
+    initial_subpage: Option<&str>,
     preview_step: Option<u8>,
     initial_send_files: Vec<PathBuf>,
     send_mode: SendUiMode,
     _guard: impl Send + 'static,
 ) -> Result<()> {
+    let initial_subpage_owned = initial_subpage.map(str::to_owned);
     let title = if initial_screen == Screen::SendFiles {
         "发送文件 · 小米互联轻量版"
     } else {
@@ -445,6 +442,7 @@ fn open_gui(
                 cc,
                 config,
                 initial_screen,
+                initial_subpage_owned.as_deref(),
                 preview_step,
                 initial_send_files,
                 send_mode,
@@ -455,12 +453,54 @@ fn open_gui(
     Ok(())
 }
 
+// Also recognize updates initiated by the 2.6 updater, which passes no flags.
+fn update_confirmed(log: &str, pid: u32) -> bool {
+    log.rsplit_once("Replaced ").is_some_and(|(_, attempt)| {
+        attempt.rsplit_once("Started new version (PID ").is_some_and(|(_, start)| {
+            start.starts_with(&format!("{pid}); verifying it stays up."))
+                && start.contains("New version is running; syncing companion scripts and cleaning up.")
+        })
+    })
+}
+
+fn show_notes_after_update(exe: std::path::PathBuf) {
+    let Ok(dir) = paths::try_logs_dir() else { return };
+    std::thread::spawn(move || {
+        use std::io::{Read, Seek, SeekFrom};
+        let path = dir.join("updater-apply.log");
+        for _ in 0..40 {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            let Ok(mut file) = std::fs::File::open(&path) else { continue };
+            let Ok(len) = file.metadata().map(|m| m.len()) else { continue };
+            let mut tail = Vec::new();
+            if file.seek(SeekFrom::Start(len.saturating_sub(16384))).is_ok()
+                && file.take(16384).read_to_end(&mut tail).is_ok()
+                && update_confirmed(&String::from_utf8_lossy(&tail), std::process::id())
+            {
+                let _ = std::process::Command::new(exe).arg("--whats-new").spawn();
+                break;
+            }
+        }
+    });
+}
+
+#[test]
+fn update_notes_require_success_for_current_launch() {
+    let start = "Replaced app with the new version.\nStarted new version (PID 123); verifying it stays up.";
+    let ok = format!("{start}\nNew version is running; syncing companion scripts and cleaning up.");
+    assert!(update_confirmed(&ok, 123));
+    assert!(!update_confirmed(&ok, 12));
+    assert!(!update_confirmed(start, 123));
+    assert!(!update_confirmed(&format!("{ok}\n{start}\nRollback"), 123));
+}
+
 fn open_update_gui(
     config: AppConfig,
     info: mi_core::updater::ReleaseInfo,
     preview_mode: bool,
+    installed: bool,
 ) -> Result<()> {
-    let title = "发现新版本 · 小米互联轻量版";
+    let title = if installed { "更新日志 · 小米互联轻量版" } else { "发现新版本 · 小米互联轻量版" };
     let (rgba, iw, ih) = icon::build_brand_rgba(64);
     let native_titlebar = ui::should_use_native_titlebar(&config);
     let [win_w, win_h] =
@@ -475,6 +515,9 @@ fn open_update_gui(
             height: ih,
         })
         .with_title(title);
+    if preview_mode {
+        viewport = viewport.with_position(egui::pos2(if installed { 560.0 } else { 80.0 }, 80.0));
+    }
     if !native_titlebar {
         viewport = viewport.with_transparent(true);
     }
@@ -491,6 +534,7 @@ fn open_update_gui(
                 config,
                 info,
                 preview_mode,
+                installed,
             )))
         }),
     )
@@ -510,11 +554,14 @@ fn run_daemon_host(config: AppConfig) {
     // `reconcile_autostart` already runs inside `spawn_daemon_with_sink`.
     shell_menu::ensure_registered(config.show_shell_menu);
 
-    let initial_show_tray = config.show_tray_icon;
-    let initial_tray_mode = config.tray_open_mode;
     let popup_tx = popup_win32::spawn_popup_thread();
+    let tracker = Arc::new(std::sync::Mutex::new(tray_state::TrayStateTracker::from_config(&config)));
+    let initial_tray_snap = tracker
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .build_snapshot();
     let (tray_state_tx, tray_state_rx) =
-        std::sync::mpsc::channel::<(bool, mi_core::config::TrayOpenMode)>();
+        std::sync::mpsc::channel::<tray_state::TrayMenuSnapshot>();
     let (ipc_bcast_tx, _) = tokio::sync::broadcast::channel::<DaemonEvent>(128);
     let snapshot = Arc::new(std::sync::Mutex::new(ipc::DaemonSnapshot::default()));
     let shutdown_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -524,6 +571,7 @@ fn run_daemon_host(config: AppConfig) {
     let popup_ev = popup_tx.clone();
     let popup_confirm = popup_tx.clone();
     let tray_state_ev = tray_state_tx.clone();
+    let tracker_ev = tracker.clone();
 
     let confirm_fn = popup_win32::make_confirm_offer_fn(popup_confirm);
 
@@ -537,6 +585,63 @@ fn run_daemon_host(config: AppConfig) {
                 g.apply(ev);
             }
             let _ = bcast_ev.send(ev.clone());
+            let mut push_tray = false;
+            {
+                let mut tr = tracker_ev.lock().unwrap_or_else(|e| e.into_inner());
+                match ev {
+                    DaemonEvent::DevicesUpdated(list) => {
+                        tr.set_devices(list.clone());
+                        push_tray = true;
+                    }
+                    DaemonEvent::ConnectedPeersUpdated(peers) => {
+                        tr.set_connected_peers(peers.clone());
+                        push_tray = true;
+                    }
+                    DaemonEvent::ConnectingPeersUpdated(peers) => {
+                        tr.set_connecting_peers(peers.clone());
+                        push_tray = true;
+                    }
+                    DaemonEvent::MirrorStateChanged {
+                        active,
+                        device_name,
+                        peer_key,
+                        device_instance,
+                        connecting,
+                    } => {
+                        let stable_mirror_key = device_instance
+                            .as_ref()
+                            .filter(|s| !s.trim().is_empty())
+                            .cloned()
+                            .or_else(|| peer_key.map(|(ip, port)| format!("{ip}:{port}")));
+                        tr.set_mirror_state(
+                            *active,
+                            *connecting,
+                            stable_mirror_key,
+                            device_name.clone(),
+                        );
+                        push_tray = true;
+                    }
+                    DaemonEvent::PhoneExtensionStateChanged {
+                        id,
+                        active,
+                        device_name,
+                    } => {
+                        tr.set_extension_state(id.clone(), *active, device_name.clone());
+                        push_tray = true;
+                    }
+                    DaemonEvent::ConfigUpdated(cfg) => {
+                        tr.apply_config(cfg);
+                        push_tray = true;
+                    }
+                    _ => {}
+                }
+                if push_tray {
+                    let _ = tray_state_ev.send(tr.build_snapshot());
+                }
+            }
+            if push_tray {
+                tray::wake_daemon_tray_loop();
+            }
             match ev {
                 DaemonEvent::TransferUpdated(snap) => {
                     if snap.as_ref().is_none_or(|s| s.show_popup) {
@@ -567,13 +672,15 @@ fn run_daemon_host(config: AppConfig) {
         Some(confirm_fn),
     );
 
-    // Intercept UpdateConfig (for live tray updates) and Shutdown (to exit tray + IPC cleanly).
+    // Intercept UpdateConfig / ReloadModules (for live tray updates) and Shutdown.
     let (proxy_cmd_tx, mut proxy_cmd_rx) = tokio::sync::mpsc::channel::<DaemonCommand>(64);
     let inner_tx = handle.tx.clone();
     let ipc_server_tx = proxy_cmd_tx.clone();
     let ipc_bcast_srv = ipc_bcast_tx.clone();
     let snap_srv = snapshot.clone();
     let shutdown_flag_ipc = shutdown_flag.clone();
+    let tracker_cmd = tracker.clone();
+    let tray_state_cmd = tray_state_tx.clone();
 
     let ipc_host = std::thread::Builder::new()
         .name("daemon-ipc-host".into())
@@ -587,9 +694,29 @@ fn run_daemon_host(config: AppConfig) {
                 let fwd = tokio::spawn(async move {
                     while let Some(cmd) = proxy_cmd_rx.recv().await {
                         let is_shutdown = matches!(cmd, DaemonCommand::Shutdown);
-                        if let DaemonCommand::UpdateConfig(ref c) = cmd {
-                            let _ = tray_state_ev.send((c.show_tray_icon, c.tray_open_mode));
-                            tray::wake_daemon_tray_loop();
+                        match cmd {
+                            DaemonCommand::UpdateConfig(ref c) => {
+                                let snap = {
+                                    let mut tr =
+                                        tracker_cmd.lock().unwrap_or_else(|e| e.into_inner());
+                                    tr.apply_config(c);
+                                    tr.refresh_modules();
+                                    tr.build_snapshot()
+                                };
+                                let _ = tray_state_cmd.send(snap);
+                                tray::wake_daemon_tray_loop();
+                            }
+                            DaemonCommand::ReloadModules => {
+                                let snap = {
+                                    let mut tr =
+                                        tracker_cmd.lock().unwrap_or_else(|e| e.into_inner());
+                                    tr.refresh_modules();
+                                    tr.build_snapshot()
+                                };
+                                let _ = tray_state_cmd.send(snap);
+                                tray::wake_daemon_tray_loop();
+                            }
+                            _ => {}
                         }
                         let _ = inner_tx.send(cmd).await;
                         if is_shutdown {
@@ -606,8 +733,8 @@ fn run_daemon_host(config: AppConfig) {
                         ipc_bcast_srv,
                         snap_srv,
                         ipc_stop_rx,
-                        || {
-                            ipc::spawn_settings_window();
+                        |sub| {
+                            ipc::spawn_settings_window_subpage(sub);
                         },
                         |files| {
                             ipc::focus_or_spawn_send_window(files);
@@ -628,21 +755,48 @@ fn run_daemon_host(config: AppConfig) {
 
     let _ = proxy_cmd_tx.blocking_send(DaemonCommand::StartService);
 
-    let shutdown_tx = proxy_cmd_tx.clone();
+    let action_tx = proxy_cmd_tx.clone();
     let shutdown_flag_tray = shutdown_flag.clone();
     tray::run_daemon_tray_loop(
-        initial_show_tray,
-        initial_tray_mode,
+        initial_tray_snap,
         tray_state_rx,
         shutdown_flag_tray,
-        || {
-            ipc::focus_or_spawn_send_window(&[]);
-        },
-        || {
-            ipc::spawn_settings_window();
-        },
-        move || {
-            let _ = shutdown_tx.blocking_send(DaemonCommand::Shutdown);
+        move |action: tray::TrayAction| match action {
+            tray::TrayAction::ShowSend => ipc::focus_or_spawn_send_window(&[]),
+            tray::TrayAction::ShowHub => ipc::spawn_settings_window(),
+            tray::TrayAction::ShowHubSubPage(page) => {
+                let sub = match page {
+                    tray::TrayHubPage::Mirror => Some("mirror"),
+                    tray::TrayHubPage::Modules => Some("modules"),
+                    tray::TrayHubPage::TrayMenu => Some("tray_menu"),
+                };
+                ipc::spawn_settings_window_subpage(sub);
+            }
+            tray::TrayAction::SelectMirrorDevice(ep) => {
+                let _ = action_tx.try_send(DaemonCommand::StartMirror(ep));
+            }
+            tray::TrayAction::StopMirror => {
+                let _ = action_tx.try_send(DaemonCommand::StopMirror);
+            }
+            tray::TrayAction::RefreshDevices => {
+                let _ = action_tx.try_send(DaemonCommand::RefreshDevices);
+            }
+            tray::TrayAction::ToggleQuickAction(act) => {
+                let _ = action_tx.try_send(DaemonCommand::ToggleQuickSetting(act));
+            }
+            tray::TrayAction::TriggerExtension { id, device } => {
+                if id == "mi-ble" {
+                    let _ = action_tx.try_send(DaemonCommand::StartBle);
+                } else {
+                    let _ = action_tx.try_send(DaemonCommand::PhoneExtension { id, device });
+                }
+            }
+            tray::TrayAction::SystemPowerEvent { resumed } => {
+                let _ = action_tx.try_send(DaemonCommand::SystemPowerEvent { resumed });
+            }
+            tray::TrayAction::Quit => {
+                let _ = action_tx.blocking_send(DaemonCommand::Shutdown);
+            }
         },
     );
 

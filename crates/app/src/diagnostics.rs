@@ -84,7 +84,7 @@ impl DiagnosticReport {
         ));
         out.push_str(&format!("- 总体状态：{}\n", self.overall_label()));
         out.push_str(&format!(
-            "- 统计：发现设备 {} 次 · 建连 {} 次 · 成功传输 {} · 失败传输 {} · 36018 错误 {} · TCP 超时 {} · 剪贴板同步 {} · 断连 {}\n\n",
+            "- 统计：发现设备 {} 次 · 建连 {} 次 · 成功传输 {} · 失败记录（估算）{} · 36018 错误 {} · TCP 超时 {} · 剪贴板同步 {} · 断连 {}\n\n",
             self.stats.discovered_events,
             self.stats.sessions_connected,
             self.stats.transfers_completed,
@@ -985,14 +985,23 @@ fn simple_timestamp() -> String {
 }
 
 fn clip_line(line: &str) -> String {
-    let trimmed = line.trim();
-    let chars: Vec<char> = trimmed.chars().collect();
-    if chars.len() <= 140 {
-        trimmed.to_string()
-    } else {
-        let head: String = chars[..139].iter().collect();
-        format!("{head}…")
+    // Redact before taking the tail so a split credential cannot lose its key.
+    let safe = redact_sensitive(line.trim());
+    let chars: Vec<_> = safe.chars().collect();
+    if chars.len() <= 240 { return safe; }
+    format!("{}…{}", chars[..72].iter().collect::<String>(),
+        chars[chars.len()-167..].iter().collect::<String>())
+}
+
+// One error can be emitted by the task, the daemon and the UI. Only merge
+// consecutive layers in order, never two tasks or two identical same-layer errors.
+fn transfer_failure(line: &str) -> Option<(u8, &str)> {
+    for (stage, marker) in [(0,"[mishare] task failed:"), (1,"MiShare send failed:"),
+        (2,"发送失败："), (2,"接收失败：")] {
+        if let Some((_, msg)) = line.split_once(marker) { return Some((stage, msg.trim())); }
     }
+    let (_, rest) = line.split_once("MiShare receive failed (")?;
+    Some((1, rest.split_once("):")?.1.trim()))
 }
 
 /// Core pure parser (unit-testable without touching filesystem or OS tools).
@@ -1012,8 +1021,8 @@ pub fn analyze_log_text(
     let mut ev_tcp_tx = String::new();
     let mut mdns_empty = 0usize;
     let mut ev_mdns_empty = String::new();
-    let mut auth_errs = 0usize;
-    let mut ev_auth = String::new();
+    let mut auth_groups = std::collections::BTreeMap::new();
+    let mut previous_failure: Option<(usize, u8, &str)> = None;
     let mut rejected = 0usize;
     let mut ev_reject = String::new();
     let mut net_changes = 0usize;
@@ -1035,14 +1044,13 @@ pub fn analyze_log_text(
         if line.contains("[mishare] task completed:") {
             stats.transfers_completed += 1;
         }
-        if line.contains("MiShare send failed")
-            || line.contains("MiShare receive failed")
-            || line.contains("[mishare] task failed:")
-            || line.contains("发送失败：")
-            || line.contains("接收失败：")
-        {
-            stats.transfers_failed += 1;
-            failure_evidence = clip_line(line);
+        if let Some((stage, reason)) = transfer_failure(line) {
+            let duplicate = previous_failure.is_some_and(|(n, layer, prior)| {
+                stats.lines_scanned - n <= 6 && stage > layer && prior == reason && !reason.is_empty()
+            });
+            if !duplicate { stats.transfers_failed += 1; }
+            previous_failure = Some((stats.lines_scanned, stage, reason));
+            if stage != 2 || !duplicate { failure_evidence = clip_line(line); }
             if line.contains("[mishare] task failed:")
                 && line.contains("phone closed service channel")
             {
@@ -1099,9 +1107,13 @@ pub fn analyze_log_text(
             || line.contains("account authentication")
                 && (line.contains("ERROR") || line.contains("fail") || line.contains("mismatch"))
         {
-            auth_errs += 1;
             stats.auth_error_count += 1;
-            ev_auth = clip_line(line);
+            let endpoint = line.split_once(" failed (retry in ")
+                .and_then(|(head, _)| head.rsplit_once("connect "))
+                .map(|(_, label)| label.trim());
+            let entry = auth_groups.entry(endpoint).or_insert((0usize, String::new()));
+            entry.0 += 1;
+            entry.1 = clip_line(line);
         }
         if line.contains("rejected service")
             || line.contains("rejected file transfer")
@@ -1138,6 +1150,8 @@ pub fn analyze_log_text(
         // double-count (its reason may itself contain "Physical link timed out").
         if line.contains("peer disconnected:")
             || line.contains("active session disconnected")
+            || line.contains("[mirror-diag]")
+            || line.contains("[session-diag] ")
             || (line.contains("Physical link timed out") && !line.contains("已断开："))
         {
             stats.disconnect_count += 1;
@@ -1165,8 +1179,8 @@ pub fn analyze_log_text(
             evidence: ev_36018,
             cause: "对端在认证完成后 5~36ms 内主动关闭了 pcmanager:miLyraShareTransfer（错误码 36018）。在 HyperOS 上常见于：电脑端未通过 PhysicalSync 声明 WifiCapabilities（v2.2.x 已自动检测本机 Wi-Fi 网卡并支持原生 P2P 接入）、电脑无可用 Wi-Fi 网卡/无线开关被关闭，或原版后台服务冲突。".into(),
             suggestion: format!(
-                "1) 确认已升级至最新版本（当前 v{}）、在设置中开启「高速传输（Wi-Fi 直连）」并确认本机存在可用 Wi-Fi 网卡且无线开关已开启（若仅插有线以太网且无 Wi-Fi 网卡，部分 HyperOS 机型因未检测到 Wi-Fi 直连能力可能会立即返回 36018；有 Wi-Fi 时无需断开有线网，开启高速传输后软件会自动临时接入手机 5GHz SoftAP 并自动恢复原 Wi-Fi）；2) 确认已卸载/停用原版 micont_service 与 MiPcContinuityService；3) 若仍出现 36018，请点击下方「复制反馈报告」发送给我们。",
-                env!("CARGO_PKG_VERSION")
+                "1) 确认已升级至最新版本（当前 v{}）、在设置中开启「高速传输（Wi-Fi 直连）」并确认本机存在可用 Wi-Fi 网卡且无线开关已开启（若仅插有线以太网且无 Wi-Fi 网卡，部分 HyperOS 机型因未检测到 Wi-Fi 直连能力可能会立即返回 36018；有 Wi-Fi 时无需断开有线网，已连 Wi-Fi 时可开启「优先保留当前 Wi-Fi」，需 Windows 已配对和网卡支持。手机强制要求直连时可打开「允许切换 Wi-Fi」，期间可能断网）；2) 确认已卸载/停用原版 micont_service 与 MiPcContinuityService；3) 若仍出现 36018，请点击下方「复制反馈报告」发送给我们。",
+                mi_core::APP_VERSION
             ),
         });
     }
@@ -1190,15 +1204,15 @@ pub fn analyze_log_text(
             suggestion: "保持对端亮屏解锁、关闭或绕过局域网代理，确认双方在同一网段后重试。".into(),
         });
     }
-    if auth_errs > 0 {
+    for (idx, (endpoint, (count, evidence))) in auth_groups.into_iter().enumerate() {
+        let label = if endpoint.is_some() { format!("连接端点 {}", idx+1) } else { "端点未知".into() };
         issues.push(DiagnosticIssue {
             severity: Severity::Error,
-            title: "设备账号证书或身份认证失败".into(),
-            count: auth_errs,
-            evidence: ev_auth,
-            cause: "本机缓存的对端证书不匹配，或双方未登录同一小米账号。".into(),
-            suggestion: "在「① 账号登录」中退出并重新扫码登录；确保手机/平板使用同一小米账号。"
-                .into(),
+            title: format!("设备账号证书或身份认证失败（{label}）"),
+            count,
+            evidence,
+            cause: "认证被拒绝、签名校验失败或缺少证书缓存。不同端点可能来自不同设备或同一设备换网。".into(),
+            suggestion: "先核对失败时间和目标设备，再确认双方账号及授权。其他端点的认证失败无法解释本次文件传输。".into(),
         });
     }
     if rejected > 0 {
@@ -1249,7 +1263,6 @@ pub fn analyze_log_text(
         && stats.code_36018_count == 0
         && tcp_rx_timeouts == 0
         && tcp_tx_timeouts == 0
-        && auth_errs == 0
         && rejected == 0
     {
         issues.push(DiagnosticIssue {
@@ -1257,7 +1270,7 @@ pub fn analyze_log_text(
             title: "发现传输失败记录，原因待确认".into(),
             count: stats.transfers_failed,
             evidence: failure_evidence,
-            cause: "未匹配已知故障。同一次失败可能产生多条日志。".into(),
+            cause: "未匹配已知故障。相邻日志已按相同错误跨层合并，数量仅供参考。".into(),
             suggestion: "请在同一局域网内分别试发一个小文件，并记录失败方向和时间。".into(),
         });
     }
@@ -1305,7 +1318,7 @@ pub fn analyze_log_text(
 
     DiagnosticReport {
         generated_at: simple_timestamp(),
-        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        app_version: mi_core::APP_VERSION.to_string(),
         os_arch: format!("{} / {}", std::env::consts::OS, std::env::consts::ARCH),
         log_path,
         log_size_bytes,
@@ -1703,6 +1716,17 @@ mod tests {
     }
 
     #[test]
+    fn mixed_endpoints_and_duplicate_layers() {
+        let text = format!("WARN connect A (1:2) failed (retry in 2s): {}peer rejected account authentication\nWARN connect B (2:3) failed (retry in 2s): invalid DER signature\n[mishare] task failed: x\nMiShare send failed: x\n发送失败：x\n[mishare] task failed: x", "字".repeat(300));
+        let r = analyze_log_text(&text, String::new(), 0, vec![], vec![]);
+        assert_eq!(r.stats.transfers_failed, 2);
+        assert_eq!(r.stats.auth_error_count, 2);
+        assert_eq!(r.issues.iter().filter(|i| i.title.contains("身份认证失败")).count(), 2);
+        assert!(r.issues.iter().any(|i| i.evidence.ends_with("peer rejected account authentication")));
+        assert!(r.issues.iter().any(|i| i.title.contains("原因待确认")));
+    }
+
+    #[test]
     fn unknown_transfer_failure_survives_network_warnings() {
         let report = analyze_log_text(
             "NetworkChanged\nNetworkChanged\n[mishare] task failed: unknown",
@@ -1947,7 +1971,7 @@ mod tests {
         let report = analyze_log_text(log, "daemon.log".into(), 64, vec![], vec![]);
         let md = report.to_feedback_markdown();
         assert!(!md.contains("v2.2.1"));
-        assert!(md.contains(env!("CARGO_PKG_VERSION")));
+        assert!(md.contains(mi_core::APP_VERSION));
     }
 
     #[test]

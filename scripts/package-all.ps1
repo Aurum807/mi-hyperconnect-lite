@@ -1,5 +1,7 @@
 param(
-    [string]$Version = "2.6.0",
+    [string]$Version = "2.7.0-dev.20",
+    [string]$Target = "",
+    [string]$Toolchain = "",
     [string]$OutDir = "",
     [switch]$SkipHostBuild
 )
@@ -10,13 +12,18 @@ if ([string]::IsNullOrWhiteSpace($OutDir)) {
     $OutDir = Join-Path $RepoRoot "dist\release-v$Version"
 }
 
+$isArm64 = $Target -like "aarch64-*"
+$pkgName = if ($isArm64) { "mi-hyperconnect-win-arm64" } else { "mi-hyperconnect-win64" }
+
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
-# Prepend WinGet MinGW and protoc if present
-$mingw = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages" -Filter "BrechtSanders.WinLibs.POSIX.UCRT*" -Directory -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($mingw) {
-    $bin = Join-Path $mingw.FullName "mingw64\bin"
-    if (Test-Path $bin) { $env:PATH = "$bin;$env:PATH" }
+# Prepend WinGet MinGW and protoc if present (skip MinGW for MSVC/ARM64 targets)
+if (-not $isArm64 -and $Target -notlike "*msvc") {
+    $mingw = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages" -Filter "BrechtSanders.WinLibs.POSIX.UCRT*" -Directory -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($mingw) {
+        $bin = Join-Path $mingw.FullName "mingw64\bin"
+        if (Test-Path $bin) { $env:PATH = "$bin;$env:PATH" }
+    }
 }
 $protoc = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages" -Filter "Google.Protobuf*" -Directory -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($protoc) {
@@ -27,9 +34,11 @@ if ($protoc) {
 # 1. Host package (optional modules live in separate repo: Aurum807/mi-hyperconnect-modules)
 $hostOut = Join-Path $OutDir "host"
 $hostArgs = @{ Version = $Version; DistRoot = $hostOut }
+if (-not [string]::IsNullOrWhiteSpace($Target)) { $hostArgs.Target = $Target }
+if (-not [string]::IsNullOrWhiteSpace($Toolchain)) { $hostArgs.Toolchain = $Toolchain }
 if ($SkipHostBuild) { $hostArgs.SkipBuild = $true }
 & (Join-Path $PSScriptRoot "package-release.ps1") @hostArgs
-Copy-Item -LiteralPath (Join-Path $hostOut "mi-hyperconnect-win64.zip") -Destination $OutDir -Force
+Copy-Item -LiteralPath (Join-Path $hostOut "$pkgName.zip") -Destination $OutDir -Force
 Copy-Item -LiteralPath (Join-Path $hostOut "SHA256SUMS.txt") -Destination $OutDir -Force
 
 # 2. Clean open-source archive from git HEAD

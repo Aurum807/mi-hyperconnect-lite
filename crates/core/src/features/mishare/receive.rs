@@ -909,6 +909,17 @@ impl ReceiveLanes {
         key: [u8; 16],
         transfer_active: tokio::sync::watch::Receiver<bool>,
     ) -> Result<Self> {
+        Self::open_with_window(listener, allowed_peers, local_proxies, key, transfer_active, SETUP_TIMEOUT).await
+    }
+
+    async fn open_with_window(
+        listener: TcpListener,
+        allowed_peers: Vec<Ipv4Addr>,
+        local_proxies: Vec<Ipv4Addr>,
+        key: [u8; 16],
+        transfer_active: tokio::sync::watch::Receiver<bool>,
+        setup_window: Duration,
+    ) -> Result<Self> {
         let (tx, chunks) = mpsc::channel(16);
         let (ready, first) = tokio::sync::oneshot::channel();
         let mut readers = JoinSet::new();
@@ -916,9 +927,25 @@ impl ReceiveLanes {
         readers.spawn(async move {
             let mut ready = Some(ready);
             let mut readers = JoinSet::new();
-            let deadline = Instant::now() + SETUP_TIMEOUT;
-            while readers.len() < LANES.into() {
-                let (stream,remote) = match tokio::time::timeout_at(deadline,listener.accept()).await {
+            let mut deadline = Instant::now() + setup_window;
+            let mut activation = transfer_active.clone();
+            let mut active = *activation.borrow_and_update();
+            let mut accepted = 0usize;
+            while accepted < LANES.into() {
+                let incoming = tokio::select! {
+                    _ = readers.join_next(), if !readers.is_empty() => {
+                        if readers.is_empty() { break; }
+                        continue;
+                    }
+                    changed = activation.changed(), if !active => {
+                        if changed.is_err() { break; }
+                        active = *activation.borrow_and_update();
+                        if active { deadline = Instant::now() + setup_window; }
+                        continue;
+                    }
+                    pair = tokio::time::timeout_at(deadline, listener.accept()) => pair,
+                };
+                let (stream,remote) = match incoming {
                     Ok(Ok(pair)) => pair,
                     Ok(Err(err)) => {
                         if let Some(tx)=ready.take(){let _=tx.send(Err(err.into()));}
@@ -957,6 +984,10 @@ impl ReceiveLanes {
                 let _ = stream.set_nodelay(true);
                 crate::transport::net_bypass::tune_tcp_stream_buffers(&stream, 4 * 1024 * 1024);
                 let tx = tx.clone();
+                if accepted == 0 && !active {
+                    deadline = Instant::now() + Duration::from_secs(135);
+                }
+                accepted += 1;
                 let active_rx = transfer_active.clone();
                 readers.spawn(async move {
                     if let Err(error) = read_lane(stream, &key, &tx, active_rx).await {
@@ -1086,6 +1117,34 @@ mod tests {
             .unwrap();
         assert!(matches!(closed, Ok(0) | Err(_)));
         drop(client);
+    }
+
+    #[tokio::test]
+    async fn late_confirmation_keeps_additional_lane_open() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (activate, rx) = tokio::sync::watch::channel(false);
+        let _first = TcpStream::connect(addr).await.unwrap();
+        let lanes = ReceiveLanes::open_with_window(listener, vec![Ipv4Addr::LOCALHOST], vec![],
+            [0;16], rx, Duration::from_millis(200)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        activate.send_replace(true);
+        let _second = timeout(Duration::from_secs(1), TcpStream::connect(addr)).await.unwrap().unwrap();
+        drop(lanes);
+    }
+
+    #[tokio::test]
+    async fn last_reader_exit_releases_receiver_without_setup_timeout() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let (activate, rx) = tokio::sync::watch::channel(false);
+        let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let mut lanes = ReceiveLanes::open(listener, vec![Ipv4Addr::LOCALHOST], vec![], [0;16], rx)
+            .await.unwrap();
+        activate.send_replace(true);
+        drop(client);
+        timeout(Duration::from_secs(2), async {
+            while lanes.chunks.recv().await.is_some() {}
+        }).await.expect("listener must release sender when all readers exit");
     }
 
     #[tokio::test]

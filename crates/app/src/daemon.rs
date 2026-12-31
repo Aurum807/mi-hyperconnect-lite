@@ -4,6 +4,8 @@
 //! cross-device clipboard sync with zero idle churn.
 #[path = "mirror_adapter.rs"]
 mod mirror_adapter;
+#[path = "phone_extensions.rs"]
+pub(crate) mod phone_extensions;
 
 use mi_core::{
     Account, AccountRecord, AccountStore, AppConfig, ConnectOptions, DeviceProfile, QrLogin,
@@ -17,7 +19,7 @@ use mi_core::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     net::Ipv4Addr,
     path::{Path, PathBuf},
     sync::{
@@ -37,13 +39,31 @@ pub enum DaemonCommand {
     CancelQrLogin,
     Logout,
     RefreshDevices,
+    StartBle,
     ConnectDevice(DeviceEndpoint),
     SendFiles(DeviceEndpoint, Vec<PathBuf>),
     StartMirror(DeviceEndpoint),
     StopMirror,
     ReloadModules,
+    ToggleQuickSetting(mi_core::TrayCustomAction),
+    SystemPowerEvent {
+        resumed: bool,
+    },
+    SwitchStorageMode {
+        mode: mi_core::StorageMode,
+        custom_dir: Option<PathBuf>,
+        migrate_data: bool,
+        conflict_policy: mi_core::storage::ConflictPolicy,
+    },
+    PhoneExtension {
+        id: String,
+        device: Option<DeviceEndpoint>,
+    },
     UpdateConfig(AppConfig),
-    UpdateWindowPos { is_send: bool, pos: [f32; 2] },
+    UpdateWindowPos {
+        is_send: bool,
+        pos: [f32; 2],
+    },
     StartService,
     Shutdown,
 }
@@ -63,6 +83,117 @@ pub struct TransferSnapshot {
     pub failed: bool,
     #[serde(default = "default_true")]
     pub show_popup: bool,
+    #[serde(default)]
+    pub speed_bps: Option<u64>,
+    #[serde(default)]
+    pub show_speed: bool,
+    #[serde(default)]
+    pub speed_unit: mi_core::TransferSpeedUnit,
+    #[serde(default)]
+    pub show_size: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TransferDisplayPrefs {
+    show_popup: bool,
+    show_speed: bool,
+    speed_unit: mi_core::TransferSpeedUnit,
+    show_size: bool,
+}
+
+impl TransferDisplayPrefs {
+    fn from_config(cfg: &AppConfig) -> Self {
+        Self {
+            show_popup: cfg.show_transfer_popup,
+            show_speed: cfg.show_transfer_speed,
+            speed_unit: cfg.transfer_speed_unit,
+            show_size: cfg.show_transfer_size,
+        }
+    }
+
+    fn with_show_popup(mut self, show_popup: bool) -> Self {
+        self.show_popup = show_popup;
+        self
+    }
+}
+
+#[derive(Default)]
+struct TransferSpeedTracker {
+    samples: VecDeque<(Instant, u64)>,
+    started_at: Option<Instant>,
+    ema_bps: Option<f64>,
+}
+
+impl TransferSpeedTracker {
+    const WINDOW: Duration = Duration::from_millis(800);
+    const MIN_DT_SECS: f64 = 0.05;
+    const EMA_ALPHA: f64 = 0.35;
+
+    fn reset(&mut self) {
+        self.samples.clear();
+        self.started_at = None;
+        self.ema_bps = None;
+    }
+
+    fn on_event(&mut self, ev: &TransferEvent, now: Instant) -> Option<u64> {
+        match ev {
+            TransferEvent::Preparing
+            | TransferEvent::WaitingForIncoming
+            | TransferEvent::WaitingForPhone
+            | TransferEvent::Offer(_) => {
+                self.reset();
+                None
+            }
+            TransferEvent::Progress { transferred, .. } => {
+                if self.started_at.is_none() {
+                    self.started_at = Some(now);
+                }
+                if self
+                    .samples
+                    .back()
+                    .is_some_and(|&(_, prev)| *transferred < prev)
+                {
+                    self.samples.clear();
+                }
+                self.samples.push_back((now, *transferred));
+                while self.samples.len() > 2
+                    && now.duration_since(self.samples[0].0) > Self::WINDOW
+                {
+                    self.samples.pop_front();
+                }
+                if self.samples.len() >= 2 {
+                    let (t0, b0) = self.samples[0];
+                    let dt = now.duration_since(t0).as_secs_f64();
+                    if dt >= Self::MIN_DT_SECS {
+                        let raw = transferred.saturating_sub(b0) as f64 / dt;
+                        self.ema_bps = Some(match self.ema_bps {
+                            Some(prev) => prev * (1.0 - Self::EMA_ALPHA) + raw * Self::EMA_ALPHA,
+                            None => raw,
+                        });
+                    }
+                }
+                self.ema_bps.map(|v| v.max(0.0).round() as u64)
+            }
+            TransferEvent::FileComplete(_) => self.ema_bps.map(|v| v.max(0.0).round() as u64),
+            TransferEvent::Complete(summary) => {
+                let speed = if summary.bytes > 0 {
+                    self.started_at
+                        .map(|t0| now.duration_since(t0).as_secs_f64())
+                        .filter(|&dt| dt >= Self::MIN_DT_SECS)
+                        .map(|dt| (summary.bytes as f64 / dt).max(0.0).round() as u64)
+                        .or_else(|| self.ema_bps.map(|v| v.max(0.0).round() as u64))
+                } else {
+                    None
+                };
+                self.reset();
+                speed
+            }
+            TransferEvent::Cancelled | TransferEvent::Failed(_) => {
+                self.reset();
+                None
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -74,6 +205,16 @@ pub enum DaemonEvent {
     QrStatus(String),
     DevicesUpdated(Vec<DeviceEndpoint>),
     ConnectedPeersUpdated(Vec<PeerKey>),
+    ConnectingPeersUpdated(Vec<PeerKey>),
+    ConfigUpdated(AppConfig),
+    StorageMigrationResult {
+        ok: bool,
+        message: String,
+        active_mode: mi_core::StorageMode,
+        active_data_dir: PathBuf,
+        warnings: Vec<String>,
+        requires_restart: bool,
+    },
     AppendSendFiles(Vec<PathBuf>),
     SessionState(String),
     TransferUpdated(Option<TransferSnapshot>),
@@ -93,6 +234,17 @@ pub enum DaemonEvent {
     },
     MirrorUnavailable(String),
     MirrorStateChanged {
+        active: bool,
+        device_name: Option<String>,
+        #[serde(default)]
+        peer_key: Option<PeerKey>,
+        #[serde(default)]
+        device_instance: Option<String>,
+        #[serde(default)]
+        connecting: bool,
+    },
+    PhoneExtensionStateChanged {
+        id: String,
         active: bool,
         device_name: Option<String>,
     },
@@ -236,10 +388,14 @@ struct ConnectedPeer {
     events: tokio::sync::broadcast::Receiver<SessionEvent>,
     receive_task: SupervisedTask,
     clipboard_task: SupervisedTask,
+    mirror_listener_abort: Option<tokio::task::AbortHandle>,
 }
 
 impl ConnectedPeer {
     fn abort_workers(self) -> Session {
+        if let Some(h) = self.mirror_listener_abort {
+            h.abort();
+        }
         self.receive_task.abort();
         self.clipboard_task.abort();
         self.session
@@ -832,6 +988,23 @@ fn append_inbound_timeout_hint(
     err.to_owned()
 }
 
+fn retry_seconds(attempts: u32, err: &str) -> u64 {
+    if err.contains("peer rejected account authentication")
+        || err.contains("invalid account authentication signature")
+        || err.contains("account authentication completion proof mismatch") {
+        (2u64 << attempts.min(5)).min(60)
+    } else {
+        (1u64 << attempts.min(4)).min(15)
+    }
+}
+
+#[test]
+fn auth_backoff_keeps_network_retry_fast() {
+    assert_eq!(retry_seconds(12, "peer rejected account authentication"), 60);
+    assert_eq!(retry_seconds(12, "TCP timeout"), 15);
+    assert_eq!(retry_seconds(1, "WLAN changed"), 2);
+}
+
 /// Annotate an SDK association or MiExpress TCP timeout with actionable
 /// inbound troubleshooting hints (#15/#18/#20). The gateway lookup only runs
 /// for `SDK media association timed out` when high-speed transfer is off.
@@ -1069,7 +1242,7 @@ fn emit_send_terminal(
     status: &str,
     show_popup: bool,
 ) {
-    let _ = cfg;
+    let prefs = TransferDisplayPrefs::from_config(&lock_unpoisoned(cfg));
     emit(DaemonEvent::TransferUpdated(Some(TransferSnapshot {
         direction: direction.into(),
         filename: filename.into(),
@@ -1079,6 +1252,10 @@ fn emit_send_terminal(
         done: true,
         failed: true,
         show_popup,
+        speed_bps: None,
+        show_speed: prefs.show_speed,
+        speed_unit: prefs.speed_unit,
+        show_size: prefs.show_size,
     })));
 }
 
@@ -1095,346 +1272,13 @@ fn build_mdns_advertisement_on_port(
     }
 }
 
-async fn connect_ble_with_p2p(
-    acc: &Account,
-    ble_dev: &mi_core::ble::BleDevice,
-    device_name: String,
-    high_speed_transfer: bool,
-    on_stage: impl Fn(&str),
-) -> Result<Session, String> {
-    let wlan = tokio::task::spawn_blocking(mi_core::transport::p2p_win::detect_windows_wlan)
-        .await
-        .ok()
-        .flatten()
-        .ok_or_else(|| {
-            "本机未检测到可用 Wi-Fi 网卡，无法通过蓝牙升级至 Wi-Fi 直连发送文件".to_string()
-        })?;
-    let opts = ConnectOptions {
-        device_name,
-        wifi_capabilities: Some(mi_core::WifiCapabilities::gc_capable()),
-        p2p_device_address: Some(wlan.mac_address.clone()),
-        prefer_p2p_upgrade: high_speed_transfer,
-        ..Default::default()
-    };
-    on_stage("正在连接蓝牙设备…");
-    let sess = Session::connect_ble(acc, ble_dev, opts)
-        .await
-        .map_err(|e| format!("{e:#}"))?;
-    let _inbound_guard = mi_core::transport::p2p_win::spawn_inbound_p2p_handler(
-        sess.clone(),
-        wlan.interface_name.clone(),
-        wlan.mac_address.clone(),
-    );
-    if sess.link_kind() == Some(mi_core::session::LinkKind::Ble) {
-        on_stage("正在唤醒手机 Wi-Fi 直连…");
-        if let Err(err) = mi_core::transport::p2p_win::upgrade_ble_to_p2p(
-            &sess,
-            wlan.interface_name,
-            wlan.mac_address,
-            Duration::from_secs(25),
-        )
-        .await
-        {
-            let _ = tokio::time::timeout(Duration::from_secs(2), sess.close()).await;
-            return Err(format!("蓝牙升级 Wi-Fi 直连失败：{err:#}"));
-        }
-    }
-    Ok(sess)
-}
-
-const BLE_FG_CYCLE_IDLE: Duration = Duration::from_secs(4);
-const BLE_FG_CYCLE_ACTIVE: Duration = Duration::from_secs(8);
-const BLE_BG_CYCLE_IDLE: Duration = Duration::from_secs(12);
-const BLE_RESTART_RETRY_FG: Duration = Duration::from_secs(3);
-const BLE_RESTART_RETRY_BG: Duration = Duration::from_secs(15);
-
-fn should_cycle_ble_watcher(
-    foreground: bool,
-    stats: mi_core::ble::BleWatcherStats,
-    elapsed_since_cycle: Duration,
-) -> (bool, bool) {
-    let no_recent_lyra = stats.ms_since_last_lyra.is_none_or(|ms| ms >= 3_500);
-    if foreground {
-        if no_recent_lyra {
-            let toggle_ext = stats.raw_ads == 0;
-            (elapsed_since_cycle >= BLE_FG_CYCLE_IDLE, toggle_ext)
-        } else {
-            (elapsed_since_cycle >= BLE_FG_CYCLE_ACTIVE, false)
-        }
-    } else {
-        let no_recent_raw = stats.ms_since_last_raw.is_none_or(|ms| ms >= 10_000);
-        if no_recent_raw || no_recent_lyra {
-            let toggle_ext = stats.raw_ads == 0;
-            (elapsed_since_cycle >= BLE_BG_CYCLE_IDLE, toggle_ext)
-        } else {
-            (false, false)
-        }
-    }
-}
-
-fn spawn_ble_restart(
-    watcher: &Option<Arc<mi_core::ble::BleWatcher>>,
-    restarting: &Arc<AtomicBool>,
-    toggle_extended_if_empty: bool,
-) -> bool {
-    let Some(w) = watcher.clone() else {
-        return false;
-    };
-    if restarting
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return false;
-    }
-    let flag = restarting.clone();
-    tokio::task::spawn_blocking(move || {
-        if let Err(err) = w.restart(toggle_extended_if_empty) {
-            tracing::warn!(target: "ble", "[ble] watcher restart failed: {err:#}");
-        }
-        flag.store(false, Ordering::Release);
-    });
-    true
-}
-
-fn start_ble_watcher_for(
-    uid: &str,
-) -> (
-    Option<Arc<mi_core::ble::BleWatcher>>,
-    Option<tmpsc::Receiver<mi_core::ble::BleEvent>>,
-) {
-    match mi_core::ble::BleWatcher::start(uid) {
-        Ok((w, rx)) => (Some(Arc::new(w)), Some(rx)),
-        Err(err) => {
-            tracing::warn!("BLE nearby discovery unavailable (continuing LAN-only): {err:#}");
-            (None, None)
-        }
-    }
-}
-
-fn start_ble_peripheral_for(
-    uid: &str,
-    device_name: &str,
-    device_type: u32,
-) -> (
-    Option<mi_core::ble::BlePeripheral>,
-    Option<tmpsc::Receiver<mi_core::ble::BleInboundConnection>>,
-) {
-    match mi_core::ble::BlePeripheral::start(uid, device_name, device_type as u8) {
-        Ok((p, rx)) => (Some(p), Some(rx)),
-        Err(err) => {
-            tracing::warn!(
-                "BLE peripheral advertiser unavailable (Phone->PC off-LAN disabled): {err:#}"
-            );
-            (None, None)
-        }
-    }
-}
-
-async fn recv_ble_inbound(
-    rx: Option<&mut tmpsc::Receiver<mi_core::ble::BleInboundConnection>>,
-) -> Option<mi_core::ble::BleInboundConnection> {
-    match rx {
-        Some(r) => r.recv().await,
-        None => std::future::pending().await,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn handle_inbound_ble_connection<F>(
-    conn: mi_core::ble::BleInboundConnection,
-    synthetic_key: PeerKey,
-    acc: Account,
-    device_name: String,
-    cfg: Arc<Mutex<AppConfig>>,
-    auto_accept_flag: Arc<AtomicBool>,
-    account_epoch_shared: Arc<AtomicU64>,
-    cb_state: SharedClipboardState,
-    clip_policy_rx: tokio::sync::watch::Receiver<ClipboardSyncPolicy>,
-    confirm_offer: Option<PeerConfirmOfferFn>,
-    emit: F,
-) where
-    F: Fn(DaemonEvent) + Send + Sync + Clone + 'static,
-{
-    let peer_addr = conn.address.clone();
-    let peer_label = if conn.name.is_empty() || conn.name == "Xiaomi Device" {
-        format!("蓝牙设备 ({peer_addr})")
-    } else {
-        conn.name.clone()
-    };
-    let wlan = tokio::task::spawn_blocking(mi_core::transport::p2p_win::detect_windows_wlan)
-        .await
-        .ok()
-        .flatten();
-    let opts = ConnectOptions {
-        device_name: device_name.clone(),
-        wifi_capabilities: wlan
-            .as_ref()
-            .map(|_| mi_core::WifiCapabilities::gc_capable()),
-        p2p_device_address: wlan.as_ref().map(|w| w.mac_address.clone()),
-        // An inbound BLE session has no shared LAN; it MUST allow Wi-Fi Direct
-        // upgrade whenever a WLAN adapter is present, regardless of the LAN
-        // `high_speed_transfer` preference.
-        prefer_p2p_upgrade: wlan.is_some(),
-        ..Default::default()
-    };
-    let (sess, waiting) = match Session::accept_ble(
-        &acc,
-        peer_addr.clone(),
-        peer_label.clone(),
-        conn.channel,
-        opts,
-    ) {
-        Ok(pair) => pair,
-        Err(err) => {
-            tracing::warn!(target: "ble", "[ble-srv] accept_ble failed ({peer_addr}): {err:#}");
-            return;
-        }
-    };
-    let _inbound_guard = wlan.map(|w| {
-        mi_core::transport::p2p_win::spawn_inbound_p2p_handler(
-            sess.clone(),
-            w.interface_name,
-            w.mac_address,
-        )
-    });
-    let mut events = sess.events();
-    let ble_peer_identity = Arc::new(Mutex::new((
-        format!("ble-in:{peer_addr}"),
-        peer_label.clone(),
-    )));
-    let (receive_task, clipboard_task) = spawn_peer_workers(
-        Arc::new(Mutex::new(synthetic_key)),
-        Ipv4Addr::UNSPECIFIED,
-        &sess,
-        ble_peer_identity,
-        device_name,
-        cfg,
-        auto_accept_flag,
-        account_epoch_shared,
-        cb_state,
-        clip_policy_rx,
-        confirm_offer,
-        None,
-        emit.clone(),
-    );
-    emit(DaemonEvent::Log(format!(
-        "手机已通过蓝牙连接本机：{peer_label}"
-    )));
-    match tokio::time::timeout(Duration::from_secs(25), waiting).await {
-        Ok(Ok(Ok(()))) => {
-            tracing::info!(target: "ble", "[ble-srv] inbound BLE Networking ready ({peer_label})");
-        }
-        Ok(Ok(Err(err))) => {
-            tracing::warn!(target: "ble", "[ble-srv] inbound BLE Networking failed ({peer_label}): {err:#}");
-        }
-        Ok(Err(_)) | Err(_) => {
-            tracing::debug!(target: "ble", "[ble-srv] inbound BLE Networking wait ended ({peer_label})");
-        }
-    }
-    loop {
-        if sess.is_closed() {
-            break;
-        }
-        match events.recv().await {
-            Ok(SessionEvent::Disconnected(reason)) => {
-                tracing::info!(target: "ble", "[ble-srv] inbound BLE session disconnected ({peer_label}): {reason}");
-                break;
-            }
-            Ok(_) => {}
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-        }
-    }
-    receive_task.abort();
-    clipboard_task.abort();
-    let _ = tokio::time::timeout(Duration::from_secs(2), sess.close()).await;
-}
-
-async fn recv_ble_event(
-    rx: Option<&mut tmpsc::Receiver<mi_core::ble::BleEvent>>,
-) -> Option<mi_core::ble::BleEvent> {
-    match rx {
-        Some(r) => r.recv().await,
-        None => std::future::pending().await,
-    }
-}
-
-fn ble_name_matches_lan(ble_name: &str, lan_name: &str) -> bool {
-    let b = ble_name.trim().to_ascii_lowercase();
-    let l = lan_name.trim().to_ascii_lowercase();
-    if b.is_empty() || l.is_empty() {
-        return false;
-    }
-    if b == l {
-        return true;
-    }
-    b.chars().count() >= 4 && l.starts_with(&b)
-}
-
-fn is_connectable_same_account_ble(dev: &mi_core::ble::BleDevice) -> bool {
-    dev.advertisement.same_account == Some(true) && dev.service_uuid == mi_core::ble::UUID_FCC0_16
-}
-
-fn resolve_display_name_from_known(ble_name: &str, known_lan_names: &[String]) -> String {
-    if let Some(full) = known_lan_names
-        .iter()
-        .find(|ln| ble_name_matches_lan(ble_name, ln) && ln.len() > ble_name.len())
-    {
-        return full.clone();
-    }
-    ble_name.to_owned()
-}
-
-fn merge_devices_for_ui(
-    lan_map: &BTreeMap<String, DeviceEndpoint>,
-    unreachable_lan: &BTreeSet<PeerKey>,
-    ble_map: &BTreeMap<String, (mi_core::ble::BleDevice, Instant)>,
-    known_lan_names: &[String],
-) -> Vec<DeviceEndpoint> {
+fn merge_devices_for_ui(lan_map: &BTreeMap<String, DeviceEndpoint>) -> Vec<DeviceEndpoint> {
     let mut dedup: BTreeMap<PeerKey, DeviceEndpoint> = BTreeMap::new();
-    let mut reachable_lan_names: Vec<String> = Vec::new();
     for ep in lan_map.values() {
         let key = (ep.ip, ep.port);
-        if unreachable_lan.contains(&key) {
-            continue;
-        }
-        reachable_lan_names.push(ep.name.clone());
         dedup.entry(key).or_insert_with(|| ep.clone());
     }
-    let mut out: Vec<DeviceEndpoint> = dedup.into_values().collect();
-    let mut ble_dedup: BTreeMap<(u8, u32), &mi_core::ble::BleDevice> = BTreeMap::new();
-    for (dev, _) in ble_map.values() {
-        if !is_connectable_same_account_ble(dev) {
-            continue;
-        }
-        if reachable_lan_names
-            .iter()
-            .any(|ln| ble_name_matches_lan(&dev.name, ln))
-        {
-            continue;
-        }
-        let key = (
-            dev.advertisement.device_type,
-            dev.advertisement.advertising_id,
-        );
-        match ble_dedup.get(&key) {
-            Some(prev) if prev.rssi.unwrap_or(-127) >= dev.rssi.unwrap_or(-127) => {}
-            _ => {
-                ble_dedup.insert(key, dev);
-            }
-        }
-    }
-    for dev in ble_dedup.into_values() {
-        out.push(DeviceEndpoint {
-            local_ip: Ipv4Addr::UNSPECIFIED,
-            ip: Ipv4Addr::UNSPECIFIED,
-            port: 0,
-            name: resolve_display_name_from_known(&dev.name, known_lan_names),
-            device_type: u32::from(dev.advertisement.device_type),
-            instance: format!("ble:{}", dev.address),
-        });
-    }
-    out
+    dedup.into_values().collect()
 }
 
 /// Builds `ConnectOptions` for a LAN peer.
@@ -1465,6 +1309,7 @@ fn build_lan_connect_options(
             None
         },
         prefer_p2p_upgrade: allow_p2p,
+        wlan_occupied: wlan.is_some_and(|w| w.connected_ssid.is_some()),
         ..Default::default()
     }
 }
@@ -1640,6 +1485,7 @@ fn sanitize_updated_config(mut next: AppConfig, current: &AppConfig) -> AppConfi
     // Settings and SendFiles processes never clobber each other.
     next.settings_window_pos = current.settings_window_pos.or(next.settings_window_pos);
     next.send_window_pos = current.send_window_pos.or(next.send_window_pos);
+    next.tray_custom_slots = mi_core::config::sanitize_tray_custom_slots(next.tray_custom_slots);
     next
 }
 
@@ -1784,7 +1630,7 @@ where
             };
 
             rt.block_on(async move {
-                let cache_dir = paths::data_dir().join("clipboard-cache");
+                let cache_dir = paths::clipboard_cache_dir();
 
                 // Destructive startup cleanup (including shared cache pruning) MUST only run from
                 // the primary daemon instance (after `single_instance::acquire_daemon()` succeeded).
@@ -1871,6 +1717,10 @@ where
                 // toggle and targeted device allow-list).
                 let (clip_policy_tx, clip_policy_rx) =
                     tokio::sync::watch::channel(ClipboardSyncPolicy::from_config(&initial_config));
+                mi_core::transport::p2p_win::set_native_wfd(initial_config.high_speed_transfer && initial_config.native_wfd);
+                mi_core::transport::p2p_win::set_softap_switch(
+                    initial_config.high_speed_transfer && initial_config.allow_softap_switch,
+                );
                 let cfg = Arc::new(Mutex::new(initial_config));
                 let (cfg_save_tx, mut cfg_save_rx) = tmpsc::channel::<ConfigSaveMsg>(32);
                 let mut cfg_save_tx = Some(cfg_save_tx);
@@ -1933,6 +1783,7 @@ where
                                         merge_disk_config_fields(mem, disk, fallback)
                                     })
                                     .map(|merged| {
+                                        let _ = mi_core::config::publish_mirror_nav(merged.mirror_nav_pinned);
                                         merged_fields = (
                                             merged.update_source,
                                             merged.send_success_count,
@@ -2002,11 +1853,14 @@ where
                 const MAX_CONCURRENT_SENDS: usize = 8;
                 const MANUAL_CONNECT_COOLDOWN: Duration = Duration::from_millis(500);
                 const DEVICE_TTL: Duration = Duration::from_secs(120);
-                const BLE_DEVICE_TTL: Duration = Duration::from_secs(30);
 
                 let store = AccountStore::default_store();
                 let mut active_account: Option<(AccountRecord, Account)> = None;
                 let mut account_epoch: u64 = 1;
+                let mut ble_owned=BTreeMap::<PeerKey,u64>::new();
+                let mut ble_window=BleWindow::default();
+                let mut ble_history = BTreeMap::<String,(DeviceEndpoint,Instant,String)>::new();
+                let (mut _ble_tx,mut ble_rx)=tmpsc::channel::<()>(1);
                 let account_epoch_shared = Arc::new(AtomicU64::new(account_epoch));
                 // Monotonic generation bumped on every StartQrLogin, CancelQrLogin,
                 // Logout, and QR commit so profile fetches and concurrent refreshes
@@ -2025,9 +1879,11 @@ where
                 }));
                 let login_notify = Arc::new(tokio::sync::Notify::new());
                 let mut sessions: BTreeMap<PeerKey, ConnectedPeer> = BTreeMap::new();
+                let mut extensions=BTreeMap::<&'static str,phone_extensions::Running>::new();
                 type InFlightConnect = (u64, DeviceEndpoint, tokio::task::AbortHandle);
                 type ConnectDoneMsg = (u64, u64, PeerKey, DeviceEndpoint, Result<Session, String>);
                 let mut connecting: BTreeSet<PeerKey> = BTreeSet::new();
+                let mut pending_mirror_target: Option<(String, DeviceEndpoint, Instant)> = None;
                 let next_connect_attempt = Arc::new(AtomicU64::new(1));
                 let mut active_connect_aborts: BTreeMap<PeerKey, InFlightConnect> =
                     BTreeMap::new();
@@ -2036,17 +1892,6 @@ where
                 let mut connect_backoff: BTreeMap<PeerKey, (u32, Instant)> = BTreeMap::new();
                 let mut devices_by_instance: BTreeMap<String, DeviceEndpoint> = BTreeMap::new();
                 let mut device_last_seen: BTreeMap<String, Instant> = BTreeMap::new();
-                let mut known_lan_names: Vec<String> = Vec::new();
-                let lan_unreachable: BTreeSet<PeerKey> = BTreeSet::new();
-                let mut ble_devices: BTreeMap<String, (mi_core::ble::BleDevice, Instant)> =
-                    BTreeMap::new();
-                let mut ble_watcher: Option<Arc<mi_core::ble::BleWatcher>> = None;
-                let mut ble_rx: Option<tmpsc::Receiver<mi_core::ble::BleEvent>> = None;
-                let mut ble_peripheral: Option<mi_core::ble::BlePeripheral> = None;
-                let mut ble_inbound_rx: Option<tmpsc::Receiver<mi_core::ble::BleInboundConnection>> =
-                    None;
-                let mut ble_inbound_seq: u16 = 50000;
-                let mut ble_inbound_aborts: Vec<tokio::task::AbortHandle> = Vec::new();
                 let mirror_slot = ActiveMirrorSlot::default();
                 let initial_mirror_ready = matches!(
                     mi_core::modules::inspect_module(mi_core::modules::MODULE_ID_MIRROR),
@@ -2054,10 +1899,6 @@ where
                 );
                 let (mirror_ready_tx, mirror_ready_rx) =
                     tokio::sync::watch::channel(initial_mirror_ready);
-                let ble_restarting = Arc::new(AtomicBool::new(false));
-                let mut ble_last_cycle = Instant::now();
-                let mut ble_last_start_attempt = Instant::now();
-                let fg_scan_until: Option<Instant> = None;
                 let mut qr_abort: Option<tokio::task::JoinHandle<()>> = None;
                 let mut service_running = false;
 
@@ -2091,8 +1932,6 @@ where
                 net_check_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let mut reconnect_tick = tokio::time::interval(Duration::from_secs(2));
                 reconnect_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                let mut ble_scan_tick = tokio::time::interval(Duration::from_secs(2));
-                ble_scan_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
                 // Recover any interrupted `.<id>.bak.<uuid>` account swaps BEFORE
                 // `store.load_active()` runs so a crash mid-swap recovers on the
@@ -2140,11 +1979,8 @@ where
                                 }
                             }
                         });
-                        let uid_ble = rec.user_id.clone();
-                        let dev_name_ble = lock_unpoisoned(&cfg).device_name.clone();
-                        let dev_type_ble = acc.device_type;
                         let acc_cloud = acc.clone();
-                        let dev_name_cloud = dev_name_ble.clone();
+                        let dev_name_cloud = lock_unpoisoned(&cfg).device_name.clone();
                         tokio::spawn(async move {
                             match tokio::time::timeout(
                                 Duration::from_secs(10),
@@ -2162,21 +1998,16 @@ where
                             }
                         });
                         active_account = Some((rec, acc));
-                        if service_running {
-                            let (w, rx) = start_ble_watcher_for(&uid_ble);
-                            ble_watcher = w;
-                            ble_rx = rx;
-                            let (p, irx) =
-                                start_ble_peripheral_for(&uid_ble, &dev_name_ble, dev_type_ble);
-                            ble_peripheral = p;
-                            ble_inbound_rx = irx;
-                            ble_last_cycle = Instant::now();
-                            ble_last_start_attempt = Instant::now();
-                        }
                     }
                     Ok(None) => emit(DaemonEvent::AccountUpdated(None)),
                     Err(e) => {
-                        emit(DaemonEvent::Log(format!("读取本机账号失败：{e:#}")));
+                        if mi_core::identity::account::is_dpapi_decrypt_error(&e) {
+                            emit(DaemonEvent::Log(
+                                "检测到当前数据目录的登录凭证来自其他电脑或 Windows 用户，无法在本机解密；其余设置已保留，请重新扫码登录。".into(),
+                            ));
+                        } else {
+                            emit(DaemonEvent::Log(format!("读取本机账号失败：{e:#}")));
+                        }
                         emit(DaemonEvent::AccountUpdated(None));
                     }
                 }
@@ -2187,15 +2018,9 @@ where
 
                 let broadcast_devices =
                     |map: &BTreeMap<String, DeviceEndpoint>,
-                     unreachable_lan: &BTreeSet<PeerKey>,
-                     ble_map: &BTreeMap<String, (mi_core::ble::BleDevice, Instant)>,
-                     known_names: &[String],
                      emit_fn: &dyn Fn(DaemonEvent)| {
                         emit_fn(DaemonEvent::DevicesUpdated(merge_devices_for_ui(
                             map,
-                            unreachable_lan,
-                            ble_map,
-                            known_names,
                         )));
                     };
 
@@ -2205,7 +2030,7 @@ where
                         emit_fn(DaemonEvent::ConnectedPeersUpdated(keys));
                         if pool.is_empty() {
                             emit_fn(DaemonEvent::SessionState(
-                                "后台服务运行中，正在监听附近设备…".into(),
+                                "后台服务运行中，正在监听局域网设备…".into(),
                             ));
                         } else if let Some(first) = pool.values().next()
                             && pool.len() == 1
@@ -2252,6 +2077,12 @@ where
                         return;
                     }
                     if !force {
+                        if mi_core::config::is_phone_device_type(ep.device_type)
+                            && !ep.instance.is_empty()
+                            && (connect_aborts_ref.values().any(|(_,pending,_)| pending.instance==ep.instance)
+                                || sessions_ref.values().any(|p|p.endpoint.instance==ep.instance && !p.session.is_closed())) {
+                            return;
+                        }
                         if sessions_ref.contains_key(&key) || connecting_ref.contains(&key) {
                             return;
                         }
@@ -2306,13 +2137,98 @@ where
                 };
 
                 loop {
+                    let watching=service_running && extensions.get("mi-ble").is_some_and(|r|r.watching());
+                    // Never cancel a manual or replacement attempt on the same endpoint.
+                    ble_owned.retain(|key,id| {
+                        if !owns_ble_attempt(*id,active_connect_aborts.get(key).map(|v|v.0)) {return false;}
+                        if watching {return true;}
+                        if let Some((_,_,task))=active_connect_aborts.remove(key) {
+                            task.abort();
+                            connecting.remove(key);
+                        }
+                        false
+                    });
+                    if !watching {
+                        ble_history.clear();
+                        ble_window=BleWindow::default();
+                    } else if ble_window.due(Instant::now()) && let Some((_,acc))=&active_account {
+                            for (name,(prior,seen,identity)) in &ble_history {
+                                if identity.is_empty() {continue;}
+                                if active_connect_aborts.values().any(|(_,ep,_)| &ep.instance==name) {continue;}
+                                let Some(ep)=ble_route(prior,devices_by_instance.get(name),seen.elapsed(),
+                                    sessions.values().any(|p| &p.endpoint.instance==name),
+                                    mdns_watcher.local_ips(), |ip,port|{
+                                        let key=(ip,port);
+                                        if !ble_window.can_try(key,Instant::now())
+                                            || sessions.contains_key(&key) || connecting.contains(&key) || active_connect_aborts.contains_key(&key)
+                                            || connect_backoff.get(&key).is_some_and(|(_,until)|Instant::now()<*until) {
+                                            return None;
+                                        }
+                                        let sock=std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+                                        sock.connect((ip,port)).ok()?;
+                                        match sock.local_addr().ok()?.ip(){
+                                            std::net::IpAddr::V4(v)=>Some(v), _=>None
+                                        }
+                                    }) else {continue};
+                                let key=(ep.ip,ep.port);
+                                schedule_connect(account_epoch,ep,acc,&cfg,&sessions,&mut connecting,&mut active_connect_aborts,&connect_backoff,&connect_done_tx,false);
+                                if let Some((attempt,_,_))=active_connect_aborts.get(&key) {
+                                    ble_owned.insert(key,*attempt);
+                                    ble_window.tried.insert(key);
+                                    let route=if key==(prior.ip,prior.port) {"最近认证地址"} else {"当前发现地址"};
+                                    emit(DaemonEvent::Log(format!("[mi-ble] 正在通过{route}重新认证")));
+                                }
+                            }
+                    }
+                    if ble_window.deadline.is_some_and(|t|Instant::now() >= t) {
+                        ble_window.deadline = None;
+                        if watching && ble_owned.is_empty() && ble_history.keys().any(|name|
+                            !sessions.values().any(|p| &p.endpoint.instance == name)) {
+                            let reason = if ble_window.tried.is_empty() {
+                                "没有可尝试的地址，请检查两网路由、手机地址变化或重试冷却"
+                            } else {
+                                "手机未恢复连接，请确认子网间允许互访，必要时回到同一 Wi-Fi 刷新地址"
+                            };
+                            emit(DaemonEvent::Log(format!("[mi-ble] {reason}")));
+                        }
+                    }
                     // Reap disconnected sessions cleanly without stalling other live peers.
+                    // Expire any pending auto-connect-then-mirror target cleanly (18s).
+                    if let Some((_, ref pend_ep, deadline)) = pending_mirror_target
+                        && Instant::now() >= deadline
+                    {
+                        let pend_name = pend_ep.name.clone();
+                        pending_mirror_target = None;
+                        if !mirror_slot.is_active() {
+                            emit(DaemonEvent::MirrorStateChanged {
+                                active: false,
+                                device_name: None,
+                                peer_key: None,
+                                device_instance: None,
+                                connecting: false,
+                            });
+                        }
+                        emit(DaemonEvent::Log(format!(
+                            "[mirror-diag] stage=pending_connect_timeout device={pend_name}"
+                        )));
+                    }
                     let mut dropped_keys = Vec::new();
                     for (&key, peer) in &mut sessions {
                         let mut disconnected = None;
-                        while let Ok(ev) = peer.events.try_recv() {
-                            if let SessionEvent::Disconnected(reason) = ev {
-                                disconnected = Some(reason);
+                        loop {
+                            match peer.events.try_recv() {
+                                Ok(SessionEvent::Disconnected(reason)) => {
+                                    disconnected = Some(reason);
+                                }
+                                Ok(_) => {}
+                                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(n)) => {
+                                    tracing::debug!(
+                                        "[session-diag] peer event receiver lagged by {n} for {} ({}:{})",
+                                        peer.endpoint.name, key.0, key.1
+                                    );
+                                    continue;
+                                }
+                                Err(_) => break,
                             }
                         }
                         if disconnected.is_none() && peer.receive_task.is_finished() {
@@ -2326,15 +2242,15 @@ where
                             disconnected = Some("session closed".into());
                         }
                         if let Some(reason) = disconnected {
-                            dropped_keys.push((key, peer.endpoint.name.clone(), reason));
+                            dropped_keys.push((key, peer.endpoint.instance.clone(), peer.endpoint.name.clone(), reason));
                         }
                     }
                     if !dropped_keys.is_empty() {
-                        for (key, name, reason) in dropped_keys {
+                        for (key, inst, name, reason) in dropped_keys {
                             if let Some(peer) = sessions.remove(&key) {
                                 let _ = peer.abort_workers();
                             }
-                            mirror_slot.cancel_if_peer(key);
+                            mirror_slot.cancel_if_device(key, Some(&inst));
                             lock_unpoisoned(&cb_state.peers).remove(&key);
                             tracing::warn!("peer disconnected: {name} ({}:{}): {reason}", key.0, key.1);
                             emit(DaemonEvent::Log(format!("设备 {name} 已断开：{reason}")));
@@ -2366,6 +2282,20 @@ where
                             }
                             match res {
                                 Ok(sess) => {
+                                    if ble_owned.remove(&key)==Some(attempt_id) {
+                                        let expected = ble_history.get(&ep.instance).map(|(_,_,id)| id.as_str());
+                                        if !ble_identity_matches(expected, &sess.peer_short_id()) {
+                                            tokio::spawn(async move { let _ = sess.close().await; });
+                                            emit(DaemonEvent::Log("[mi-ble] 地址对应的手机身份已变化，已停止本次重连".into()));
+                                            continue;
+                                        }
+                                        // Routed subnets often do not forward multicast. Restore the
+                                        // send-list entry only after the normal authenticated handshake.
+                                        device_last_seen.insert(ep.instance.clone(), Instant::now());
+                                        devices_by_instance.insert(ep.instance.clone(), ep.clone());
+                                        broadcast_devices(&devices_by_instance, &emit);
+                                        emit(DaemonEvent::Log("[mi-ble] 手机已重新认证，已恢复发送列表，可试发小文件".into()));
+                                    }
                                     connect_backoff.remove(&key);
                                     if let Some(old) = sessions.remove(&key) {
                                         let old_sess = old.abort_workers();
@@ -2380,7 +2310,7 @@ where
                                         ep.instance.clone(),
                                         ep.name.clone(),
                                     )));
-                                    let (receive_task, clipboard_task) = spawn_peer_workers(
+                                    let (receive_task, clipboard_task, mirror_listener_abort) = spawn_peer_workers(
                                         live_key.clone(),
                                         ep.local_ip,
                                         &sess,
@@ -2406,12 +2336,18 @@ where
                                         devices_by_instance.insert(ep.instance.clone(), ep.clone());
                                         broadcast_devices(
                                             &devices_by_instance,
-                                            &lan_unreachable,
-                                            &ble_devices,
-                                            &known_lan_names,
                                             &emit,
                                         );
                                     }
+                                    if extensions.get("mi-ble").is_some_and(|r|r.watching())
+                                        && mi_core::config::is_phone_device_type(ep.device_type)
+                                        && ep.ip.is_private() && !ep.instance.is_empty() {
+                                        ble_history.retain(|_,(_,t,_)|t.elapsed()<Duration::from_secs(1800));
+                                        if ble_history.len()<16 || ble_history.contains_key(&ep.instance) {
+                                            ble_history.insert(ep.instance.clone(),(ep.clone(),Instant::now(),sess.peer_short_id()));
+                                        }
+                                    }
+                                    let connected_ep = ep.clone();
                                     sessions.insert(
                                         key,
                                         ConnectedPeer {
@@ -2422,14 +2358,36 @@ where
                                             events,
                                             receive_task,
                                             clipboard_task,
+                                            mirror_listener_abort,
                                         },
                                     );
                                     broadcast_connected(&sessions, &emit);
+                                    emit(DaemonEvent::ConnectingPeersUpdated(
+                                        connecting.iter().copied().collect(),
+                                    ));
+                                    let stable = crate::tray_state::stable_device_key(&connected_ep);
+                                    if pending_mirror_target
+                                        .as_ref()
+                                        .is_some_and(|(target_key, _, _)| *target_key == stable)
+                                    {
+                                        pending_mirror_target = None;
+                                        let _ = cmd_tx_self
+                                            .try_send(DaemonCommand::StartMirror(connected_ep));
+                                    }
                                 }
                                 Err(err) => {
                                     let attempts = connect_backoff.get(&key).map(|(n, _)| *n + 1).unwrap_or(1);
-                                    let wait_secs = (1u64 << attempts.min(4)).min(15);
+                                    let wait_secs = retry_seconds(attempts, &err);
                                     connect_backoff.insert(key, (attempts, Instant::now() + Duration::from_secs(wait_secs)));
+                                    if ble_owned.remove(&key)==Some(attempt_id) {
+                                        let detail = if err.contains("authentication") || err.contains("signature") {
+                                            "手机身份认证失败，请核对账号与授权"
+                                        } else if err.contains("timed out") || err.contains("timeout") {
+                                            "连接超时，请检查手机地址及跨子网互访"
+                                        } else { "连接未成功，检查其他可用地址" };
+                                        emit(DaemonEvent::Log(format!("[mi-ble] {detail}")));
+                                        ble_window.next=None;
+                                    }
                                     let err = error_with_high_speed_transfer_hint(
                                         &err,
                                         lock_unpoisoned(&cfg).high_speed_transfer,
@@ -2440,6 +2398,27 @@ where
                                     if sessions.is_empty() {
                                         emit(DaemonEvent::SessionState(format!(
                                             "等待设备重连（{wait_secs}s 后重试：{err}）"
+                                        )));
+                                    }
+                                    emit(DaemonEvent::ConnectingPeersUpdated(
+                                        connecting.iter().copied().collect(),
+                                    ));
+                                    let stable = crate::tray_state::stable_device_key(&ep);
+                                    if pending_mirror_target
+                                        .as_ref()
+                                        .is_some_and(|(target_key, _, _)| *target_key == stable)
+                                    {
+                                        pending_mirror_target = None;
+                                        emit(DaemonEvent::MirrorStateChanged {
+                                            active: false,
+                                            device_name: None,
+                                            peer_key: None,
+                                            device_instance: None,
+                                            connecting: false,
+                                        });
+                                        emit(DaemonEvent::Log(format!(
+                                            "[mirror-diag] stage=pending_connect_failed device={} reason={err}",
+                                            ep.name
                                         )));
                                     }
                                 }
@@ -2571,6 +2550,8 @@ where
                                     );
                                     continue;
                                 }
+                                for extension in extensions.values_mut(){extension.stop();}
+                                ble_history.clear();
                                 account_epoch = account_epoch.wrapping_add(1);
                                 account_epoch_shared.store(account_epoch, Ordering::Release);
                                 lock_unpoisoned(&login_gate).epoch = account_epoch;
@@ -2612,11 +2593,8 @@ where
                                     rec.display_name(),
                                     acc.short_id()
                                 )));
-                                let uid_for_ble = rec.user_id.clone();
-                                let dev_name_ble = lock_unpoisoned(&cfg).device_name.clone();
-                                let dev_type_ble = acc.device_type;
                                 let acc_cloud = acc.clone();
-                                let dev_name_cloud = dev_name_ble.clone();
+                                let dev_name_cloud = lock_unpoisoned(&cfg).device_name.clone();
                                 tokio::spawn(async move {
                                     match tokio::time::timeout(
                                         Duration::from_secs(10),
@@ -2636,29 +2614,6 @@ where
                                     }
                                 });
                                 active_account = Some((rec, acc.clone()));
-                                ble_devices.clear();
-                                for h in ble_inbound_aborts.drain(..) {
-                                    h.abort();
-                                }
-                                if service_running {
-                                    let (w, rx) = start_ble_watcher_for(&uid_for_ble);
-                                    ble_watcher = w;
-                                    ble_rx = rx;
-                                    let (p, irx) = start_ble_peripheral_for(
-                                        &uid_for_ble,
-                                        &dev_name_ble,
-                                        dev_type_ble,
-                                    );
-                                    ble_peripheral = p;
-                                    ble_inbound_rx = irx;
-                                    ble_last_cycle = Instant::now();
-                                    ble_last_start_attempt = Instant::now();
-                                } else {
-                                    ble_watcher = None;
-                                    ble_rx = None;
-                                    ble_peripheral = None;
-                                    ble_inbound_rx = None;
-                                }
                                 connect_backoff.clear();
                                 if service_running && lock_unpoisoned(&cfg).lan_pc_transfer_enabled && lan_listener.is_none() {
                                     match mi_core::transport::lan::LanListener::bind(Ipv4Addr::UNSPECIFIED, 0).await {
@@ -2690,118 +2645,6 @@ where
                                         .collect();
                                     for ep in unique.into_values() {
                                         schedule_connect(account_epoch, ep, &acc, &cfg, &sessions, &mut connecting, &mut active_connect_aborts, &connect_backoff, &connect_done_tx, false);
-                                    }
-                                }
-                            }
-                        }
-                        Some(conn) = recv_ble_inbound(ble_inbound_rx.as_mut()) => {
-                            if let Some((_, acc)) = &active_account {
-                                ble_inbound_aborts.retain(|h| !h.is_finished());
-                                ble_inbound_seq = ble_inbound_seq.wrapping_add(1);
-                                if ble_inbound_seq < 50000 {
-                                    ble_inbound_seq = 50000;
-                                }
-                                let synthetic_key: PeerKey = (Ipv4Addr::UNSPECIFIED, ble_inbound_seq);
-                                let dev_name_in = lock_unpoisoned(&cfg).device_name.clone();
-                                let mut conn = conn;
-                                if let Some((known, _)) = ble_devices.get(&conn.address) {
-                                    conn.name = resolve_display_name_from_known(&known.name, &known_lan_names);
-                                }
-                                let h = tokio::spawn(handle_inbound_ble_connection(
-                                    conn,
-                                    synthetic_key,
-                                    acc.clone(),
-                                    dev_name_in,
-                                    cfg.clone(),
-                                    auto_accept_flag.clone(),
-                                    account_epoch_shared.clone(),
-                                    cb_state.clone(),
-                                    clip_policy_tx.subscribe(),
-                                    confirm_offer.clone(),
-                                    emit.clone(),
-                                )).abort_handle();
-                                ble_inbound_aborts.push(h);
-                            }
-                        }
-                        Some(ble_ev) = recv_ble_event(ble_rx.as_mut()) => {
-                            match ble_ev {
-                                mi_core::ble::BleEvent::Upsert(dev) => {
-                                    if !is_connectable_same_account_ble(&dev) {
-                                        continue;
-                                    }
-                                    let is_new = !ble_devices.contains_key(&dev.address);
-                                    if is_new {
-                                        tracing::info!(
-                                            target: "ble",
-                                            "[ble] nearby same-account device discovered: {} ({}) uuid=0x{:04X} rssi={:?}",
-                                            dev.name,
-                                            dev.address,
-                                            dev.service_uuid,
-                                            dev.rssi
-                                        );
-                                        emit(DaemonEvent::Log(format!(
-                                            "通过蓝牙发现同账号附近设备：{} ({})",
-                                            dev.name, dev.address
-                                        )));
-                                    }
-                                    ble_devices.insert(dev.address.clone(), (dev, Instant::now()));
-                                    broadcast_devices(&devices_by_instance, &lan_unreachable, &ble_devices, &known_lan_names, &emit);
-                                }
-                                mi_core::ble::BleEvent::Removed { address } => {
-                                    if ble_devices.remove(&address).is_some() {
-                                        broadcast_devices(&devices_by_instance, &lan_unreachable, &ble_devices, &known_lan_names, &emit);
-                                    }
-                                }
-                            }
-                        }
-                        _ = ble_scan_tick.tick(), if service_running => {
-                            let now = Instant::now();
-                            let fg_active = fg_scan_until.is_some_and(|until| now < until);
-                            if let Some((rec, acc)) = &active_account {
-                                let watcher_unhealthy = ble_watcher
-                                    .as_ref()
-                                    .is_none_or(|w| !w.is_healthy());
-                                let peripheral_unhealthy = ble_peripheral
-                                    .as_ref()
-                                    .is_none_or(|p| !p.is_healthy());
-                                if watcher_unhealthy || peripheral_unhealthy {
-                                    let retry_gap = if fg_active {
-                                        BLE_RESTART_RETRY_FG
-                                    } else {
-                                        BLE_RESTART_RETRY_BG
-                                    };
-                                    if now.saturating_duration_since(ble_last_start_attempt) >= retry_gap {
-                                        ble_last_start_attempt = now;
-                                        if watcher_unhealthy {
-                                            let (w, rx) = start_ble_watcher_for(&rec.user_id);
-                                            ble_watcher = w;
-                                            ble_rx = rx;
-                                            ble_last_cycle = now;
-                                        }
-                                        if peripheral_unhealthy {
-                                            let _ = ble_peripheral.take();
-                                            drop(ble_inbound_rx.take());
-                                            let dev_name_ble = lock_unpoisoned(&cfg).device_name.clone();
-                                            let (p, irx) = start_ble_peripheral_for(
-                                                &rec.user_id,
-                                                &dev_name_ble,
-                                                acc.device_type,
-                                            );
-                                            ble_peripheral = p;
-                                            ble_inbound_rx = irx;
-                                        }
-                                    }
-                                } else if let Some(ref w) = ble_watcher {
-                                    let stats = w.stats();
-                                    let (do_cycle, toggle_ext) = should_cycle_ble_watcher(
-                                        fg_active,
-                                        stats,
-                                        now.saturating_duration_since(ble_last_cycle),
-                                    );
-                                    if do_cycle
-                                        && spawn_ble_restart(&ble_watcher, &ble_restarting, toggle_ext)
-                                    {
-                                        ble_last_cycle = now;
                                     }
                                 }
                             }
@@ -2857,12 +2700,6 @@ where
                                         )));
                                         connect_backoff.remove(&key);
                                     }
-                                    if !ep.name.is_empty() && !known_lan_names.contains(&ep.name) {
-                                        if known_lan_names.len() >= 64 {
-                                            known_lan_names.remove(0);
-                                        }
-                                        known_lan_names.push(ep.name.clone());
-                                    }
                                     device_last_seen.insert(ep.instance.clone(), Instant::now());
                                     devices_by_instance.insert(ep.instance.clone(), ep.clone());
                                     if mi_core::config::is_pc_device_type(ep.device_type) {
@@ -2916,7 +2753,7 @@ where
                                             }
                                         }
                                     }
-                                    broadcast_devices(&devices_by_instance, &lan_unreachable, &ble_devices, &known_lan_names, &emit);
+                                    broadcast_devices(&devices_by_instance, &emit);
                                     if service_running
                                         && let Some((_, acc)) = &active_account
                                     {
@@ -2947,7 +2784,7 @@ where
                                             )));
                                             device_last_seen.remove(&instance);
                                             connect_backoff.remove(&key);
-                                            broadcast_devices(&devices_by_instance, &lan_unreachable, &ble_devices, &known_lan_names, &emit);
+                                            broadcast_devices(&devices_by_instance, &emit);
                                         }
                                     }
                                 }
@@ -3012,7 +2849,7 @@ where
                                                 .map(|ep| (ep.ip, ep.port))
                                                 .collect();
                                         connect_backoff.retain(|key, _| retained_peers.contains(key) && sessions.contains_key(key));
-                                        broadcast_devices(&devices_by_instance, &lan_unreachable, &ble_devices, &known_lan_names, &emit);
+                                        broadcast_devices(&devices_by_instance, &emit);
                                     }
                                     if !new_ips.is_empty() {
                                         let stale: Vec<PeerKey> = sessions
@@ -3032,6 +2869,10 @@ where
                                                 tokio::spawn(async move { let _ = s.close().await; });
                                             }
                                         }
+                                    }
+                                    if watching && !new_ips.is_empty() && !ble_history.is_empty()
+                                        && ble_window.network_changed(Instant::now()) {
+                                        emit(DaemonEvent::Log("[mi-ble] 网络已切换，使用近期附近信号重新选择路由".into()));
                                     }
                                     if sessions.is_empty() {
                                         emit(DaemonEvent::ConnectedPeersUpdated(Vec::new()));
@@ -3147,20 +2988,7 @@ where
                                     }
                                     device_last_seen.remove(&inst);
                                 }
-                                broadcast_devices(&devices_by_instance, &lan_unreachable, &ble_devices, &known_lan_names, &emit);
-                            }
-                            let stale_ble: Vec<String> = ble_devices
-                                .iter()
-                                .filter(|(_, (_, seen))| {
-                                    now.saturating_duration_since(*seen) >= BLE_DEVICE_TTL
-                                })
-                                .map(|(addr, _)| addr.clone())
-                                .collect();
-                            if !stale_ble.is_empty() {
-                                for addr in stale_ble {
-                                    ble_devices.remove(&addr);
-                                }
-                                broadcast_devices(&devices_by_instance, &lan_unreachable, &ble_devices, &known_lan_names, &emit);
+                                broadcast_devices(&devices_by_instance, &emit);
                             }
                             if !mdns_watcher.pending_interface_change() && service_running && devices_by_instance.is_empty() {
                                 static EMPTY_COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -3171,6 +2999,14 @@ where
                             }
                         }
                         _ = reconnect_tick.tick(), if service_running => {
+                            if extensions.get("mi-ble").is_some_and(|r|r.watching()) {
+                                ble_history.retain(|_,(_,t,_)|t.elapsed()<Duration::from_secs(1800));
+                                for peer in sessions.values().filter(|p|!p.session.is_closed()) {
+                                    if let Some(item)=ble_history.get_mut(&peer.endpoint.instance) {
+                                        *item=(peer.endpoint.clone(),Instant::now(),peer.session.peer_short_id());
+                                    }
+                                }
+                            } else {ble_history.clear();}
                             if let Some((_, acc)) = &active_account {
                                 let unique: BTreeMap<PeerKey, DeviceEndpoint> = devices_by_instance
                                     .values()
@@ -3180,6 +3016,16 @@ where
                                     schedule_connect(account_epoch, ep, acc, &cfg, &sessions, &mut connecting, &mut active_connect_aborts, &connect_backoff, &connect_done_tx, false);
                                 }
                             }
+                        }
+                        Some(()) = ble_rx.recv() => {
+                            if !service_running || !extensions.get("mi-ble").is_some_and(|r|r.watching()) {continue;}
+                            mdns_watcher.sync_interfaces(false);
+                            mdns_watcher.refresh();
+                            ble_window.open(Instant::now());
+                            let msg=if ble_history.is_empty() {"请先在同一局域网连接一次手机"}
+                                else if ble_history.keys().all(|name|sessions.values().any(|p|&p.endpoint.instance==name)) {"已知手机均在线"}
+                                else {"已收到候选信号，检查网络路由和历史地址"};
+                            emit(DaemonEvent::Log(format!("[mi-ble] {msg}")));
                         }
                         Some(cmd) = cmd_rx.recv() => {
                             match cmd {
@@ -3291,10 +3137,13 @@ where
                                     emit(DaemonEvent::QrStatus("已取消扫码登录。".into()));
                                 }
                                 DaemonCommand::Logout => {
+                                    pending_mirror_target = None;
                                     mirror_slot.stop_and_wait(Duration::from_millis(1200)).await;
                                     {
                                         let mut gate = lock_unpoisoned(&login_gate);
-                                        account_epoch = account_epoch.wrapping_add(1);
+                                        for extension in extensions.values_mut(){extension.stop();}
+                                ble_history.clear();
+                                account_epoch = account_epoch.wrapping_add(1);
                                         qr_generation = qr_generation.wrapping_add(1);
                                         gate.epoch = account_epoch;
                                         gate.qr_gen = qr_generation;
@@ -3336,14 +3185,6 @@ where
                                     cb_state.reset_baseline();
                                     connecting.clear();
                                     connect_backoff.clear();
-                                    ble_devices.clear();
-                                    ble_watcher = None;
-                                    ble_rx = None;
-                                    ble_peripheral = None;
-                                    ble_inbound_rx = None;
-                                    for h in ble_inbound_aborts.drain(..) {
-                                        h.abort();
-                                    }
                                     lan_listener = None;
                                     mdns_watcher.set_advertisement(None);
                                     emit(DaemonEvent::LanPcStatus {
@@ -3487,7 +3328,7 @@ where
                                             devices_by_instance.insert(ep.instance.clone(), ep);
                                         }
                                     }
-                                    broadcast_devices(&devices_by_instance, &lan_unreachable, &ble_devices, &known_lan_names, &emit);
+                                    broadcast_devices(&devices_by_instance, &emit);
                                     if service_running
                                         && let Some((_, acc)) = &active_account
                                     {
@@ -3556,21 +3397,6 @@ where
                                     )
                                     .and_then(|k| sessions.get(&k))
                                     .map(|p| p.session.clone());
-                                    let ble_target = ep
-                                        .instance
-                                        .strip_prefix("ble:")
-                                        .and_then(|addr| ble_devices.get(addr).map(|(d, _)| d.clone()));
-                                    let ble_fallback = if ep.instance.starts_with("ble:") {
-                                        None
-                                    } else {
-                                        ble_devices.values().find_map(|(d, _)| {
-                                            (is_connectable_same_account_ble(d)
-                                                && ble_name_matches_lan(&d.name, &ep.name))
-                                            .then(|| d.clone())
-                                        })
-                                    };
-                                    let lan_known_offline =
-                                        connect_backoff.contains_key(&(ep.ip, ep.port));
                                     let device_name = lock_unpoisoned(&cfg).device_name.clone();
                                     let cfg_s = cfg.clone();
                                     let emit_s = emit.clone();
@@ -3602,7 +3428,7 @@ where
                                             );
                                             return;
                                         }
-                                        let show_popup = lock_unpoisoned(&cfg_s).show_transfer_popup;
+                                        let prefs = TransferDisplayPrefs::from_config(&lock_unpoisoned(&cfg_s));
                                         let first_name = files
                                             .first()
                                             .and_then(|p| p.file_name())
@@ -3616,70 +3442,17 @@ where
                                             status: format!("正在准备发送（共 {} 个文件）…", files.len()),
                                             done: false,
                                             failed: false,
-                                            show_popup,
+                                            show_popup: prefs.show_popup,
+                                            speed_bps: None,
+                                            show_speed: prefs.show_speed,
+                                            speed_unit: prefs.speed_unit,
+                                            show_size: prefs.show_size,
                                         })));
                                         let (sess, owns_session) = match cached_live {
                                             Some(s) => (s, false),
                                             None => {
                                                 let hs = lock_unpoisoned(&cfg_s).high_speed_transfer;
-                                                let stage_cb = |status: &str| {
-                                                    emit_s(DaemonEvent::TransferUpdated(Some(TransferSnapshot {
-                                                        direction: dir_label.clone(),
-                                                        filename: first_name.clone(),
-                                                        transferred: 0,
-                                                        total: 1,
-                                                        status: status.to_string(),
-                                                        done: false,
-                                                        failed: false,
-                                                        show_popup,
-                                                    })));
-                                                };
-                                                let conn_res = if let Some(ref ble_dev) = ble_target {
-                                                    connect_ble_with_p2p(&acc, ble_dev, device_name.clone(), hs, stage_cb).await
-                                                } else if ep.instance.starts_with("ble:") {
-                                                    Err("蓝牙附近设备已离开范围，请重新扫描".into())
-                                                } else if let Some(ref fb_ble) = ble_fallback {
-                                                    if lan_known_offline {
-                                                        tracing::info!(
-                                                            target: "ble",
-                                                            "[ble] LAN endpoint {}:{} already in offline backoff; connecting via BLE directly for {}",
-                                                            ep.ip,
-                                                            ep.port,
-                                                            ep.name
-                                                        );
-                                                        connect_ble_with_p2p(&acc, fb_ble, device_name.clone(), hs, stage_cb).await
-                                                    } else {
-                                                        // Same-LAN UDP handshake completes in <0.5s; cap the LAN probe to 2.5s
-                                                        // when a nearby BLE fallback is ready so off-LAN sends don't stall 18s.
-                                                        stage_cb("正在尝试局域网连接…");
-                                                        match tokio::time::timeout(
-                                                            Duration::from_millis(2500),
-                                                            connect_with_p2p(&acc, ep.clone(), device_name.clone(), hs),
-                                                        )
-                                                        .await
-                                                        {
-                                                            Ok((_, Ok(s))) => Ok(s),
-                                                            Ok((_, Err(lan_err))) => {
-                                                                tracing::info!(
-                                                                    target: "ble",
-                                                                    "[ble] LAN connect failed ({lan_err}); falling back to BLE for {}",
-                                                                    ep.name
-                                                                );
-                                                                connect_ble_with_p2p(&acc, fb_ble, device_name.clone(), hs, stage_cb).await
-                                                            }
-                                                            Err(_) => {
-                                                                tracing::info!(
-                                                                    target: "ble",
-                                                                    "[ble] LAN connect timed out after 2.5s; falling back to BLE for {}",
-                                                                    ep.name
-                                                                );
-                                                                connect_ble_with_p2p(&acc, fb_ble, device_name.clone(), hs, stage_cb).await
-                                                            }
-                                                        }
-                                                    }
-                                                } else {
-                                                    connect_with_p2p(&acc, ep.clone(), device_name.clone(), hs).await.1
-                                                };
+                                                    let conn_res = connect_with_p2p(&acc, ep.clone(), device_name.clone(), hs).await.1;
                                                 match conn_res {
                                                     Ok(s) => {
                                                     if epoch_check.load(Ordering::Acquire) != send_epoch {
@@ -3760,6 +3533,7 @@ where
                                                 // would make the dead-cached-session retry
                                                 // unreachable.
                                                 let mut offer_dispatched_or_progressed = false;
+                                                let mut speed_tracker = TransferSpeedTracker::default();
                                                 loop {
                                                     if ec.load(Ordering::Acquire) != send_epoch {
                                                         task_guard.task.cancel();
@@ -3767,6 +3541,7 @@ where
                                                     }
                                                     match events.recv().await {
                                                         Ok(ev) => {
+                                                            let speed_bps = speed_tracker.on_event(&ev, Instant::now());
                                                             if matches!(
                                                                 ev,
                                                                 TransferEvent::Offer(_)
@@ -3785,8 +3560,8 @@ where
                                                             if let TransferEvent::Failed(ref err) = ev {
                                                                 failed_err = Some(err.clone());
                                                             } else {
-                                                                let sp = lock_unpoisoned(&cf).show_transfer_popup;
-                                                                em(DaemonEvent::TransferUpdated(Some(map_transfer_event(&dl, &ev, sp))));
+                                                                let prefs = TransferDisplayPrefs::from_config(&lock_unpoisoned(&cf));
+                                                                em(DaemonEvent::TransferUpdated(Some(map_transfer_event(&dl, &ev, prefs, speed_bps))));
                                                             }
                                                             if is_terminal {
                                                                 break;
@@ -3917,6 +3692,8 @@ where
                                             clean.clipboard_sync_enabled,
                                         );
                                         let hs = clean.high_speed_transfer;
+                                        mi_core::transport::p2p_win::set_native_wfd(hs && clean.native_wfd);
+                                        mi_core::transport::p2p_win::set_softap_switch(hs && clean.allow_softap_switch);
                                         let hs_changed = prev_high_speed != hs;
                                         let next_policy = ClipboardSyncPolicy::from_config(&clean);
                                         let policy_change =
@@ -4020,22 +3797,10 @@ where
                                     if re_enabled_sync {
                                         cb_state.reset_baseline();
                                     }
-                                    // Refresh BLE 0xFCC0 advertisement payload and Xiaomi cloud
                                     // `dm/lyra/updateDevice` metadata immediately when renamed.
-                                    if let (Some((_, next_name)), Some((rec, acc))) =
+                                    if let (Some((_, next_name)), Some((_, acc))) =
                                         (&device_name_change, &active_account)
                                     {
-                                        if service_running {
-                                            let _ = ble_peripheral.take();
-                                            drop(ble_inbound_rx.take());
-                                            let (p, irx) = start_ble_peripheral_for(
-                                                &rec.user_id,
-                                                next_name,
-                                                acc.device_type,
-                                            );
-                                            ble_peripheral = p;
-                                            ble_inbound_rx = irx;
-                                        }
                                         let acc_cloud = acc.clone();
                                         let next_name_cloud = next_name.clone();
                                         tokio::spawn(async move {
@@ -4134,9 +3899,6 @@ where
                                             }
                                             broadcast_devices(
                                                 &devices_by_instance,
-                                                &lan_unreachable,
-                                                &ble_devices,
-                                                &known_lan_names,
                                                 &emit,
                                             );
                                         }
@@ -4191,7 +3953,243 @@ where
                                     {
                                         tracing::warn!("配置写入队列不可用: {err}");
                                     }
+                                    let cfg_snapshot = lock_unpoisoned(&cfg).clone();
+                                    emit(DaemonEvent::ConfigUpdated(cfg_snapshot));
                                     emit(DaemonEvent::Log("设置已应用，正在后台保存。".into()));
+                                }
+                                DaemonCommand::ToggleQuickSetting(action) => {
+                                    if !action.is_toggle() {
+                                        continue;
+                                    }
+                                    let mut next = lock_unpoisoned(&cfg).clone();
+                                    match action {
+                                        mi_core::TrayCustomAction::HighSpeedTransfer => {
+                                            next.high_speed_transfer = !next.high_speed_transfer;
+                                        }
+                                        mi_core::TrayCustomAction::AutoStart => {
+                                            next.auto_start = !next.auto_start;
+                                        }
+                                        mi_core::TrayCustomAction::ClipboardSync => {
+                                            next.clipboard_sync_enabled =
+                                                !next.clipboard_sync_enabled;
+                                        }
+                                        mi_core::TrayCustomAction::AutoAcceptIncoming => {
+                                            next.auto_accept_incoming = !next.auto_accept_incoming;
+                                        }
+                                        _ => continue,
+                                    }
+                                    let _ = cmd_tx_self.try_send(DaemonCommand::UpdateConfig(next));
+                                }
+                                DaemonCommand::SystemPowerEvent { resumed } => {
+                                    if resumed {
+                                        tracing::info!("[session-diag] stage=system_resume");
+                                        emit(DaemonEvent::Log(
+                                            "[session-diag] 系统从睡眠唤醒，正在重置发现与重连状态。"
+                                                .into(),
+                                        ));
+                                        connect_backoff.clear();
+                                        mdns_watcher.sync_interfaces(true);
+                                        mdns_watcher.refresh();
+                                        if service_running
+                                            && let Some((_, acc)) = &active_account
+                                        {
+                                            let unique: BTreeMap<PeerKey, DeviceEndpoint> =
+                                                devices_by_instance
+                                                    .values()
+                                                    .map(|e| ((e.ip, e.port), e.clone()))
+                                                    .collect();
+                                            for ep in unique.into_values() {
+                                                schedule_connect(
+                                                    account_epoch,
+                                                    ep,
+                                                    acc,
+                                                    &cfg,
+                                                    &sessions,
+                                                    &mut connecting,
+                                                    &mut active_connect_aborts,
+                                                    &connect_backoff,
+                                                    &connect_done_tx,
+                                                    false,
+                                                );
+                                            }
+                                        }
+                                    } else {
+                                        tracing::info!("[session-diag] stage=system_suspend");
+                                        emit(DaemonEvent::Log(
+                                            "[session-diag] 系统即将进入睡眠/休眠。".into(),
+                                        ));
+                                    }
+                                }
+                                DaemonCommand::SwitchStorageMode {
+                                    mode,
+                                    custom_dir,
+                                    migrate_data,
+                                    conflict_policy,
+                                } => {
+                                    active_send_aborts.retain(|h| !h.is_finished());
+                                    extensions.retain(|_, r| !r.done());
+                                    let busy_reason = if !active_send_aborts.is_empty() {
+                                        Some("当前正在发送文件，请等待传输完成后再切换数据目录。")
+                                    } else if mirror_slot.is_active() {
+                                        Some("当前正在妙享桌面投屏，请先结束投屏后再切换数据目录。")
+                                    } else if !extensions.is_empty() {
+                                        Some("当前有扩展模块正在运行，请先停止扩展后再切换数据目录。")
+                                    } else if qr_abort.is_some() {
+                                        Some("当前正在进行扫码登录，请完成或取消后再切换数据目录。")
+                                    } else {
+                                        None
+                                    };
+                                    let cur_storage = paths::current_storage();
+                                    if let Some(reason) = busy_reason {
+                                        emit(DaemonEvent::StorageMigrationResult {
+                                            ok: false,
+                                            message: reason.into(),
+                                            active_mode: cur_storage.mode,
+                                            active_data_dir: cur_storage.data_dir,
+                                            warnings: Vec::new(),
+                                            requires_restart: false,
+                                        });
+                                        continue;
+                                    }
+                                    let target_info: anyhow::Result<(PathBuf, Option<PathBuf>, Option<PathBuf>, PathBuf, Option<String>)> = (|| {
+                                        let user_boot = paths::user_bootstrap_file()
+                                            .ok_or_else(|| anyhow::anyhow!("无法确定默认引导配置路径"))?;
+                                        match mode {
+                                            mi_core::StorageMode::Default => {
+                                                let dcfg = paths::try_default_config_dir()?;
+                                                let ddata = paths::try_default_data_dir()?;
+                                                Ok((ddata.clone(), Some(dcfg), Some(ddata), user_boot, None))
+                                            }
+                                            mi_core::StorageMode::Portable => {
+                                                let exe_dir = paths::exe_dir()
+                                                    .ok_or_else(|| anyhow::anyhow!("无法获取当前程序目录"))?;
+                                                let rel = paths::default_portable_dir_name().to_owned();
+                                                let root = exe_dir.join(&rel);
+                                                let exe_boot = exe_dir.join(paths::BOOTSTRAP_FILE_NAME);
+                                                Ok((root, None, None, exe_boot, Some(rel)))
+                                            }
+                                            mi_core::StorageMode::Custom => {
+                                                let custom = custom_dir.ok_or_else(|| {
+                                                    anyhow::anyhow!("请先选择有效的自定义数据目录")
+                                                })?;
+                                                Ok((custom, None, None, user_boot, None))
+                                            }
+                                        }
+                                    })();
+                                    let (target_root, t_cfg, t_data, boot_write, rel_dir) = match target_info {
+                                        Ok(v) => v,
+                                        Err(e) => {
+                                            emit(DaemonEvent::StorageMigrationResult {
+                                                ok: false,
+                                                message: format!("{e:#}"),
+                                                active_mode: cur_storage.mode,
+                                                active_data_dir: cur_storage.data_dir,
+                                                warnings: Vec::new(),
+                                                requires_restart: false,
+                                            });
+                                            continue;
+                                        }
+                                    };
+                                    let journal_path = match paths::migration_journal_file() {
+                                        Ok(p) => p,
+                                        Err(e) => {
+                                            emit(DaemonEvent::StorageMigrationResult {
+                                                ok: false,
+                                                message: format!("无法创建迁移日志路径：{e:#}"),
+                                                active_mode: cur_storage.mode,
+                                                active_data_dir: cur_storage.data_dir,
+                                                warnings: Vec::new(),
+                                                requires_restart: false,
+                                            });
+                                            continue;
+                                        }
+                                    };
+                                    let effective_migrate =
+                                        if cur_storage.is_unavailable() {
+                                            false
+                                        } else {
+                                            migrate_data
+                                        };
+                                    let effective_conflict = if cur_storage.is_unavailable()
+                                        && mode == mi_core::StorageMode::Default
+                                        && conflict_policy == mi_core::storage::ConflictPolicy::Fail
+                                    {
+                                        mi_core::storage::ConflictPolicy::UseExisting
+                                    } else {
+                                        conflict_policy
+                                    };
+                                    let recv_dir = lock_unpoisoned(&cfg).receive_dir.clone();
+                                    let opts = mi_core::storage::MigrationOptions {
+                                        target_mode: mode,
+                                        source_config_dir: cur_storage.config_dir.clone(),
+                                        source_data_dir: cur_storage.data_dir.clone(),
+                                        target_root,
+                                        target_config_dir: t_cfg,
+                                        target_data_dir: t_data,
+                                        protected_receive_dir: Some(recv_dir),
+                                        bootstrap_write_path: boot_write,
+                                        exe_bootstrap_path: paths::exe_bootstrap_file(),
+                                        exe_portable_flags: paths::exe_portable_flag_paths(),
+                                        user_bootstrap_path: paths::user_bootstrap_file(),
+                                        portable_relative_dir: rel_dir,
+                                        journal_path,
+                                        migrate_data: effective_migrate,
+                                        delete_source_after_verify: false,
+                                        conflict_policy: effective_conflict,
+                                    };
+                                    let res = tokio::task::spawn_blocking(move || {
+                                        mi_core::storage::migrate_storage(&opts)
+                                    })
+                                    .await;
+                                    match res {
+                                        Ok(Ok(outcome)) => {
+                                            let refreshed = paths::reload_storage();
+                                            let msg = if outcome.used_existing {
+                                                format!(
+                                                    "已切换至已有 {}（{}），重启程序后完全生效。",
+                                                    mode.label(),
+                                                    refreshed.data_dir.display()
+                                                )
+                                            } else {
+                                                format!(
+                                                    "已切换至 {}（共校验迁移 {} 个文件），请重启程序以加载新路径。",
+                                                    mode.label(),
+                                                    outcome.copied_files
+                                                )
+                                            };
+                                            emit(DaemonEvent::Log(msg.clone()));
+                                            emit(DaemonEvent::StorageMigrationResult {
+                                                ok: true,
+                                                message: msg,
+                                                active_mode: refreshed.mode,
+                                                active_data_dir: refreshed.data_dir,
+                                                warnings: outcome.warnings,
+                                                requires_restart: true,
+                                            });
+                                        }
+                                        Ok(Err(e)) => {
+                                            let msg = format!("切换/迁移失败（已保留原目录）：{e:#}");
+                                            emit(DaemonEvent::Log(msg.clone()));
+                                            emit(DaemonEvent::StorageMigrationResult {
+                                                ok: false,
+                                                message: msg,
+                                                active_mode: cur_storage.mode,
+                                                active_data_dir: cur_storage.data_dir,
+                                                warnings: Vec::new(),
+                                                requires_restart: false,
+                                            });
+                                        }
+                                        Err(e) => {
+                                            emit(DaemonEvent::StorageMigrationResult {
+                                                ok: false,
+                                                message: format!("迁移任务异常中断：{e}"),
+                                                active_mode: cur_storage.mode,
+                                                active_data_dir: cur_storage.data_dir,
+                                                warnings: Vec::new(),
+                                                requires_restart: false,
+                                            });
+                                        }
+                                    }
                                 }
                                 DaemonCommand::UpdateWindowPos { is_send, pos } => {
                                     {
@@ -4212,30 +4210,12 @@ where
                                 DaemonCommand::StartService => {
                                     if !service_running {
                                         service_running = true;
-                                        emit(DaemonEvent::SessionState("后台服务运行中，正在监听附近设备…".into()));
+                                        emit(DaemonEvent::SessionState("后台服务运行中，正在监听局域网设备…".into()));
                                         emit(DaemonEvent::Log("独立纯 Rust 协议后台服务已启动（多设备同时在线 + 代理直连绕过）。".into()));
                                         mdns_watcher.sync_interfaces(false);
                                         mdns_watcher.refresh();
                                     }
-                                    if let Some((rec, acc)) = &active_account {
-                                        if ble_watcher.is_none() {
-                                            let (w, rx) = start_ble_watcher_for(&rec.user_id);
-                                            ble_watcher = w;
-                                            ble_rx = rx;
-                                            ble_last_cycle = Instant::now();
-                                            ble_last_start_attempt = Instant::now();
-                                        }
-                                        if ble_peripheral.is_none() {
-                                            let dev_name_ble =
-                                                lock_unpoisoned(&cfg).device_name.clone();
-                                            let (p, irx) = start_ble_peripheral_for(
-                                                &rec.user_id,
-                                                &dev_name_ble,
-                                                acc.device_type,
-                                            );
-                                            ble_peripheral = p;
-                                            ble_inbound_rx = irx;
-                                        }
+                                    if let Some((_, acc)) = &active_account {
                                         if lock_unpoisoned(&cfg).lan_pc_transfer_enabled && lan_listener.is_none() {
                                             match mi_core::transport::lan::LanListener::bind(
                                                 Ipv4Addr::UNSPECIFIED,
@@ -4277,7 +4257,80 @@ where
                                         }
                                     }
                                 }
+                                DaemonCommand::StartBle => {
+                                    if !mi_core::modules::find_module("mi-ble").is_some_and(|m| m.is_visible_on_host()) {
+                                        continue;
+                                    }
+                                    extensions.retain(|_,r|!r.done());
+                                    if extensions.contains_key("mi-ble") {continue;}
+                                    let Some((_,acc))=active_account.as_ref().filter(|_|service_running) else {
+                                        emit(DaemonEvent::Log("[mi-ble] 请先登录并启动互联".into()));
+                                        continue;
+                                    };
+                                    let Some(filter)=acc.account_id().get(..4).and_then(|v|u16::from_str_radix(v,16).ok()) else {
+                                        emit(DaemonEvent::Log("[mi-ble] 缺少账号筛选信息，请重新登录".into()));
+                                        continue;
+                                    };
+                                    ble_history.clear();
+                                    for peer in sessions.values().filter(|p| !p.session.is_closed()
+                                        && mi_core::config::is_phone_device_type(p.endpoint.device_type)
+                                        && p.endpoint.ip.is_private()).take(16) {
+                                        ble_history.insert(peer.endpoint.instance.clone(),(peer.endpoint.clone(),Instant::now(),peer.session.peer_short_id()));
+                                    }
+                                    ble_window=BleWindow::default();
+                                    let (tx,rx)=tmpsc::channel(1);
+                                    _ble_tx=tx;
+                                    ble_rx=rx;
+                                    extensions.insert("mi-ble",phone_extensions::start_ble(filter,_ble_tx.clone(),emit.clone()));
+                                }
+                                DaemonCommand::PhoneExtension{id,device} => {
+                                    if !mi_core::modules::find_module(&id).is_some_and(|m| m.is_visible_on_host()) {
+                                        continue;
+                                    }
+                                    if id=="mi-ble" && device.is_none() {ble_history.clear();}
+                                    let id=match id.as_str(){"mi-ble" if device.is_none()=>"mi-ble","mi-notify"=>"mi-notify","mi-camera"=>"mi-camera",_=>continue};
+                                    extensions.retain(|_,r|!r.done());
+                                    if let Some(current)=extensions.get_mut(id){
+                                        if device.is_none() {
+                                            current.stop();
+                                            emit(DaemonEvent::Log(format!("[{id}] 正在停止，请等待释放后再启动")));
+                                        } else {
+                                            emit(DaemonEvent::Log(format!("[{id}] 此模块正在运行或释放中，切换设备前请先停止")));
+                                        }
+                                        continue;
+                                    }
+                                    let Some(ep)=device else{
+                                        emit(DaemonEvent::Log(format!("[{id}] 已停止")));
+                                        continue;
+                                    };
+                                    let Some(peer)=sessions.get(&(ep.ip,ep.port)).filter(|p|
+                                        !p.session.is_closed() && p.endpoint.instance==ep.instance) else{
+                                        emit(DaemonEvent::Log(format!("[{id}] 手机连接已变化，请刷新设备")));
+                                        continue;
+                                    };
+                                    if !mi_core::config::is_phone_device_type(peer.endpoint.device_type) {
+                                        emit(DaemonEvent::Log(format!("[{id}] 该模块仅支持手机设备")));
+                                        continue;
+                                    }
+                                    emit(DaemonEvent::Log(format!("[{id}] 正在连接 {}",ep.name)));
+                                    extensions.insert(id,phone_extensions::start(id,ep.name.clone(),peer.session.clone(),emit.clone()));
+                                }
                                 DaemonCommand::ReloadModules => {
+                                    for ext_id in ["mi-notify", "mi-camera","mi-ble"] {
+                                        let ext_ready = matches!(
+                                            mi_core::modules::inspect_module(ext_id),
+                                            mi_core::modules::ModuleStatus::Ready { .. }
+                                        );
+                                        if !ext_ready && ext_id=="mi-ble" {ble_history.clear();}
+                                        if !ext_ready
+                                            && let Some(current) = extensions.get_mut(ext_id)
+                                        {
+                                            current.stop();
+                                            emit(DaemonEvent::Log(format!(
+                                                "[{ext_id}] 模块未就绪或已卸载，已停止服务"
+                                            )));
+                                        }
+                                    }
                                     let ready = matches!(
                                         mi_core::modules::inspect_module(
                                             mi_core::modules::MODULE_ID_MIRROR
@@ -4297,37 +4350,105 @@ where
                                     }));
                                 }
                                 DaemonCommand::StartMirror(ep) => {
-                                    mirror_slot.stop_and_wait(Duration::from_millis(1500)).await;
-                                    if mi_core::config::is_pc_device_type(ep.device_type) {
-                                        emit(DaemonEvent::Log(
-                                            "妙享桌面暂不支持投屏电脑端设备，请选择手机或平板。".into(),
-                                        ));
+                                    // 1. Validate phone-only & module readiness BEFORE touching any active mirror!
+                                    if !mi_core::config::is_phone_device_type(ep.device_type) {
+                                        let msg = if mi_core::config::is_tablet_device_type(
+                                            ep.device_type,
+                                        ) {
+                                            "妙享桌面仅支持手机投屏，已忽略平板设备。"
+                                        } else {
+                                            "妙享桌面仅支持手机投屏，请选择支持投屏的手机。"
+                                        };
+                                        emit(DaemonEvent::Log(msg.into()));
                                         continue;
                                     }
                                     let Some((entry_path, runtime_dir)) = ready_mirror_module_paths()
                                     else {
                                         emit(DaemonEvent::Log(
-                                            "妙享桌面模块尚未安装或缺少官方运行依赖，请在「模块下载与管理」中安装并提取依赖。".into(),
+                                            "妙享桌面模块尚未安装或缺少官方运行依赖，请在「扩展中心」中安装并启用。".into(),
                                         ));
                                         continue;
                                     };
-                                    let Some(live_session) =
+                                    // 2. If already mirroring or launching this exact device, focus existing window
+                                    //    or debounce rapid duplicate clicks without tearing down the session!
+                                    let stable_key = crate::tray_state::stable_device_key(&ep);
+                                    if mirror_slot.matches_device((ep.ip, ep.port), Some(&ep.instance)) {
+                                        if mirror_slot.is_connecting_within(Duration::from_millis(1200)) {
+                                            tracing::debug!(
+                                                "[mirror-diag] stage=duplicate_start_debounced device={}",
+                                                ep.name
+                                            );
+                                            continue;
+                                        }
+                                        if mirror_slot.try_focus_active_window() {
+                                            emit(DaemonEvent::Log(format!(
+                                                "已将 {} 的妙享桌面窗口置前。",
+                                                ep.name
+                                            )));
+                                            continue;
+                                        }
+                                        tracing::info!(
+                                            "[mirror-diag] stage=active_window_missing_restarting device={}",
+                                            ep.name
+                                        );
+                                    }
+                                    // 3. If the phone is not connected yet, auto-connect and queue pending mirror!
+                                    let live_session_opt =
                                         find_live_session_key_for_endpoint(&sessions, &ep)
                                             .and_then(|k| sessions.get(&k))
-                                            .map(|p| p.session.clone())
-                                    else {
+                                            .map(|p| p.session.clone());
+                                    let Some(live_session) = live_session_opt else {
+                                        let Some((_, ref acc)) = active_account else {
+                                            emit(DaemonEvent::Log(
+                                                "请先登录小米账号后再启动妙享桌面。".into(),
+                                            ));
+                                            continue;
+                                        };
+                                        pending_mirror_target = Some((
+                                            stable_key.clone(),
+                                            ep.clone(),
+                                            Instant::now() + Duration::from_secs(18),
+                                        ));
+                                        emit(DaemonEvent::MirrorStateChanged {
+                                            active: false,
+                                            device_name: Some(ep.name.clone()),
+                                            peer_key: Some((ep.ip, ep.port)),
+                                            device_instance: Some(ep.instance.clone()),
+                                            connecting: true,
+                                        });
                                         emit(DaemonEvent::Log(format!(
-                                            "无法启动 {} 的妙享桌面：请先点击「连接」建立局域网会话。",
+                                            "正在连接 {}，连接成功后自动启动妙享桌面…",
                                             ep.name
                                         )));
+                                        schedule_connect(
+                                            account_epoch,
+                                            ep.clone(),
+                                            acc,
+                                            &cfg,
+                                            &sessions,
+                                            &mut connecting,
+                                            &mut active_connect_aborts,
+                                            &connect_backoff,
+                                            &connect_done_tx,
+                                            true,
+                                        );
+                                        emit(DaemonEvent::ConnectingPeersUpdated(
+                                            connecting.iter().copied().collect(),
+                                        ));
                                         continue;
                                     };
+                                    pending_mirror_target = None;
+                                    // 4. Switching devices cleanly stops only the previous mirror (never disconnects peers).
+                                    mirror_slot.stop_and_wait(Duration::from_millis(2000)).await;
                                     let peer_key = (ep.ip, ep.port);
                                     let (cancel_tx, cancel_rx) =
                                         tokio::sync::watch::channel(false);
+                                    let plugin_pid = Arc::new(AtomicU32::new(0));
                                     let Some(guard) = mirror_slot.try_claim(
                                         peer_key,
+                                        ep.instance.clone(),
                                         ep.name.clone(),
+                                        plugin_pid.clone(),
                                         cancel_tx,
                                         emit.clone(),
                                     ) else {
@@ -4352,14 +4473,16 @@ where
                                                 Ok(v) => v,
                                                 Err(err) => {
                                                     emit_m(DaemonEvent::Log(format!(
-                                                        "打开妙享桌面控制通道失败: {err:#}"
+                                                        "[mirror-diag] stage=open_cast_failed device={} reason={err:#}",
+                                                        ep_m.name
                                                     )));
                                                     return;
                                                 }
                                             };
                                         if let Err(err) = mirror.request_desktop().await {
                                             emit_m(DaemonEvent::Log(format!(
-                                                "请求手机投屏失败: {err:#}"
+                                                "[mirror-diag] stage=request_desktop_failed device={} reason={err:#}",
+                                                ep_m.name
                                             )));
                                             return;
                                         }
@@ -4373,14 +4496,17 @@ where
                                         } else {
                                             live_session.local_ip()
                                         };
+                                        let sess_events = live_session.events();
                                         run_mirror_session_loop(
                                             mirror,
                                             mirror_rx,
+                                            Some(sess_events),
                                             ep_m.name.clone(),
                                             live_peer_ip,
                                             live_local_ip,
                                             entry_path,
                                             runtime_dir,
+                                            plugin_pid,
                                             cancel_rx,
                                             false,
                                             emit_m.clone(),
@@ -4394,9 +4520,12 @@ where
                                     slot_for_task.set_handle(handle);
                                 }
                                 DaemonCommand::StopMirror => {
-                                    mirror_slot.stop_and_wait(Duration::from_millis(1200)).await;
+                                    pending_mirror_target = None;
+                                    mirror_slot.stop_and_wait(Duration::from_millis(2000)).await;
                                 }
                                 DaemonCommand::Shutdown => {
+                                    pending_mirror_target = None;
+                                    extensions.clear();
                                     mirror_slot.stop_and_wait(Duration::from_millis(1200)).await;
                                     if let Some(h) = qr_abort.take() {
                                         h.abort();
@@ -4407,13 +4536,6 @@ where
                                     for h in active_send_aborts.drain(..) {
                                         h.abort();
                                     }
-                                    for h in ble_inbound_aborts.drain(..) {
-                                        h.abort();
-                                    }
-                                    let _ = ble_watcher.take();
-                                    drop(ble_rx.take());
-                                    let _ = ble_peripheral.take();
-                                    drop(ble_inbound_rx.take());
                                     drop(lan_listener.take());
                                     mdns_watcher.shutdown();
                                     // Flush any parked wired-reuse P2P SoftAP profile so exiting
@@ -4489,11 +4611,15 @@ pub fn expand_send_paths(inputs: Vec<PathBuf>) -> Vec<PathBuf> {
     out
 }
 
-type ActiveMirrorEntry = (
-    PeerKey,
-    tokio::sync::watch::Sender<bool>,
-    Option<tokio::task::JoinHandle<()>>,
-);
+struct ActiveMirrorEntry {
+    peer_key: PeerKey,
+    instance: String,
+    device_name: String,
+    requested_at: Instant,
+    plugin_pid: Arc<AtomicU32>,
+    cancel_tx: tokio::sync::watch::Sender<bool>,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
 
 #[derive(Clone, Default)]
 struct ActiveMirrorSlot {
@@ -4513,6 +4639,9 @@ impl Drop for MirrorSessionGuard {
         (self.emit)(DaemonEvent::MirrorStateChanged {
             active: false,
             device_name: None,
+            peer_key: None,
+            device_instance: None,
+            connecting: false,
         });
     }
 }
@@ -4520,8 +4649,10 @@ impl Drop for MirrorSessionGuard {
 impl ActiveMirrorSlot {
     fn try_claim<F>(
         &self,
-        peer: PeerKey,
+        peer_key: PeerKey,
+        instance: String,
         device_name: String,
+        plugin_pid: Arc<AtomicU32>,
         cancel_tx: tokio::sync::watch::Sender<bool>,
         emit: F,
     ) -> Option<MirrorSessionGuard>
@@ -4532,12 +4663,23 @@ impl ActiveMirrorSlot {
         if g.is_some() {
             return None;
         }
-        *g = Some((peer, cancel_tx, None));
+        *g = Some(ActiveMirrorEntry {
+            peer_key,
+            instance: instance.clone(),
+            device_name: device_name.clone(),
+            requested_at: Instant::now(),
+            plugin_pid,
+            cancel_tx,
+            handle: None,
+        });
         drop(g);
         let emit_arc: Arc<dyn Fn(DaemonEvent) + Send + Sync> = Arc::new(emit);
         emit_arc(DaemonEvent::MirrorStateChanged {
             active: true,
             device_name: Some(device_name),
+            peer_key: Some(peer_key),
+            device_instance: (!instance.is_empty()).then_some(instance),
+            connecting: false,
         });
         Some(MirrorSessionGuard {
             slot: self.clone(),
@@ -4545,19 +4687,51 @@ impl ActiveMirrorSlot {
         })
     }
 
+    fn is_active(&self) -> bool {
+        lock_unpoisoned(&self.inner).is_some()
+    }
+
+    fn matches_device(&self, peer_key: PeerKey, instance: Option<&str>) -> bool {
+        let g = lock_unpoisoned(&self.inner);
+        g.as_ref().is_some_and(|e| {
+            e.peer_key == peer_key
+                || instance.is_some_and(|inst| !inst.is_empty() && e.instance == inst)
+        })
+    }
+
+    fn is_connecting_within(&self, window: Duration) -> bool {
+        let g = lock_unpoisoned(&self.inner);
+        g.as_ref().is_some_and(|e| {
+            e.plugin_pid.load(Ordering::Acquire) == 0 && e.requested_at.elapsed() < window
+        })
+    }
+
+    fn try_focus_active_window(&self) -> bool {
+        let pid = lock_unpoisoned(&self.inner)
+            .as_ref()
+            .map(|e| e.plugin_pid.load(Ordering::Acquire))
+            .filter(|&p| p != 0);
+        crate::win32_window::focus_existing_mirror_window(pid)
+    }
+
     fn set_handle(&self, handle: tokio::task::JoinHandle<()>) {
         if let Some(entry) = lock_unpoisoned(&self.inner).as_mut() {
-            entry.2 = Some(handle);
+            entry.handle = Some(handle);
+        }
+    }
+
+    fn cancel_if_device(&self, peer: PeerKey, instance: Option<&str>) {
+        let g = lock_unpoisoned(&self.inner);
+        if let Some(entry) = g.as_ref()
+            && (entry.peer_key == peer
+                || instance.is_some_and(|inst| !inst.is_empty() && entry.instance == inst))
+        {
+            let _ = entry.cancel_tx.send(true);
         }
     }
 
     fn cancel_if_peer(&self, peer: PeerKey) {
-        let g = lock_unpoisoned(&self.inner);
-        if let Some((active_peer, cancel, _)) = g.as_ref()
-            && *active_peer == peer
-        {
-            let _ = cancel.send(true);
-        }
+        self.cancel_if_device(peer, None);
     }
 
     async fn stop_and_wait(&self, wait_limit: Duration) {
@@ -4565,9 +4739,9 @@ impl ActiveMirrorSlot {
         tokio::pin!(notified);
         let (was_active, handle) = {
             let mut g = lock_unpoisoned(&self.inner);
-            if let Some((_, cancel, handle)) = g.as_mut() {
-                let _ = cancel.send(true);
-                (true, handle.take())
+            if let Some(entry) = g.as_mut() {
+                let _ = entry.cancel_tx.send(true);
+                (true, entry.handle.take())
             } else {
                 (false, None)
             }
@@ -4612,15 +4786,18 @@ fn mirror_resize(
 async fn run_mirror_session_loop<F>(
     mirror: mi_core::mirror::MirrorSession,
     mut mirror_rx: tmpsc::Receiver<mi_core::mirror::MirrorEvent>,
+    mut session_events: Option<tokio::sync::broadcast::Receiver<SessionEvent>>,
     device_name: String,
     peer_ip: Ipv4Addr,
     local_ip: Ipv4Addr,
     entry_path: PathBuf,
     runtime_dir: PathBuf,
+    plugin_pid: Arc<AtomicU32>,
     mut cancel_rx: tokio::sync::watch::Receiver<bool>,
     allow_send_app_confirm: bool,
     emit: F,
-) where
+) -> &'static str
+where
     F: Fn(DaemonEvent) + Send + Sync + Clone + 'static,
 {
     let (input_tx, mut input_rx) = tmpsc::channel::<mirror_adapter::MirrorInputEvent>(256);
@@ -4628,12 +4805,15 @@ async fn run_mirror_session_loop<F>(
     let mut cur_screen_id: u32 = 0;
     let mut screen_size: (u32, u32) = (1080, 2400);
     let mut plugin_cancel: Option<tokio::sync::watch::Sender<bool>> = None;
+    let mut plugin_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut host_events_tx: Option<tmpsc::Sender<mirror_adapter::HostEvent>> = None;
     let mut plugin_port_active: u16 = 0;
     let mut plugin_identity = None;
     let (done_tx, mut done_rx) = tmpsc::channel::<(u64, Option<String>)>(4);
     let mut generation: u64 = 0;
     let mut send_app_ready = false;
+    let startup_deadline = tokio::time::Instant::now() + Duration::from_secs(35);
+    let mut exit_stage = "normal";
 
     loop {
         tokio::select! {
@@ -4648,15 +4828,54 @@ async fn run_mirror_session_loop<F>(
                     }
                 }
             } => {
+                exit_stage = "cancelled";
                 break;
+            }
+            _ = async {
+                if plugin_port_active == 0 {
+                    tokio::time::sleep_until(startup_deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                exit_stage = "startup_auth_timeout";
+                emit(DaemonEvent::MirrorUnavailable("等待手机授权或首帧超时，已释放投屏状态。".into()));
+                break;
+            }
+            disc_reason = async {
+                match session_events.as_mut() {
+                    Some(rx) => loop {
+                        match rx.recv().await {
+                            Ok(SessionEvent::Disconnected(r)) => break Some(r),
+                            Ok(_) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break Some("session events closed".into()),
+                        }
+                    },
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(reason) = disc_reason {
+                    exit_stage = "session_disconnected";
+                    tracing::warn!("[mirror-diag] stage=session_disconnected device={device_name} reason={reason}");
+                    emit(DaemonEvent::Log(format!("[mirror-diag] 底层会话断开，已结束投屏：{reason}")));
+                    break;
+                }
             }
             Some((done_gen, reason)) = done_rx.recv() => {
                 if done_gen == generation {
+                    exit_stage = if reason.is_some() { "plugin_busy_or_error" } else { "plugin_exit" };
                     if let Some(msg) = reason { emit(DaemonEvent::MirrorUnavailable(msg)); }
                     break;
                 }
             }
-            Some(ev) = mirror_rx.recv() => {
+            ev_opt = mirror_rx.recv() => {
+                let Some(ev) = ev_opt else {
+                    // D-01: Must break when cast channel reader exits (even while local input_tx is alive).
+                    exit_stage = "cast_channel_eof";
+                    tracing::info!("[mirror-diag] stage=cast_channel_eof device={device_name}");
+                    break;
+                };
                 match ev {
                     mi_core::mirror::MirrorEvent::SimpleEvent(ev)
                         if allow_send_app_confirm
@@ -4666,6 +4885,7 @@ async fn run_mirror_session_loop<F>(
                             && ev.int_value == Some(2) =>
                     {
                         if let Err(e) = mirror.accept_send_app().await {
+                            exit_stage = "send_app_confirm_failed";
                             tracing::warn!("[mirror] send-app confirmation failed: {e:#}");
                             break;
                         }
@@ -4696,6 +4916,7 @@ async fn run_mirror_session_loop<F>(
                         let previous_size = screen_size;
                         screen_size = (rw, rh);
                         if let Err(e) = mirror.ack_screen(sid, scid).await {
+                            exit_stage = "screen_ack_failed";
                             tracing::warn!("[mirror] ScreenAck failed: {e:#}");
                             break;
                         }
@@ -4704,8 +4925,18 @@ async fn run_mirror_session_loop<F>(
                             && port <= u32::from(u16::MAX)
                             && (plugin_identity != Some((sid, scid)) || (port as u16) != plugin_port_active)
                         {
+                            // D-04: Cancel AND await previous plugin task before starting a replacement
+                            // so the single-instance named pipe is always released first (no ScreenBusy race).
                             if let Some(old_c) = plugin_cancel.take() {
                                 let _ = old_c.send(true);
+                            }
+                            if let Some(mut old_task) = plugin_task.take()
+                                && tokio::time::timeout(Duration::from_secs(3), &mut old_task)
+                                    .await
+                                    .is_err()
+                            {
+                                old_task.abort();
+                                let _ = old_task.await;
                             }
                             if let Err(e) = mirror.sync_audio_focus(sid, scid).await {
                                 tracing::warn!("[mirror] audio focus sync: {e}");
@@ -4727,6 +4958,7 @@ async fn run_mirror_session_loop<F>(
                                 height: rh,
                                 volume: upd.volume.unwrap_or_default(),
                                 supports_volume: upd.supports_volume.unwrap_or_default(),
+                                plugin_pid: Some(plugin_pid.clone()),
                             };
                             let cfg_rtsp = mi_core::mirror::WfdSinkConfig {
                                 peer_ip,
@@ -4743,7 +4975,7 @@ async fn run_mirror_session_loop<F>(
                             emit(DaemonEvent::Log(format!(
                                 "妙享桌面插件已启动：{device_name}（{rw}×{rh}）"
                             )));
-                            tokio::spawn(async move {
+                            plugin_task = Some(tokio::spawn(async move {
                                 let mut reason = None;
                                 if let Err(err) = mirror_adapter::run_plugin(
                                     cfg_rtsp,
@@ -4761,7 +4993,7 @@ async fn run_mirror_session_loop<F>(
                                     )));
                                 }
                                 let _ = done_tx_r.send((current, reason)).await;
-                            });
+                            }));
                         } else if plugin_identity == Some((sid, scid))
                             && let Some(tx) = &host_events_tx
                             && let Some(resize) = mirror_resize((sid, scid), previous_size, screen_size)
@@ -4772,6 +5004,7 @@ async fn run_mirror_session_loop<F>(
                         }
                     }
                     mi_core::mirror::MirrorEvent::Closed(reason) => {
+                        exit_stage = "peer_closed_cast";
                         emit(DaemonEvent::Log(format!("妙享桌面已断开: {reason}")));
                         break;
                     }
@@ -4807,20 +5040,38 @@ async fn run_mirror_session_loop<F>(
                     mirror_adapter::MirrorInputEvent::Volume(level) => {
                         let _ = mirror.set_volume(level).await;
                     }
-                    mirror_adapter::MirrorInputEvent::ScreenBusy(_) | mirror_adapter::MirrorInputEvent::WindowClosed => break,
+                    mirror_adapter::MirrorInputEvent::ScreenBusy(_) => {
+                        exit_stage = "screen_busy";
+                        break;
+                    }
+                    mirror_adapter::MirrorInputEvent::WindowClosed => {
+                        exit_stage = "window_closed";
+                        break;
+                    }
                 }
             }
             else => break,
         }
     }
 
+    tracing::info!("[mirror-diag] stage=loop_exit reason={exit_stage} device={device_name}");
     if let Some(pc) = plugin_cancel.take() {
         let _ = pc.send(true);
     }
+    if let Some(mut task) = plugin_task.take()
+        && tokio::time::timeout(Duration::from_secs(3), &mut task)
+            .await
+            .is_err()
+    {
+        task.abort();
+        let _ = task.await;
+    }
+    plugin_pid.store(0, Ordering::Release);
     if cur_session_id != 0 {
         let _ = mirror.destroy_screen(cur_session_id, cur_screen_id).await;
     }
     mirror.stop();
+    exit_stage
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4838,18 +5089,22 @@ fn spawn_peer_workers<F>(
     confirm_offer: Option<PeerConfirmOfferFn>,
     mirror_ctx: Option<(tokio::sync::watch::Receiver<bool>, ActiveMirrorSlot)>,
     emit: F,
-) -> (SupervisedTask, SupervisedTask)
+) -> (SupervisedTask, SupervisedTask, Option<tokio::task::AbortHandle>)
 where
     F: Fn(DaemonEvent) + Send + Sync + Clone + 'static,
 {
-    let peer_label = lock_unpoisoned(&peer_identity).1.clone();
+    let (peer_inst, peer_label) = {
+        let g = lock_unpoisoned(&peer_identity);
+        (g.0.clone(), g.1.clone())
+    };
     let peer_ip = lock_unpoisoned(&live_key).0;
     // 0. Optional inbound phone-initiated Mirror ("妙享桌面") listener.
     // Sleeps silently with zero `accept_channel(CAST)` overhead when `mi-mirror` is not Ready.
-    if let Some((mut ready_rx, mirror_slot)) = mirror_ctx {
+    let mirror_listener_abort = mirror_ctx.map(|(mut ready_rx, mirror_slot)| {
         let sess_cast = session.clone();
         let emit_cast = emit.clone();
         let peer_name_cast = peer_label.clone();
+        let peer_inst_cast = peer_inst.clone();
         let live_key_cast = live_key.clone();
         let local_ip_cast = local_ip;
         let peer_ip_cast = peer_ip;
@@ -4874,9 +5129,12 @@ where
                 };
                 let key = *lock_unpoisoned(&live_key_cast);
                 let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+                let plugin_pid = Arc::new(AtomicU32::new(0));
                 let Some(guard) = mirror_slot.try_claim(
                     key,
+                    peer_inst_cast.clone(),
                     peer_name_cast.clone(),
+                    plugin_pid.clone(),
                     cancel_tx,
                     emit_cast.clone(),
                 ) else {
@@ -4893,11 +5151,13 @@ where
                 run_mirror_session_loop(
                     mirror,
                     mirror_rx,
+                    Some(sess_cast.events()),
                     peer_name_cast.clone(),
                     peer_ip_cast,
                     local_ip_cast,
                     entry_path,
                     runtime_dir,
+                    plugin_pid,
                     cancel_rx,
                     true,
                     emit_cast.clone(),
@@ -4905,8 +5165,9 @@ where
                 .await;
                 drop(guard);
             }
-        });
-    }
+        })
+        .abort_handle()
+    });
     // 1. Per-device MiShare receive loop.
     let mishare = MiShare::new(session.clone(), device_name);
     let sess_r = session.clone();
@@ -4952,6 +5213,7 @@ where
                 };
                 let mut events = task.subscribe();
                 let mut session_ended = false;
+                let mut speed_tracker = TransferSpeedTracker::default();
                 loop {
                     let ev = match events.recv().await {
                         Ok(ev) => ev,
@@ -4976,7 +5238,9 @@ where
                     ) {
                         continue;
                     }
-                    let show_popup = lock_unpoisoned(&cfg_r).show_transfer_popup;
+                    let speed_bps = speed_tracker.on_event(&ev, Instant::now());
+                    let prefs = TransferDisplayPrefs::from_config(&lock_unpoisoned(&cfg_r));
+                    let show_popup = prefs.show_popup;
                     if let TransferEvent::Failed(ref err) = ev {
                         if should_end_session_on_receive_error(sess_r.is_closed(), err) {
                             tracing::info!("MiShare receive stopped cleanly ({peer_r}): {err}");
@@ -5007,7 +5271,12 @@ where
                         tracing::error!("MiShare receive failed ({peer_r}): {err}");
                         emit_r(DaemonEvent::Log(format!("接收失败 ({peer_r})：{err}")));
                         if show_popup {
-                            let mut snapshot = map_transfer_event(&dir_label, &ev, true);
+                            let mut snapshot = map_transfer_event(
+                                &dir_label,
+                                &ev,
+                                prefs.with_show_popup(true),
+                                speed_bps,
+                            );
                             snapshot.status = err;
                             emit_r(DaemonEvent::TransferUpdated(Some(snapshot)));
                         }
@@ -5016,7 +5285,10 @@ where
                     }
                     if show_popup {
                         emit_r(DaemonEvent::TransferUpdated(Some(map_transfer_event(
-                            &dir_label, &ev, true,
+                            &dir_label,
+                            &ev,
+                            prefs.with_show_popup(true),
+                            speed_bps,
                         ))));
                     }
                     if let TransferEvent::Complete(_) = ev {
@@ -5453,7 +5725,7 @@ where
         }
     });
 
-    (receive_task, cb_task)
+    (receive_task, cb_task, mirror_listener_abort)
 }
 
 enum LocalClipSnapshot {
@@ -5956,107 +6228,79 @@ async fn central_clipboard_watcher_loop<F>(
     }
 }
 
-fn map_transfer_event(direction: &str, ev: &TransferEvent, show_popup: bool) -> TransferSnapshot {
+fn map_transfer_event(
+    direction: &str,
+    ev: &TransferEvent,
+    prefs: TransferDisplayPrefs,
+    speed_bps: Option<u64>,
+) -> TransferSnapshot {
+    let make = |filename: String, transferred: u64, total: u64, status: String, done: bool, failed: bool| {
+        TransferSnapshot {
+            direction: direction.into(),
+            filename,
+            transferred,
+            total,
+            status,
+            done,
+            failed,
+            show_popup: prefs.show_popup,
+            speed_bps,
+            show_speed: prefs.show_speed,
+            speed_unit: prefs.speed_unit,
+            show_size: prefs.show_size,
+        }
+    };
     match ev {
-        TransferEvent::Preparing => TransferSnapshot {
-            direction: direction.into(),
-            filename: "正在准备…".into(),
-            transferred: 0,
-            total: 1,
-            status: "准备中".into(),
-            done: false,
-            failed: false,
-            show_popup,
-        },
-        TransferEvent::WaitingForIncoming => TransferSnapshot {
-            direction: direction.into(),
-            filename: "等待对端发送".into(),
-            transferred: 0,
-            total: 1,
-            status: "等待中".into(),
-            done: false,
-            failed: false,
-            show_popup,
-        },
-        TransferEvent::WaitingForPhone => TransferSnapshot {
-            direction: direction.into(),
-            filename: "等待对端确认接收…".into(),
-            transferred: 0,
-            total: 1,
-            status: "等待确认".into(),
-            done: false,
-            failed: false,
-            show_popup,
-        },
-        TransferEvent::Offer(files) => TransferSnapshot {
-            direction: direction.into(),
-            filename: files
+        TransferEvent::Preparing => make("正在准备…".into(), 0, 1, "准备中".into(), false, false),
+        TransferEvent::WaitingForIncoming => {
+            make("等待对端发送".into(), 0, 1, "等待中".into(), false, false)
+        }
+        TransferEvent::WaitingForPhone => {
+            make("等待对端确认接收…".into(), 0, 1, "等待确认".into(), false, false)
+        }
+        TransferEvent::Offer(files) => make(
+            files
                 .first()
                 .map(|f| f.name.clone())
                 .unwrap_or_else(|| "文件".into()),
-            transferred: 0,
-            total: files.iter().map(|f| f.size).sum::<u64>().max(1),
-            status: format!("共 {} 个文件", files.len()),
-            done: false,
-            failed: false,
-            show_popup,
-        },
+            0,
+            files.iter().map(|f| f.size).sum::<u64>().max(1),
+            format!("共 {} 个文件", files.len()),
+            false,
+            false,
+        ),
         TransferEvent::Progress {
             filename,
             transferred,
             total,
             file_index,
             file_count,
-        } => TransferSnapshot {
-            direction: direction.into(),
-            filename: filename.clone(),
-            transferred: *transferred,
-            total: (*total).max(1),
-            status: format!("正在传输 ({file_index}/{file_count})"),
-            done: false,
-            failed: false,
-            show_popup,
-        },
-        TransferEvent::FileComplete(f) => TransferSnapshot {
-            direction: direction.into(),
-            filename: f.info.name.clone(),
-            transferred: f.info.size,
-            total: f.info.size.max(1),
-            status: "文件已完成".into(),
-            done: false,
-            failed: false,
-            show_popup,
-        },
-        TransferEvent::Complete(s) => TransferSnapshot {
-            direction: direction.into(),
-            filename: format!("已完成 {} 个文件", s.files.len()),
-            transferred: s.bytes,
-            total: s.bytes.max(1),
-            status: "传输完成".into(),
-            done: true,
-            failed: false,
-            show_popup,
-        },
-        TransferEvent::Cancelled => TransferSnapshot {
-            direction: direction.into(),
-            filename: "已取消".into(),
-            transferred: 0,
-            total: 1,
-            status: "已取消".into(),
-            done: true,
-            failed: true,
-            show_popup,
-        },
-        TransferEvent::Failed(e) => TransferSnapshot {
-            direction: direction.into(),
-            filename: "传输失败".into(),
-            transferred: 0,
-            total: 1,
-            status: e.clone(),
-            done: true,
-            failed: true,
-            show_popup,
-        },
+        } => make(
+            filename.clone(),
+            *transferred,
+            (*total).max(1),
+            format!("正在传输 ({file_index}/{file_count})"),
+            false,
+            false,
+        ),
+        TransferEvent::FileComplete(f) => make(
+            f.info.name.clone(),
+            f.info.size,
+            f.info.size.max(1),
+            "文件已完成".into(),
+            false,
+            false,
+        ),
+        TransferEvent::Complete(s) => make(
+            format!("已完成 {} 个文件", s.files.len()),
+            s.bytes,
+            s.bytes.max(1),
+            "传输完成".into(),
+            true,
+            false,
+        ),
+        TransferEvent::Cancelled => make("已取消".into(), 0, 1, "已取消".into(), true, true),
+        TransferEvent::Failed(e) => make("传输失败".into(), 0, 1, e.clone(), true, true),
     }
 }
 
@@ -6100,6 +6344,52 @@ pub fn format_bytes(bytes: u64) -> String {
     } else {
         format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
     }
+}
+
+pub fn format_transfer_speed(bytes_per_sec: u64, unit: mi_core::TransferSpeedUnit) -> String {
+    match unit {
+        mi_core::TransferSpeedUnit::MbPerSec => {
+            if bytes_per_sec < 1024 {
+                format!("{bytes_per_sec} B/s")
+            } else if bytes_per_sec < 1024 * 1024 {
+                format!("{:.1} KB/s", bytes_per_sec as f64 / 1024.0)
+            } else {
+                let mib = bytes_per_sec as f64 / (1024.0 * 1024.0);
+                if mib >= 100.0 {
+                    format!("{mib:.1} MB/s")
+                } else {
+                    format!("{mib:.2} MB/s")
+                }
+            }
+        }
+        mi_core::TransferSpeedUnit::Mbps => {
+            let bps = bytes_per_sec as f64 * 8.0;
+            if bps < 1000.0 {
+                format!("{bps:.0} bps")
+            } else if bps < 1_000_000.0 {
+                format!("{:.1} Kbps", bps / 1000.0)
+            } else {
+                let mbps = bps / 1_000_000.0;
+                if mbps >= 100.0 {
+                    format!("{mbps:.1} Mbps")
+                } else {
+                    format!("{mbps:.2} Mbps")
+                }
+            }
+        }
+    }
+}
+
+pub fn format_transfer_size_progress(transferred: u64, total: u64) -> String {
+    format!(
+        "{} / {}",
+        format_bytes(transferred.min(total)),
+        format_bytes(total)
+    )
+}
+
+pub fn transfer_has_meaningful_size(tr: &TransferSnapshot) -> bool {
+    !tr.failed && (tr.total > 1 || tr.transferred > 0)
 }
 
 fn image_hash(width: usize, height: usize, bytes: &[u8]) -> u64 {
@@ -7461,47 +7751,6 @@ mod tests {
     }
 
     #[test]
-    fn should_cycle_ble_watcher_is_more_aggressive_in_foreground() {
-        let idle = mi_core::ble::BleWatcherStats::default();
-        assert_eq!(
-            should_cycle_ble_watcher(true, idle, Duration::from_secs(3)),
-            (false, true)
-        );
-        assert_eq!(
-            should_cycle_ble_watcher(true, idle, Duration::from_secs(4)),
-            (true, true)
-        );
-        assert_eq!(
-            should_cycle_ble_watcher(false, idle, Duration::from_secs(11)),
-            (false, true)
-        );
-        assert_eq!(
-            should_cycle_ble_watcher(false, idle, Duration::from_secs(12)),
-            (true, true)
-        );
-
-        let active_lyra = mi_core::ble::BleWatcherStats {
-            raw_ads: 10,
-            lyra_ads: 3,
-            ms_since_last_raw: Some(500),
-            ms_since_last_lyra: Some(800),
-            ..Default::default()
-        };
-        assert_eq!(
-            should_cycle_ble_watcher(false, active_lyra, Duration::from_secs(60)),
-            (false, false)
-        );
-        assert_eq!(
-            should_cycle_ble_watcher(true, active_lyra, Duration::from_secs(7)),
-            (false, false)
-        );
-        assert_eq!(
-            should_cycle_ble_watcher(true, active_lyra, Duration::from_secs(8)),
-            (true, false)
-        );
-    }
-
-    #[test]
     fn cb_peer_key_promotion_covers_pre_and_post_registration() {
         let old_key: PeerKey = (Ipv4Addr::new(192, 168, 1, 50), 54321);
         let new_key: PeerKey = (Ipv4Addr::new(192, 168, 1, 50), 39000);
@@ -7549,11 +7798,348 @@ mod tests {
         let phone_p2p = build_lan_connect_options("MyPC".into(), false, true, Some(&wlan));
         assert!(phone_p2p.wifi_capabilities.is_some());
         assert!(phone_p2p.prefer_p2p_upgrade);
+        assert!(phone_p2p.wlan_occupied);
 
         // PC peer + WLAN: never advertise P2P or gc_capable.
         let pc_peer = build_lan_connect_options("MyPC".into(), true, true, Some(&wlan));
         assert!(pc_peer.wifi_capabilities.is_none());
         assert!(pc_peer.p2p_device_address.is_none());
         assert!(!pc_peer.prefer_p2p_upgrade);
+    }
+
+    #[test]
+    fn transfer_speed_tracker_and_formatters_work_across_multi_file_batch() {
+        use mi_core::{
+            TransferSpeedUnit,
+            mishare::{FileInfo, TransferSummary, TransferredFile},
+        };
+
+        let mut tracker = TransferSpeedTracker::default();
+        let t0 = Instant::now();
+        assert_eq!(tracker.on_event(&TransferEvent::Preparing, t0), None);
+        assert_eq!(
+            tracker.on_event(
+                &TransferEvent::Progress {
+                    filename: "a.bin".into(),
+                    transferred: 0,
+                    total: 100 * 1024 * 1024,
+                    file_index: 1,
+                    file_count: 2,
+                },
+                t0,
+            ),
+            None
+        );
+
+        let s1 = tracker
+            .on_event(
+                &TransferEvent::Progress {
+                    filename: "a.bin".into(),
+                    transferred: 10 * 1024 * 1024,
+                    total: 100 * 1024 * 1024,
+                    file_index: 1,
+                    file_count: 2,
+                },
+                t0 + Duration::from_millis(500),
+            )
+            .expect("speed after 500ms");
+        assert!(
+            (19 * 1024 * 1024..=21 * 1024 * 1024).contains(&s1),
+            "unexpected speed {s1}"
+        );
+
+        // FileComplete carries single-file size, not batch total; must not corrupt rate.
+        let fc = tracker.on_event(
+            &TransferEvent::FileComplete(TransferredFile {
+                info: FileInfo {
+                    id: "1".into(),
+                    name: "a.bin".into(),
+                    size: 1024,
+                    mime_type: String::new(),
+                    hash: String::new(),
+                },
+                path: PathBuf::from("a.bin"),
+            }),
+            t0 + Duration::from_millis(520),
+        );
+        assert_eq!(fc, Some(s1));
+
+        let avg = tracker
+            .on_event(
+                &TransferEvent::Complete(TransferSummary {
+                    files: Vec::new(),
+                    bytes: 40 * 1024 * 1024,
+                }),
+                t0 + Duration::from_secs(2),
+            )
+            .expect("average speed on Complete");
+        assert!(
+            (19 * 1024 * 1024..=21 * 1024 * 1024).contains(&avg),
+            "unexpected avg {avg}"
+        );
+
+        assert_eq!(
+            tracker.on_event(&TransferEvent::Cancelled, t0 + Duration::from_secs(3)),
+            None
+        );
+
+        assert_eq!(
+            format_transfer_speed(512, TransferSpeedUnit::MbPerSec),
+            "512 B/s"
+        );
+        assert_eq!(
+            format_transfer_speed(2048, TransferSpeedUnit::MbPerSec),
+            "2.0 KB/s"
+        );
+        assert_eq!(
+            format_transfer_speed(10 * 1024 * 1024, TransferSpeedUnit::MbPerSec),
+            "10.00 MB/s"
+        );
+        assert_eq!(
+            format_transfer_speed(120 * 1024 * 1024, TransferSpeedUnit::MbPerSec),
+            "120.0 MB/s"
+        );
+        assert_eq!(
+            format_transfer_speed(100, TransferSpeedUnit::Mbps),
+            "800 bps"
+        );
+        assert_eq!(
+            format_transfer_speed(25_000, TransferSpeedUnit::Mbps),
+            "200.0 Kbps"
+        );
+        assert_eq!(
+            format_transfer_speed(10 * 1024 * 1024, TransferSpeedUnit::Mbps),
+            "83.89 Mbps"
+        );
+        assert_eq!(
+            format_transfer_speed(20_000_000, TransferSpeedUnit::Mbps),
+            "160.0 Mbps"
+        );
+
+        assert_eq!(
+            format_transfer_size_progress(5 * 1024 * 1024, 10 * 1024 * 1024),
+            "5.00 MB / 10.00 MB"
+        );
+        assert_eq!(format_transfer_size_progress(200, 100), "100 B / 100 B");
+
+        let placeholder = map_transfer_event(
+            "发送",
+            &TransferEvent::Preparing,
+            TransferDisplayPrefs {
+                show_popup: true,
+                show_speed: true,
+                speed_unit: TransferSpeedUnit::MbPerSec,
+                show_size: true,
+            },
+            None,
+        );
+        assert!(!transfer_has_meaningful_size(&placeholder));
+    }
+}
+// BLE only wakes the existing authenticated transport. Never parse an endpoint from an advertisement.
+fn ble_route(prior: &DeviceEndpoint, current: Option<&DeviceEndpoint>, age: Duration,
+             connected: bool, interfaces: &[Ipv4Addr],
+             route: impl Fn(Ipv4Addr,u16)->Option<Ipv4Addr>) -> Option<DeviceEndpoint> {
+    if connected || age>=Duration::from_secs(1800) || prior.instance.is_empty() {return None;}
+    for candidate in current.into_iter().chain(std::iter::once(prior)) {
+        if candidate.instance!=prior.instance || !candidate.ip.is_private() || candidate.port==0
+            || candidate.ip.octets()[..3]==[192,168,49] || interfaces.contains(&candidate.ip)
+            || !mi_core::config::is_phone_device_type(candidate.device_type) {continue;}
+        let Some(ip)=route(candidate.ip,candidate.port) else {continue};
+        if !interfaces.contains(&ip) || ip.is_loopback() || ip.is_unspecified(){continue;}
+        let mut ep=candidate.clone();
+        ep.local_ip=ip;
+        return Some(ep);
+    }
+    None
+}
+
+fn ble_identity_matches(expected: Option<&str>, actual: &str) -> bool {
+    !actual.is_empty() && expected == Some(actual)
+}
+
+fn owns_ble_attempt(expected:u64,actual:Option<u64>)->bool {actual==Some(expected)}
+
+#[derive(Default)]
+struct BleWindow {
+    last_signal: Option<Instant>,
+    deadline:Option<Instant>,
+    next:Option<Instant>,
+    tried:BTreeSet<PeerKey>,
+}
+impl BleWindow {
+    fn network_changed(&mut self, now: Instant) -> bool {
+        let Some(signal) = self.last_signal else {return false};
+        let expires = signal + Duration::from_secs(45);
+        if now >= expires {return false;}
+        self.deadline = Some(expires.min(now + Duration::from_secs(15)));
+        self.next = None;
+        self.tried.clear();
+        true
+    }
+
+    fn open(&mut self,now:Instant) {
+        self.last_signal = Some(now);
+        self.deadline=Some(now+Duration::from_secs(15));
+        self.next=None;
+        self.tried.clear();
+    }
+    fn due(&mut self,now:Instant)->bool {
+        if self.deadline.is_none_or(|t|now>=t) || self.next.is_some_and(|t|now<t) {return false;}
+        self.next=Some(now+Duration::from_secs(1));
+        true
+    }
+    fn can_try(&self,key:PeerKey,now:Instant)->bool {
+        self.deadline.is_some_and(|t|now<t) && !self.tried.contains(&key)
+    }
+}
+
+#[cfg(test)]
+mod ble_route_tests {
+    use super::*;
+    #[test]
+    fn fresh_signal_can_recheck_route_without_extending_presence() {
+        let now = Instant::now();
+        let mut w = BleWindow::default();
+        let key = (Ipv4Addr::new(10,0,0,10),1234);
+        assert!(!w.network_changed(now));
+        w.open(now);
+        w.tried.insert(key);
+        assert!(w.network_changed(now + Duration::from_secs(35)));
+        assert!(w.can_try(key, now + Duration::from_secs(36)));
+        assert!(!w.can_try(key, now + Duration::from_secs(45)));
+        assert!(!w.network_changed(now + Duration::from_secs(46)));
+        assert!(ble_identity_matches(Some("A"), "A"));
+        assert!(!ble_identity_matches(Some("A"), "B"));
+        assert!(!ble_identity_matches(Some(""), ""));
+        assert!(!ble_identity_matches(None, "A"));
+    }
+
+    #[test]
+    fn wake_expires_and_never_owns_a_replacement() {
+        let mut w=BleWindow::default();
+        let t=Instant::now();
+        assert!(!w.due(t));
+        w.open(t);
+        assert!(w.due(t));
+        assert!(!w.due(t));
+        assert!(w.due(t+Duration::from_secs(2)));
+        assert!(!w.due(t+Duration::from_secs(15)));
+        assert!(owns_ble_attempt(42,Some(42)));
+        assert!(!owns_ble_attempt(42,Some(43)));
+        assert!(!owns_ble_attempt(42,None));
+    }
+    #[test]
+    fn failed_current_port_falls_back_once_per_signal() {
+        let nic=Ipv4Addr::new(10,0,1,2);
+        let mut prior=DeviceEndpoint::new(nic,Ipv4Addr::new(10,0,2,3),1234);
+        prior.instance="test".into();
+        prior.device_type=1;
+        let mut current=prior.clone();
+        current.port=5678;
+        let t=Instant::now();
+        let mut w=BleWindow::default();
+        let select=|w:&BleWindow|ble_route(&prior,Some(&current),Duration::ZERO,false,&[nic],
+            |ip,port|w.can_try((ip,port),t).then_some(nic));
+        w.open(t);
+        assert_eq!(select(&w).unwrap().port,5678);
+        w.tried.insert((current.ip,current.port));
+        assert_eq!(select(&w).unwrap().port,1234);
+        w.tried.insert((prior.ip,prior.port));
+        assert!(select(&w).is_none());
+        w.open(t);
+        assert_eq!(select(&w).unwrap().port,5678);
+    }
+    #[test]
+    fn active_mirror_slot_prevents_duplicate_and_allows_clean_switch() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let slot = ActiveMirrorSlot::default();
+            let p1 = (Ipv4Addr::new(192, 168, 1, 20), 50001);
+            let p2 = (Ipv4Addr::new(192, 168, 1, 21), 50002);
+            let (tx1, _rx1) = tokio::sync::watch::channel(false);
+            let pid1 = Arc::new(AtomicU32::new(0));
+            let g1 = slot
+                .try_claim(p1, "inst-1".into(), "Phone 1".into(), pid1.clone(), tx1, |_| {})
+                .expect("first claim succeeds");
+            assert!(slot.is_active());
+            assert!(slot.matches_device(p1, Some("inst-1")));
+            assert!(slot.is_connecting_within(Duration::from_secs(5)));
+
+            // Duplicate claim for same or another device while active must fail.
+            let (tx_dup, _) = tokio::sync::watch::channel(false);
+            assert!(
+                slot.try_claim(p2, "inst-2".into(), "Phone 2".into(), Arc::new(AtomicU32::new(0)), tx_dup, |_| {})
+                    .is_none()
+            );
+
+            // Dropping guard clears slot cleanly so switching to Phone 2 succeeds.
+            drop(g1);
+            assert!(!slot.is_active());
+            let (tx2, _) = tokio::sync::watch::channel(false);
+            let g2 = slot
+                .try_claim(p2, "inst-2".into(), "Phone 2".into(), Arc::new(AtomicU32::new(0)), tx2, |_| {})
+                .expect("second claim succeeds after release");
+            assert!(slot.matches_device(p2, Some("inst-2")));
+            drop(g2);
+            assert!(!slot.is_active());
+        });
+    }
+
+    #[test]
+    fn mirror_session_loop_exits_when_mirror_rx_closes() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (mirror_tx, mirror_rx) = tmpsc::channel::<mi_core::mirror::MirrorEvent>(4);
+            let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+            drop(mirror_tx);
+            let dummy_mirror = mi_core::mirror::MirrorSession::closed_for_test();
+            let reason = tokio::time::timeout(
+                Duration::from_secs(2),
+                run_mirror_session_loop(
+                    dummy_mirror,
+                    mirror_rx,
+                    None,
+                    "SyntheticPhone".into(),
+                    Ipv4Addr::new(127, 0, 0, 1),
+                    Ipv4Addr::new(127, 0, 0, 1),
+                    PathBuf::from("nonexistent.exe"),
+                    PathBuf::from("."),
+                    Arc::new(AtomicU32::new(0)),
+                    cancel_rx,
+                    false,
+                    |_| {},
+                ),
+            )
+            .await
+            .expect("mirror loop must exit promptly when mirror_rx closes");
+            assert_eq!(reason, "cast_channel_eof");
+        });
+    }
+
+    #[test]
+    fn routed_phone_switch_and_fallback() {
+        let nic=Ipv4Addr::new(192,168,2,4);
+        let mut old=DeviceEndpoint::new(Ipv4Addr::new(192,168,1,4),Ipv4Addr::new(192,168,1,9),1234);
+        old.instance="synthetic".into();
+        old.device_type=1;
+        let mut new=old.clone();
+        new.ip=Ipv4Addr::new(10,1,2,3);
+        let choose=|age,live,unreachable|ble_route(&old,Some(&new),Duration::from_secs(age),live,&[nic],
+            |ip,_| if ip==new.ip && unreachable {None} else {Some(nic)});
+        assert_eq!(choose(0,false,false).unwrap().ip,new.ip);
+        let fallback=choose(3,false,true).unwrap();
+        assert_eq!((fallback.ip,fallback.local_ip),(old.ip,nic));
+        assert!(choose(1800,false,false).is_none());
+        assert!(choose(1,true,false).is_none());
+        assert!(ble_route(&old,None,Duration::ZERO,false,&[],|_,_|Some(nic)).is_none());
+        new.ip=Ipv4Addr::new(8,8,8,8);
+        assert!(ble_route(&new,None,Duration::ZERO,false,&[nic],|_,_|panic!("public route")).is_none());
     }
 }

@@ -81,7 +81,6 @@ impl SessionState {
 
 fn kind_label(kind: LinkKind) -> &'static str {
     match kind {
-        LinkKind::Ble => "BLE",
         LinkKind::Lan => "LAN",
         LinkKind::Direct => "Wi-Fi Direct",
     }
