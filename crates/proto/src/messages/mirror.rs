@@ -189,18 +189,29 @@ pub fn mouse_input(
     y: i32,
     scroll: i32,
 ) -> Vec<u8> {
+    // Field presence is semantic for ProtoMouse: `action = 0` is LeftDown,
+    // `state = 0` is a button release and `x/y = 0` is the top/left edge, so
+    // these fields must always be on the wire instead of being omitted as
+    // proto2 defaults. `scroll` stays omitted when zero.
     frame_msg(
         TYPE_MOUSE,
         &pb::MouseInputMsg {
-            session_id: (session_id != 0).then_some(session_id),
-            screen_id: (screen_id != 0).then_some(screen_id),
-            action: (action != 0).then_some(action),
-            state: (state != 0).then_some(state),
-            x: (x != 0).then_some(x),
-            y: (y != 0).then_some(y),
+            session_id: Some(session_id),
+            screen_id: Some(screen_id),
+            action: Some(action),
+            state: Some(state),
+            x: Some(x),
+            y: Some(y),
             scroll: (scroll != 0).then_some(scroll),
+            event_time: Some(now_millis()),
         },
     )
+}
+
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 pub fn key_input(session_id: u64, screen_id: u32, code: u32, meta: u32, down: bool) -> Vec<u8> {

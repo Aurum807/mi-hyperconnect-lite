@@ -283,6 +283,34 @@ mod tests {
     }
 
     #[test]
+    fn mouse_input_preserves_zero_action_state_and_origin() {
+        let raw = mirror_msg::mouse_input(0, 0, 0, 0, 0, 0, 0);
+        let mut dec = FrameDecoder::default();
+        let frames = dec.feed(&raw).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].message_type, mirror_msg::TYPE_MOUSE);
+        let pb = super::mirror::MouseInputMsg::decode(frames[0].payload.as_slice()).unwrap();
+        assert_eq!(pb.session_id, Some(0));
+        assert_eq!(pb.screen_id, Some(0));
+        assert_eq!(pb.action, Some(0));
+        assert_eq!(pb.state, Some(0));
+        assert_eq!(pb.x, Some(0));
+        assert_eq!(pb.y, Some(0));
+        assert_eq!(pb.scroll, None);
+        assert!(pb.event_time.is_some());
+
+        let raw = mirror_msg::mouse_input(7, 2, 1, 0, 300, 700, 0);
+        let frames = dec.feed(&raw).unwrap();
+        let pb = super::mirror::MouseInputMsg::decode(frames[0].payload.as_slice()).unwrap();
+        assert_eq!(pb.session_id, Some(7));
+        assert_eq!(pb.screen_id, Some(2));
+        assert_eq!(pb.action, Some(1));
+        assert_eq!(pb.state, Some(0));
+        assert_eq!(pb.x, Some(300));
+        assert_eq!(pb.y, Some(700));
+    }
+
+    #[test]
     fn explicit_zero_discriminators_in_features() {
         // Clipboard TextRequest has kind = 0 and must emit field 1 explicitly.
         let clip_raw = ClipboardEnvelope {

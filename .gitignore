@@ -12,3 +12,4 @@ official/
 components.lock.json
 
 /module-cache/
+tmp/
