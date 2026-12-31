@@ -73,23 +73,25 @@ enum UpdateDownloadMsg {
     Done(Result<DownloadResult, String>),
 }
 
-pub fn demo_release_info() -> ReleaseInfo {
+pub fn local_release_info(version: &str) -> ReleaseInfo {
     ReleaseInfo {
-        tag: "v2.5.0".into(),
-        version: "2.5.0".into(),
-        name: "v2.5.0 示例更新".into(),
-        body: "## 更新亮点\n- 新增自动检查更新与国内镜像加速下载\n- 优化局域网与手机个人热点文件传输稳定性\n- 支持用户按需开启高速传输（Wi-Fi 直连）\n\n## 修复内容\n- 修复部分机型在热点场景下发送文件提示连接失败的问题\n- 增强网络接口瞬间波动时的会话容错能力".into(),
-        published_at: "2026-12-23".into(),
+        tag: format!("v{version}"),
+        version: version.into(),
+        name: format!("小米互联轻量版 v{version}"),
+        body: "## 妙享桌面
+- 从托盘菜单选择设备，即可开始投屏。
+- 底部导航三键可设为常显，也可随鼠标靠近边缘展开。
+
+## 文件传输
+- 优化切换 Wi-Fi 或有线网络后的设备发现。
+- 高速传输新增连接选项，可按网络环境选择直连方式。
+
+## 设置与更新
+- 支持便携模式和自定义数据目录。
+- 新版启动时自动接管旧版，应用内更新成功后显示本次改动。".into(),
+        published_at: String::new(),
         html_url: updater::GITHUB_RELEASES_PAGE.into(),
-        asset: Some(updater::ReleaseAsset {
-            name: updater::expected_asset_name().into(),
-            url: format!(
-                "{}v2.5.0/{}",
-                updater::ALLOWED_DOWNLOAD_PREFIX,
-                updater::expected_asset_name()
-            ),
-            size: 5_600_000,
-        }),
+        asset: None,
         checksums_url: None,
     }
 }
@@ -129,6 +131,7 @@ enum SettingsSubPage {
     PhoneCamera,
     Modules,
     LanPcTransfer,
+    TrayMenu,
 }
 
 #[derive(Clone, Copy)]
@@ -158,6 +161,7 @@ enum ModuleOpEvent {
 
 enum FileDialogRequest {
     ReceiveDir,
+    DataDir,
     SendFiles,
     SendFolder,
     ModuleZip {
@@ -173,6 +177,7 @@ enum FileDialogRequest {
 
 enum FileDialogResult {
     ReceiveDir(Option<PathBuf>),
+    DataDir(Option<PathBuf>),
     SendFiles(Option<Vec<PathBuf>>),
     SendFolder(Option<PathBuf>),
     ModuleZip {
@@ -356,6 +361,13 @@ pub struct MiApp {
     settings_scroll_active_at: Option<std::time::Instant>,
     phone_ext_active: std::collections::BTreeMap<String, String>,
     file_dialog_rx: Option<std::sync::mpsc::Receiver<FileDialogResult>>,
+    tray_tracker: crate::tray_state::TrayStateTracker,
+    storage_migrate_data: bool,
+    storage_busy: bool,
+    storage_status: Option<(bool, String)>,
+    storage_warnings: Vec<String>,
+    storage_recovery_rx:
+        Option<std::sync::mpsc::Receiver<Result<mi_core::storage::MigrationOutcome, String>>>,
 }
 
 impl MiApp {
@@ -363,6 +375,7 @@ impl MiApp {
         cc: &eframe::CreationContext<'_>,
         config: AppConfig,
         initial_screen: Screen,
+        initial_subpage: Option<&str>,
         preview_step: Option<u8>,
         initial_send_files: Vec<PathBuf>,
         send_mode: SendUiMode,
@@ -372,6 +385,14 @@ impl MiApp {
         let feature_hub_mode = config.setup_completed && preview_step.is_none();
         let path_text = config.receive_dir.display().to_string();
         let device_name_text = config.device_name.clone();
+        let initial_sub_page = match initial_subpage {
+            Some("local") => SettingsSubPage::Local,
+            Some("mirror") => SettingsSubPage::Mirror,
+            Some("modules") => SettingsSubPage::Modules,
+            Some("tray_menu") => SettingsSubPage::TrayMenu,
+            _ => SettingsSubPage::Main,
+        };
+        let tray_tracker = crate::tray_state::TrayStateTracker::from_config(&config);
 
         let (account, qr_status, session_status, devices) = if preview_mode {
             let demo_acc = AccountRecord {
@@ -480,9 +501,9 @@ impl MiApp {
                         }
                         let tr = if config.show_tray_icon {
                             let ctx_wake = cc.egui_ctx.clone();
-                            AppTray::new(
+                            AppTray::new_with_snapshot(
                                 Arc::new(move || ctx_wake.request_repaint()),
-                                config.tray_open_mode,
+                                tray_tracker.build_snapshot(),
                             )
                             .ok()
                         } else {
@@ -546,7 +567,7 @@ impl MiApp {
         let initial_ppp = cc.egui_ctx.pixels_per_point();
         let mut app = Self {
             screen: initial_screen,
-            settings_sub_page: SettingsSubPage::Main,
+            settings_sub_page: initial_sub_page,
             settings_page_anim: None,
             anim_suppress_nav: false,
             config,
@@ -574,7 +595,7 @@ impl MiApp {
             logs: {
                 let mut logs = VecDeque::from([format!(
                     "小米互联轻量版 v{}（纯 Rust 原生协议）已启动",
-                    env!("CARGO_PKG_VERSION")
+                    mi_core::APP_VERSION
                 )]);
                 if let Some(err) = ipc_fallback_err {
                     logs.push_back(err);
@@ -646,8 +667,7 @@ impl MiApp {
             module_update_available: None,
             module_remove_runtime_on_uninstall: false,
             module_status_banner: None,
-            module_states: mi_core::modules::BUILTIN_MODULES
-                .iter()
+            module_states: mi_core::modules::visible_modules()
                 .map(|m| (m.id, mi_core::modules::inspect_module(m.id)))
                 .collect(),
             module_states_at: std::time::Instant::now(),
@@ -656,6 +676,12 @@ impl MiApp {
             settings_scroll_active_at: None,
             phone_ext_active: std::collections::BTreeMap::new(),
             file_dialog_rx: None,
+            tray_tracker,
+            storage_migrate_data: true,
+            storage_busy: false,
+            storage_status: None,
+            storage_warnings: Vec::new(),
+            storage_recovery_rx: None,
         };
         if !preview_mode && initial_screen != Screen::SendFiles {
             app.start_update_check(&cc.egui_ctx, false);
@@ -963,8 +989,48 @@ impl MiApp {
                     }
                 }
                 DaemonEvent::QrStatus(s) => self.qr_status = s,
-                DaemonEvent::DevicesUpdated(list) => self.devices = list,
-                DaemonEvent::ConnectedPeersUpdated(keys) => self.connected_peers = keys,
+                DaemonEvent::DevicesUpdated(list) => {
+                    self.devices = list.clone();
+                    self.tray_tracker.set_devices(list);
+                    if let Some(tray) = &mut self.tray {
+                        tray.update_snapshot(self.tray_tracker.build_snapshot());
+                    }
+                }
+                DaemonEvent::ConnectedPeersUpdated(keys) => {
+                    self.connected_peers = keys.clone();
+                    self.tray_tracker.set_connected_peers(keys);
+                    if let Some(tray) = &mut self.tray {
+                        tray.update_snapshot(self.tray_tracker.build_snapshot());
+                    }
+                }
+                DaemonEvent::ConnectingPeersUpdated(keys) => {
+                    self.tray_tracker.set_connecting_peers(keys);
+                    if let Some(tray) = &mut self.tray {
+                        tray.update_snapshot(self.tray_tracker.build_snapshot());
+                    }
+                }
+                DaemonEvent::ConfigUpdated(cfg) => {
+                    self.path_text = cfg.receive_dir.display().to_string();
+                    self.device_name_text = cfg.device_name.clone();
+                    self.config = cfg;
+                    self.tray_tracker.apply_config(&self.config);
+                    if let Some(tray) = &mut self.tray {
+                        tray.update_snapshot(self.tray_tracker.build_snapshot());
+                    }
+                }
+                DaemonEvent::StorageMigrationResult {
+                    ok,
+                    message,
+                    warnings,
+                    ..
+                } => {
+                    self.storage_busy = false;
+                    self.storage_status = Some((ok, message));
+                    self.storage_warnings = warnings;
+                    if ok {
+                        let _ = paths::reload_storage();
+                    }
+                }
                 DaemonEvent::AppendSendFiles(paths) => {
                     // External appends (e.g. Explorer right-click) are kept
                     // even while a send is in flight: the success terminal
@@ -1026,12 +1092,27 @@ impl MiApp {
                 DaemonEvent::MirrorStateChanged {
                     active,
                     device_name,
+                    peer_key,
+                    device_instance,
+                    connecting,
                 } => {
                     if active {
                         self.mirror_problem = None;
                     }
                     self.mirror_active = active;
-                    self.mirror_device_name = device_name;
+                    self.mirror_device_name = device_name.clone();
+                    let stable_mirror_key = device_instance
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| peer_key.map(|(ip, port)| format!("{ip}:{port}")));
+                    self.tray_tracker.set_mirror_state(
+                        active,
+                        connecting,
+                        stable_mirror_key,
+                        device_name,
+                    );
+                    if let Some(tray) = &mut self.tray {
+                        tray.update_snapshot(self.tray_tracker.build_snapshot());
+                    }
                 }
                 DaemonEvent::PhoneExtensionStateChanged {
                     id,
@@ -1040,9 +1121,14 @@ impl MiApp {
                 } => {
                     if active {
                         self.phone_ext_active
-                            .insert(id, device_name.unwrap_or_else(|| "已连接手机".into()));
+                            .insert(id.clone(), device_name.clone().unwrap_or_else(|| "已连接手机".into()));
                     } else {
                         self.phone_ext_active.remove(&id);
+                    }
+                    self.tray_tracker
+                        .set_extension_state(id, active, device_name);
+                    if let Some(tray) = &mut self.tray {
+                        tray.update_snapshot(self.tray_tracker.build_snapshot());
                     }
                 }
                 DaemonEvent::Log(line) => {
@@ -1086,6 +1172,11 @@ impl MiApp {
     }
 
     fn save_config(&mut self, ctx: &egui::Context) {
+        if paths::is_storage_unavailable() {
+            self.logs
+                .push_back("当前数据目录不可用，已阻止写入配置文件，请先恢复或重选数据目录。".into());
+            return;
+        }
         self.schedule_dir_exists_check(ctx, 0);
         if let Some(d) = &self.daemon {
             if !d.send_reliable(
@@ -1108,13 +1199,15 @@ impl MiApp {
             });
         }
         let is_remote = self.daemon.as_ref().is_some_and(|d| d.is_remote_ipc);
+        self.tray_tracker.apply_config(&self.config);
+        self.tray_tracker.refresh_modules();
         if !is_remote && !self.ipc_blocked {
             if self.tray.is_none() && self.config.show_tray_icon && !self.preview_mode {
                 self.tray_state_mode = self.config.tray_open_mode;
                 let ctx_wake = ctx.clone();
-                self.tray = AppTray::new(
+                self.tray = AppTray::new_with_snapshot(
                     Arc::new(move || ctx_wake.request_repaint()),
-                    self.config.tray_open_mode,
+                    self.tray_tracker.build_snapshot(),
                 )
                 .ok();
             } else if let Some(tray) = &mut self.tray {
@@ -1122,6 +1215,7 @@ impl MiApp {
                     self.tray_state_mode = self.config.tray_open_mode;
                     tray.set_mode(self.config.tray_open_mode);
                 }
+                tray.update_snapshot(self.tray_tracker.build_snapshot());
                 tray.set_visible(self.config.show_tray_icon);
             }
         }
@@ -1162,7 +1256,7 @@ impl MiApp {
     ) {
         let _ = frame;
         let ver = {
-            let v = env!("CARGO_PKG_VERSION");
+            let v = mi_core::APP_VERSION;
             let sha = option_env!("MI_HC_BUILD_SHA").unwrap_or("unknown");
             if sha.is_empty() || sha == "unknown" {
                 format!("v{v}")
@@ -1892,7 +1986,13 @@ impl MiApp {
                         }
 
                         ui.add_space(6.0);
+                        self.render_storage_mode_card(ui, ctx, width, allow_interact);
+                        ui.add_space(6.0);
                     });
+                return;
+            }
+            SettingsSubPage::TrayMenu => {
+                self.render_tray_menu_subpage(ui, ctx, width);
                 return;
             }
             SettingsSubPage::Mirror => {
@@ -2128,8 +2228,7 @@ impl MiApp {
                     interactive_max_y,
                     2,
                 );
-                let installed_count = mi_core::modules::BUILTIN_MODULES
-                    .iter()
+                let installed_count = mi_core::modules::visible_modules()
                     .filter(|m| {
                         !matches!(
                             self.cached_module_state(m.id),
@@ -2137,8 +2236,7 @@ impl MiApp {
                         )
                     })
                     .count();
-                let ready_count = mi_core::modules::BUILTIN_MODULES
-                    .iter()
+                let ready_count = mi_core::modules::visible_modules()
                     .filter(|m| is_module_installed_ready(&self.cached_module_state(m.id)))
                     .count();
                 let (mods_badge, mods_highlight) = compute_extensions_badge(
@@ -2609,9 +2707,10 @@ impl MiApp {
                     allow_interact,
                     interactive_min_y,
                     interactive_max_y,
-                    6,
+                    7,
                 );
-                let sys_rows: [(f32, f32, f32); 6] = [
+                let sys_rows: [(f32, f32, f32); 7] = [
+                    (row_h, row_h, 1.0),
                     (row_h, row_h, 1.0),
                     (row_h, row_h, 1.0),
                     (row_h, row_h, 1.0),
@@ -2619,6 +2718,17 @@ impl MiApp {
                     (row_h, row_h, 1.0),
                     (if cfg!(windows) { row_h } else { 0.0 }, row_h, 1.0),
                 ];
+                let tray_custom_count = self
+                    .config
+                    .tray_custom_slots
+                    .iter()
+                    .filter(|a| **a != mi_core::TrayCustomAction::None)
+                    .count();
+                let tray_custom_badge = match tray_custom_count {
+                    0 => "未添加",
+                    1 => "已选 1 项",
+                    _ => "已选 2 项",
+                };
                 let mut start_fw = false;
                 paint_animated_group_card(
                     ui,
@@ -2688,6 +2798,22 @@ impl MiApp {
                                 &mut self.config.tray_open_mode,
                                 interactive,
                             );
+                        }
+                        5 => {
+                            if paint_nav_row_opt(
+                                rui,
+                                r,
+                                pad,
+                                "自定义右键菜单",
+                                "配置托盘右键菜单附加快捷功能（最多 2 项）",
+                                tray_custom_badge,
+                                tray_custom_count > 0,
+                                "nav_tray_menu",
+                                interactive,
+                            ) {
+                                refresh_mods_on_nav = true;
+                                nav_target = Some(SettingsSubPage::TrayMenu);
+                            }
                         }
                         _ => {
                             #[cfg(windows)]
@@ -3616,8 +3742,7 @@ impl MiApp {
         {
             return;
         }
-        self.module_states = mi_core::modules::BUILTIN_MODULES
-            .iter()
+        self.module_states = mi_core::modules::visible_modules()
             .map(|m| (m.id, mi_core::modules::inspect_module(m.id)))
             .collect();
         self.module_states_at = std::time::Instant::now();
@@ -3996,6 +4121,618 @@ impl MiApp {
             self.module_op_rx = None;
             self.module_status_banner = Some((false, "启动依赖提取线程失败".into()));
         }
+    }
+
+    fn trigger_storage_switch(
+        &mut self,
+        ctx: &egui::Context,
+        mode: mi_core::StorageMode,
+        custom_dir: Option<PathBuf>,
+    ) {
+        if self.storage_busy {
+            return;
+        }
+        let unavailable = paths::is_storage_unavailable();
+        let migrate_data = if unavailable {
+            false
+        } else {
+            self.storage_migrate_data
+        };
+        let conflict_policy = if unavailable && mode == mi_core::StorageMode::Default {
+            mi_core::storage::ConflictPolicy::UseExisting
+        } else {
+            mi_core::storage::ConflictPolicy::Fail
+        };
+        self.storage_busy = true;
+        self.storage_warnings.clear();
+        self.storage_status = Some((true, "正在校验目标目录并执行切换…".into()));
+        if let Some(d) = &self.daemon {
+            if !d.send_reliable(
+                DaemonCommand::SwitchStorageMode {
+                    mode,
+                    custom_dir,
+                    migrate_data,
+                    conflict_policy,
+                },
+                std::time::Duration::from_millis(500),
+            ) {
+                self.storage_busy = false;
+                self.storage_status =
+                    Some((false, "未能向后台服务发送切换请求（IPC 繁忙或已断开）".into()));
+            }
+            ctx.request_repaint();
+            return;
+        }
+        // Recovery fallback when daemon is absent (e.g. target unavailable at launch).
+        let cur_storage = paths::current_storage();
+        let recv_dir = self.config.receive_dir.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.storage_recovery_rx = Some(rx);
+        let ctx_wake = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("mi-storage-switch".into())
+            .spawn(move || {
+                let res = (|| -> anyhow::Result<mi_core::storage::MigrationOutcome> {
+                    let user_boot = paths::user_bootstrap_file()
+                        .ok_or_else(|| anyhow::anyhow!("无法确定默认引导配置路径"))?;
+                    let (target_root, t_cfg, t_data, boot_write, rel_dir) = match mode {
+                        mi_core::StorageMode::Default => {
+                            let dcfg = paths::try_default_config_dir()?;
+                            let ddata = paths::try_default_data_dir()?;
+                            (ddata.clone(), Some(dcfg), Some(ddata), user_boot, None)
+                        }
+                        mi_core::StorageMode::Portable => {
+                            let exe_dir = paths::exe_dir()
+                                .ok_or_else(|| anyhow::anyhow!("无法获取当前程序目录"))?;
+                            let rel = paths::default_portable_dir_name().to_owned();
+                            let root = exe_dir.join(&rel);
+                            let exe_boot = exe_dir.join(paths::BOOTSTRAP_FILE_NAME);
+                            (root, None, None, exe_boot, Some(rel))
+                        }
+                        mi_core::StorageMode::Custom => {
+                            let custom = custom_dir
+                                .ok_or_else(|| anyhow::anyhow!("请先选择有效的自定义数据目录"))?;
+                            (custom, None, None, user_boot, None)
+                        }
+                    };
+                    let journal_path = paths::migration_journal_file()?;
+                    let opts = mi_core::storage::MigrationOptions {
+                        target_mode: mode,
+                        source_config_dir: cur_storage.config_dir,
+                        source_data_dir: cur_storage.data_dir,
+                        target_root,
+                        target_config_dir: t_cfg,
+                        target_data_dir: t_data,
+                        protected_receive_dir: Some(recv_dir),
+                        bootstrap_write_path: boot_write,
+                        exe_bootstrap_path: paths::exe_bootstrap_file(),
+                        exe_portable_flags: paths::exe_portable_flag_paths(),
+                        user_bootstrap_path: paths::user_bootstrap_file(),
+                        portable_relative_dir: rel_dir,
+                        journal_path,
+                        migrate_data,
+                        delete_source_after_verify: false,
+                        conflict_policy,
+                    };
+                    mi_core::storage::migrate_storage(&opts)
+                })()
+                .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(res);
+                ctx_wake.request_repaint();
+            });
+        if spawned.is_err() {
+            self.storage_recovery_rx = None;
+            self.storage_busy = false;
+            self.storage_status = Some((false, "无法启动数据目录切换线程".into()));
+        }
+    }
+
+    fn poll_storage_recovery(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.storage_recovery_rx.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(res) => {
+                self.storage_recovery_rx = None;
+                self.storage_busy = false;
+                match res {
+                    Ok(outcome) => {
+                        let refreshed = paths::reload_storage();
+                        self.storage_warnings = outcome.warnings;
+                        let msg = if outcome.used_existing {
+                            format!(
+                                "已切换至已有 {}（{}），请重启程序完全生效。",
+                                refreshed.mode.label(),
+                                refreshed.data_dir.display()
+                            )
+                        } else {
+                            format!(
+                                "已切换至 {}（共校验迁移 {} 个文件），请重启程序以加载新路径。",
+                                refreshed.mode.label(),
+                                outcome.copied_files
+                            )
+                        };
+                        self.storage_status = Some((true, msg));
+                    }
+                    Err(e) => {
+                        self.storage_status = Some((false, format!("切换失败（已保留原路径）：{e}")));
+                    }
+                }
+                ctx.request_repaint();
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.storage_recovery_rx = None;
+                self.storage_busy = false;
+            }
+        }
+    }
+
+    fn render_storage_mode_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        width: f32,
+        allow_interact: bool,
+    ) {
+        let storage = paths::current_storage();
+        let unavailable = storage.is_unavailable();
+        let pad = 14.0_f32;
+        let inner_w = frame_inner_width(width, pad, 1.0, 200.0);
+        let frame = egui::Frame::NONE
+            .fill(CARD_BG)
+            .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+            .corner_radius(CornerRadius::same(16))
+            .inner_margin(Margin::symmetric(14, 12));
+        frame.show(ui, |ui| {
+            ui.set_width(inner_w);
+            // Header row matching Card 0 & Card 1
+            let (hdr_rect, _) = ui.allocate_exact_size(Vec2::new(inner_w, 20.0), Sense::hover());
+            ui.painter().text(
+                Pos2::new(hdr_rect.left(), hdr_rect.center().y),
+                Align2::LEFT_CENTER,
+                "应用配置与数据目录",
+                FontId::proportional(13.0),
+                TEXT_PRIMARY,
+            );
+            if !unavailable {
+                let open_rect = Rect::from_min_size(
+                    Pos2::new(hdr_rect.right() - 60.0, hdr_rect.top() - 2.0),
+                    Vec2::new(60.0, 24.0),
+                );
+                let open_resp = ui
+                    .interact(open_rect, ui.id().with("open_storage_dir_lnk"), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                ui.painter().text(
+                    Pos2::new(open_rect.right(), open_rect.center().y),
+                    Align2::RIGHT_CENTER,
+                    "打开目录",
+                    FontId::proportional(12.0),
+                    if open_resp.hovered() {
+                        BLUE_HOVER
+                    } else {
+                        BLUE_LINK
+                    },
+                );
+                if open_resp.clicked() {
+                    let _ = std::fs::create_dir_all(&storage.data_dir);
+                    let _ = open::that(&storage.data_dir);
+                }
+            }
+
+            ui.add_space(6.0);
+            // Read-only path display box matching Card 1's input box
+            let path_str = storage.data_dir.display().to_string();
+            let (path_rect, path_resp) =
+                ui.allocate_exact_size(Vec2::new(inner_w, 30.0), Sense::hover());
+            ui.painter()
+                .rect_filled(path_rect, CornerRadius::same(8), Color32::WHITE);
+            ui.painter().rect_stroke(
+                path_rect,
+                CornerRadius::same(8),
+                Stroke::new(1.0_f32, CARD_BORDER),
+                StrokeKind::Inside,
+            );
+            let path_clip = path_rect.shrink2(Vec2::new(10.0, 0.0)).intersect(ui.clip_rect());
+            ui.painter().with_clip_rect(path_clip).text(
+                Pos2::new(path_rect.left() + 10.0, path_rect.center().y),
+                Align2::LEFT_CENTER,
+                &path_str,
+                FontId::proportional(11.6),
+                TEXT_PRIMARY,
+            );
+            path_resp.on_hover_text(&path_str);
+
+            ui.add_space(5.0);
+            if let mi_core::StorageHealth::TargetUnavailable {
+                ref configured_root,
+                ref reason,
+                ..
+            } = storage.health
+            {
+                let warn_frame = egui::Frame::NONE
+                    .fill(Color32::from_rgb(255, 247, 237))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(253, 186, 116)))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(10, 8));
+                warn_frame.show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!("数据目录不可用：{reason}"))
+                            .size(11.2)
+                            .strong()
+                            .color(AMBER),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "原配置路径：{}（未在默认目录静默创建空账号）",
+                            configured_root.display()
+                        ))
+                        .size(10.5)
+                        .color(TEXT_SECONDARY),
+                    );
+                });
+            } else {
+                ui.label(
+                    RichText::new(format!("● 当前模式：{} · 不含接收文件", storage.mode.label()))
+                        .size(10.8)
+                        .color(GREEN_TEXT),
+                );
+            }
+
+            ui.add_space(6.0);
+            // 3 equal-width mode pills matching Card 1's preset buttons directly above
+            let gap = 6.0_f32;
+            let bw = (inner_w - gap * 2.0) / 3.0;
+            let bh = 24.0_f32;
+            let (btn_row, _) = ui.allocate_exact_size(Vec2::new(inner_w, bh), Sense::hover());
+            let modes = [
+                (mi_core::StorageMode::Default, "默认模式"),
+                (mi_core::StorageMode::Portable, "便携模式"),
+                (
+                    mi_core::StorageMode::Custom,
+                    if unavailable {
+                        "重新选择目录..."
+                    } else {
+                        "自定义目录..."
+                    },
+                ),
+            ];
+            let mut pending_switch: Option<(mi_core::StorageMode, Option<PathBuf>)> = None;
+            let mut pick_custom = false;
+            let enabled = allow_interact && !self.storage_busy;
+            for (i, (mode, label)) in modes.into_iter().enumerate() {
+                let br = Rect::from_min_size(
+                    Pos2::new(btn_row.left() + i as f32 * (bw + gap), btn_row.top()),
+                    Vec2::new(bw, bh),
+                );
+                let is_current = !unavailable && storage.mode == mode;
+                let clickable = enabled && (mode == mi_core::StorageMode::Custom || !is_current);
+                let resp = ui.interact(
+                    br,
+                    ui.id().with(("storage_mode_pill", i)),
+                    if clickable {
+                        Sense::click()
+                    } else {
+                        Sense::hover()
+                    },
+                );
+                let resp = if clickable {
+                    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                } else {
+                    resp
+                };
+                if is_current {
+                    ui.painter().rect_filled(
+                        br,
+                        CornerRadius::same(9),
+                        Color32::from_rgb(0xE8, 0xF1, 0xFF),
+                    );
+                    ui.painter().rect_stroke(
+                        br,
+                        CornerRadius::same(9),
+                        Stroke::new(1.0_f32, BLUE),
+                        StrokeKind::Inside,
+                    );
+                    ui.painter().text(
+                        br.center(),
+                        Align2::CENTER_CENTER,
+                        label,
+                        FontId::proportional(11.2),
+                        BLUE_LINK,
+                    );
+                } else if !enabled {
+                    ui.painter()
+                        .rect_filled(br, CornerRadius::same(9), STEP_TRACK_BG);
+                    ui.painter().rect_stroke(
+                        br,
+                        CornerRadius::same(9),
+                        Stroke::new(1.0_f32, CARD_BORDER),
+                        StrokeKind::Inside,
+                    );
+                    ui.painter().text(
+                        br.center(),
+                        Align2::CENTER_CENTER,
+                        label,
+                        FontId::proportional(11.2),
+                        TEXT_MUTED,
+                    );
+                } else {
+                    paint_button_body(
+                        ui,
+                        br,
+                        &resp,
+                        label,
+                        Color32::WHITE,
+                        BTN_SOFT_BG,
+                        TEXT_SECONDARY,
+                        11.2,
+                    );
+                }
+                if clickable && resp.clicked() {
+                    if mode == mi_core::StorageMode::Custom {
+                        pick_custom = true;
+                    } else {
+                        pending_switch = Some((mode, None));
+                    }
+                }
+            }
+            if let Some((mode, custom)) = pending_switch {
+                self.trigger_storage_switch(ctx, mode, custom);
+            } else if pick_custom {
+                self.spawn_file_dialog(ctx, FileDialogRequest::DataDir);
+            }
+
+            ui.add_space(10.0);
+            let (div_rect, _) = ui.allocate_exact_size(Vec2::new(inner_w, 1.0), Sense::hover());
+            ui.painter().line_segment(
+                [div_rect.left_top(), div_rect.right_top()],
+                Stroke::new(1.0_f32, DIVIDER),
+            );
+            ui.add_space(4.0);
+
+            // Nonlinear spring-animated toggle switch matching all Settings toggles
+            let mut migrate = self.storage_migrate_data && !unavailable;
+            let (tg_rect, _) = ui.allocate_exact_size(Vec2::new(inner_w, 40.0), Sense::hover());
+            let tg_interactive = allow_interact && !unavailable && !self.storage_busy;
+            if paint_toggle_row_opt(
+                ui,
+                tg_rect,
+                0.0,
+                "切换时迁移现有配置与数据",
+                "仅迁移配置、账号与扩展，不移动已接收的个人文件",
+                &mut migrate,
+                "tg_storage_migrate",
+                tg_interactive,
+            ) {
+                self.storage_migrate_data = migrate;
+            }
+
+            if let Some((ok, ref msg)) = self.storage_status {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(msg)
+                        .size(10.8)
+                        .color(if ok { GREEN_TEXT } else { RED }),
+                );
+            }
+            for warn in &self.storage_warnings {
+                ui.add_space(2.0);
+                ui.label(RichText::new(format!("提示：{warn}")).size(10.5).color(AMBER));
+            }
+        });
+    }
+
+    fn render_tray_menu_subpage(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, width: f32) {
+        if paint_subpage_header(ui, width, "自定义右键菜单", "sub_back_tray_menu") {
+            self.set_settings_sub_page(SettingsSubPage::Main, ctx);
+            return;
+        }
+        self.refresh_module_states(false);
+        ui.add_space(8.0);
+        if self.config.tray_open_mode == TrayOpenMode::RightClick {
+            let note_frame = egui::Frame::NONE
+                .fill(Color32::from_rgb(255, 247, 237))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(253, 186, 116)))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::symmetric(12, 8));
+            note_frame.show(ui, |ui| {
+                ui.set_width(frame_inner_width(width, 12.0, 1.0, 180.0));
+                ui.label(
+                    RichText::new(
+                        "当前为「右键单击打开设置」，自定义右键菜单仅在「左键双击打开设置」模式下显示。",
+                    )
+                    .size(11.0)
+                    .color(AMBER),
+                );
+            });
+            ui.add_space(8.0);
+        }
+
+        let options: Vec<mi_core::TrayCustomAction> = mi_core::TrayCustomAction::ALL
+            .iter()
+            .copied()
+            .filter(|a| {
+                a.required_module_id().is_none_or(|id| {
+                    mi_core::modules::find_module(id).is_some_and(|m| m.is_visible_on_host())
+                })
+            })
+            .collect();
+        let opt_count = options.len();
+        let pad = 14.0_f32;
+        let allow_interact = !self.anim_suppress_nav;
+        let expanded_id = egui::Id::new("tray_menu_expanded_slot");
+        let expanded_slot: Option<usize> = ui
+            .data(|d| d.get_temp::<Option<usize>>(expanded_id))
+            .flatten();
+
+        let mut opt_raw_t = [0.0_f32; 2];
+        let mut sub_t = [vec![0.0_f32; opt_count], vec![0.0_f32; opt_count]];
+        for slot in 0..2 {
+            let is_open = expanded_slot == Some(slot);
+            let raw = ui.ctx().animate_bool_with_time(
+                egui::Id::new(("tray_menu_opt_reveal", slot)),
+                is_open,
+                if is_open { 0.34 } else { 0.24 },
+            );
+            opt_raw_t[slot] = raw;
+            for (opt_idx, val) in sub_t[slot].iter_mut().enumerate() {
+                *val = staggered_subrow_progress(raw, opt_idx, opt_count, is_open);
+            }
+        }
+        let open_opt_rows = if expanded_slot.is_some() { opt_count } else { 0 };
+        egui::ScrollArea::vertical()
+            .id_salt("tray_menu_subpage_scroll")
+            .show(ui, |ui| {
+                let card_w = ui.available_width().min(width);
+                let (grp_open, grp_t) = settings_group_animated(
+                    ui,
+                    card_w,
+                    "附加右键菜单栏目（最多 2 项）",
+                    true,
+                    allow_interact,
+                    f32::NEG_INFINITY,
+                    f32::INFINITY,
+                    3 + open_opt_rows,
+                );
+                let mut row_specs: Vec<(f32, f32, f32)> = Vec::with_capacity(2 * (1 + opt_count) + 1);
+                for slot in 0..2 {
+                    row_specs.push((44.0, 44.0, 1.0));
+                    for &t in &sub_t[slot] {
+                        row_specs.push((32.0 * t, 32.0, t));
+                    }
+                }
+                row_specs.push((44.0, 44.0, 1.0));
+
+                let old_slots = self.config.tray_custom_slots;
+                let mut next_expanded = expanded_slot;
+                let stride = 1 + opt_count;
+                let footer_idx = 2 * stride;
+
+                paint_animated_group_card(
+                    ui,
+                    card_w,
+                    "grp_tray_menu_custom",
+                    grp_open,
+                    grp_t,
+                    &row_specs,
+                    14,
+                    allow_interact,
+                    f32::NEG_INFINITY,
+                    f32::INFINITY,
+                    |i, rui, r, interactive| {
+                        if i == footer_idx {
+                            let btn_w = 76.0_f32;
+                            let btn_h = 28.0_f32;
+                            let btn_rect = Rect::from_min_size(
+                                Pos2::new(r.right() - pad - btn_w, r.center().y - btn_h * 0.5),
+                                Vec2::new(btn_w, btn_h),
+                            );
+                            let note_clip = Rect::from_min_max(
+                                Pos2::new(r.left() + pad, r.top()),
+                                Pos2::new((btn_rect.left() - 10.0).max(r.left() + pad), r.bottom()),
+                            )
+                            .intersect(rui.clip_rect());
+                            rui.painter().with_clip_rect(note_clip).text(
+                                Pos2::new(r.left() + pad, r.center().y),
+                                Align2::LEFT_CENTER,
+                                "默认隐藏；扩展项需对应模块就绪后才在菜单中显示。",
+                                FontId::proportional(11.0),
+                                TEXT_MUTED,
+                            );
+                            if paint_primary_action_button(
+                                rui,
+                                btn_rect,
+                                "恢复默认",
+                                "btn_tray_menu_reset",
+                                interactive,
+                            )
+                            .clicked()
+                            {
+                                self.config.tray_custom_slots = [mi_core::TrayCustomAction::None; 2];
+                                next_expanded = None;
+                            }
+                            return;
+                        }
+                        let slot = i / stride;
+                        let sub = i % stride;
+                        if sub == 0 {
+                            let current = self.config.tray_custom_slots[slot];
+                            let title = if slot == 0 { "自定义栏目 1" } else { "自定义栏目 2" };
+                            let desc = if slot == 0 {
+                                "在「传文件」下方新增第 1 个快捷入口"
+                            } else {
+                                "在「传文件」下方新增第 2 个快捷入口"
+                            };
+                            let is_mapped = current != mi_core::TrayCustomAction::None;
+                            if paint_mirror_mouse_key_row(
+                                rui,
+                                r,
+                                pad,
+                                title,
+                                desc,
+                                current.short_label(),
+                                is_mapped,
+                                opt_raw_t[slot],
+                                ("tray_menu_slot_row", slot),
+                                interactive,
+                            ) {
+                                next_expanded = if expanded_slot == Some(slot) {
+                                    None
+                                } else {
+                                    Some(slot)
+                                };
+                            }
+                        } else {
+                            let opt_idx = sub - 1;
+                            let action = options[opt_idx];
+                            let opt_interactive = interactive
+                                && expanded_slot == Some(slot)
+                                && sub_t[slot][opt_idx] >= 0.85;
+                            let selected = self.config.tray_custom_slots[slot] == action;
+                            let label = if let Some(mod_id) = action.required_module_id() {
+                                if is_module_installed_ready(&self.cached_module_state(mod_id)) {
+                                    action.label().to_owned()
+                                } else {
+                                    format!("{}（需先安装模块）", action.label())
+                                }
+                            } else {
+                                action.label().to_owned()
+                            };
+                            if paint_mirror_mouse_option_row(
+                                rui,
+                                r,
+                                pad,
+                                &label,
+                                selected,
+                                ("tray_menu_opt_row", slot, opt_idx),
+                                opt_interactive,
+                            ) {
+                                let mut next_slots = self.config.tray_custom_slots;
+                                next_slots[slot] = action;
+                                // Clear duplicate if user chose the same non-None action in the other slot.
+                                let other = 1 - slot;
+                                if action != mi_core::TrayCustomAction::None
+                                    && next_slots[other] == action
+                                {
+                                    next_slots[other] = mi_core::TrayCustomAction::None;
+                                }
+                                self.config.tray_custom_slots =
+                                    mi_core::config::sanitize_tray_custom_slots(next_slots);
+                                next_expanded = None;
+                            }
+                        }
+                    },
+                );
+                if next_expanded != expanded_slot {
+                    ui.data_mut(|d| d.insert_temp(expanded_id, next_expanded));
+                    ctx.request_repaint();
+                }
+                if old_slots != self.config.tray_custom_slots {
+                    self.save_config(ctx);
+                }
+            });
     }
 
     fn render_mirror_subpage(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, width: f32) {
@@ -4717,15 +5454,13 @@ self.start_official_extract(
                     });
                     ui.add_space(2.0);
                     ui.label(
-                        RichText::new(
-                            "此测试版随附蓝牙发现、通知和相机模块，无需小米安装包。仅妙享桌面缺少运行组件时，才会查找本机安装包或下载约 408 MB。",
-                        )
+                        RichText::new("妙享桌面优先使用本机组件。缺少运行组件时，会查找本机安装包或从小米官网下载约 408 MB 并提取。")
                         .size(10.8)
                         .color(TEXT_MUTED),
                     );
                     ui.add_space(10.0);
 
-                    for (idx, spec) in mi_core::modules::BUILTIN_MODULES.iter().enumerate() {
+                    for (idx, spec) in mi_core::modules::visible_modules().enumerate() {
                         if idx > 0 {
                             ui.add_space(10.0);
                         }
@@ -6777,7 +7512,7 @@ self.start_official_extract(
                             if ui.link("邮件反馈").clicked() {
                                 let _ = open::that(format!(
                                     "mailto:lizijin542@gmail.com?subject=MiHyperConnect%20v{}%20Feedback",
-                                    env!("CARGO_PKG_VERSION")
+                                    mi_core::APP_VERSION
                                 ));
                             }
                         });
@@ -6905,7 +7640,7 @@ self.start_official_extract(
             self.config.update_source = AppConfig::load().update_source;
         }
         let source = self.config.update_source;
-        let current = env!("CARGO_PKG_VERSION").to_owned();
+        let current = mi_core::APP_VERSION.to_owned();
         let (tx, rx) = std::sync::mpsc::channel();
         self.update_check_rx = Some(rx);
         let ctx_wake = ctx.clone();
@@ -7111,7 +7846,7 @@ self.start_official_extract(
                             self.push_log(format!(
                                 "发现新版本 {}（当前 v{}）",
                                 info.tag,
-                                env!("CARGO_PKG_VERSION")
+                                mi_core::APP_VERSION
                             ));
                             self.update_status_banner = None;
                             if manual && let Err(err) = spawn_update_window_process(&info) {
@@ -7238,6 +7973,9 @@ self.start_official_extract(
                     FileDialogRequest::ReceiveDir => {
                         FileDialogResult::ReceiveDir(rfd::FileDialog::new().pick_folder())
                     }
+                    FileDialogRequest::DataDir => {
+                        FileDialogResult::DataDir(rfd::FileDialog::new().pick_folder())
+                    }
                     FileDialogRequest::SendFiles => {
                         FileDialogResult::SendFiles(rfd::FileDialog::new().pick_files())
                     }
@@ -7291,6 +8029,9 @@ self.start_official_extract(
                         self.path_text = dir.display().to_string();
                         self.config.receive_dir = dir;
                         self.save_config(ctx);
+                    }
+                    FileDialogResult::DataDir(Some(dir)) => {
+                        self.trigger_storage_switch(ctx, mi_core::StorageMode::Custom, Some(dir));
                     }
                     FileDialogResult::SendFiles(Some(files)) => {
                         if !self.send_awaiting_result {
@@ -7444,6 +8185,7 @@ pub struct UpdateWindowApp {
     info: ReleaseInfo,
     config: AppConfig,
     preview_mode: bool,
+    installed: bool,
     native_titlebar: bool,
     rounded_applied: bool,
     last_window_w: f32,
@@ -7470,6 +8212,7 @@ impl UpdateWindowApp {
         config: AppConfig,
         info: ReleaseInfo,
         preview_mode: bool,
+        installed: bool,
     ) -> Self {
         install_light_theme_and_fonts(&cc.egui_ctx);
         let native_titlebar = should_use_native_titlebar(&config);
@@ -7480,6 +8223,7 @@ impl UpdateWindowApp {
             info,
             config,
             preview_mode,
+            installed,
             native_titlebar,
             rounded_applied: false,
             last_window_w: initial_w,
@@ -7508,9 +8252,13 @@ impl UpdateWindowApp {
         }
         let info = self.info.clone();
         let source = self.config.update_source;
-        let dest_dir = directories::UserDirs::new()
-            .and_then(|u| u.download_dir().map(PathBuf::from))
-            .unwrap_or_else(|| self.config.receive_dir.clone());
+        let dest_dir = if paths::is_storage_unavailable() {
+            std::env::temp_dir()
+        } else {
+            let d = paths::updates_dir();
+            let _ = std::fs::create_dir_all(&d);
+            d
+        };
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_bg = cancel.clone();
         // Fresh signal per download attempt: a previous thread's guard can only
@@ -7786,7 +8534,7 @@ impl eframe::App for UpdateWindowApp {
                 ui.painter().text(
                     Pos2::new(subtitle_right, row_rect.center().y + 1.0),
                     Align2::RIGHT_CENTER,
-                    format!("{} · 发现新版本", self.info.tag),
+                    format!("{} · {}{}", self.info.tag, if self.installed { "更新日志" } else { "发现新版本" }, if self.preview_mode { "（预览）" } else { "" }),
                     FontId::proportional(12.0),
                     TEXT_MUTED,
                 );
@@ -7833,7 +8581,7 @@ impl eframe::App for UpdateWindowApp {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new(format!("发现新版本 {}", self.info.tag))
+                                RichText::new(format!("{} {}", if self.installed { "已更新至" } else { "发现新版本" }, self.info.tag))
                                     .size(16.0)
                                     .strong()
                                     .color(TEXT_PRIMARY),
@@ -7856,12 +8604,12 @@ impl eframe::App for UpdateWindowApp {
                             .map(|a| format!("  ·  约 {}", format_bytes_mb(a.size)))
                             .unwrap_or_default();
                         ui.label(
-                            RichText::new(format!(
+                            RichText::new(if self.installed { "更新已完成，以下是本次改动。".to_owned() } else { format!(
                                 "当前版本 v{}  →  最新版本 {}{}",
-                                env!("CARGO_PKG_VERSION"),
+                                mi_core::APP_VERSION,
                                 self.info.tag,
                                 size_hint
-                            ))
+                            ) })
                             .size(11.5)
                             .color(TEXT_SECONDARY),
                         );
@@ -7908,17 +8656,18 @@ impl eframe::App for UpdateWindowApp {
                 } else {
                     error_reserve + result_reserve
                 };
-                // 24 (notes Frame inner_margin v) + 12 (gap) + 52 (source slider)
-                // + 12 (gap) + status_reserve + 40 (button row). No extra
-                // slack: the outer frame's 20px inner_margin is the bottom
-                // padding, equal to the left/right/top padding.
-                let reserve_bottom = 24.0 + 12.0 + 52.0 + 12.0 + status_reserve + 40.0;
-                let notes_h = (ui.available_height() - reserve_bottom).max(48.0);
-                Frame::new()
+                let notes_frame = Frame::new()
                     .fill(CARD_BG)
                     .stroke(Stroke::new(1.0_f32, CARD_BORDER))
                     .corner_radius(CornerRadius::same(14))
-                    .inner_margin(Margin::same(12))
+                    .inner_margin(Margin::same(12));
+                // Include both stroke edges and round down to a whole physical pixel.
+                // Otherwise CentralPanel expands beyond the client area at fractional DPI.
+                let footer = 12.0 + 40.0 + if self.installed { 0.0 } else { 64.0 + status_reserve };
+                let remaining = ui.available_height() - notes_frame.total_margin().sum().y - footer;
+                let ppp = ctx.pixels_per_point();
+                let notes_h = ((remaining * ppp).floor() / ppp).max(0.0);
+                notes_frame
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         egui::ScrollArea::vertical()
@@ -7930,6 +8679,15 @@ impl eframe::App for UpdateWindowApp {
                     });
 
                 ui.add_space(12.0);
+
+                if self.installed {
+                    if primary_button(ui, "关闭", w, 40.0).clicked()
+                        || ctx.input(|i| i.key_pressed(egui::Key::Escape))
+                    {
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                    }
+                    return;
+                }
 
                 // Download source slider card (GitHub / 国内镜像源)
                 let (scard, _) = ui.allocate_exact_size(Vec2::new(w, 52.0), Sense::hover());
@@ -8055,7 +8813,7 @@ impl eframe::App for UpdateWindowApp {
                         }
                         ui.add_space(gap);
                         if soft_button(ui, "浏览器打开", Vec2::new(bw, btn_h)).clicked() {
-                            open_browser = true;
+                            open_browser = !self.preview_mode;
                         }
                     } else if installing {
                         // Install prep in background: no second install click,
@@ -8070,7 +8828,7 @@ impl eframe::App for UpdateWindowApp {
                         }
                         ui.add_space(8.0);
                         if soft_button(ui, "浏览器打开", Vec2::new(bw, btn_h)).clicked() {
-                            open_browser = true;
+                            open_browser = !self.preview_mode;
                         }
                     } else if let Some(ref res) = self.dl_result {
                         #[cfg(target_os = "windows")]
@@ -8090,7 +8848,7 @@ impl eframe::App for UpdateWindowApp {
                             }
                             ui.add_space(8.0);
                             if soft_button(ui, "浏览器打开", Vec2::new(bw, btn_h)).clicked() {
-                                open_browser = true;
+                                open_browser = !self.preview_mode;
                             }
                         }
                         #[cfg(not(target_os = "windows"))]
@@ -8101,7 +8859,7 @@ impl eframe::App for UpdateWindowApp {
                             }
                             ui.add_space(gap);
                             if soft_button(ui, "浏览器打开", Vec2::new(bw, btn_h)).clicked() {
-                                open_browser = true;
+                                open_browser = !self.preview_mode;
                             }
                         }
                     } else if self.info.asset.is_some() {
@@ -8111,15 +8869,15 @@ impl eframe::App for UpdateWindowApp {
                             "立即下载"
                         };
                         let bw = (w - gap) * 0.5;
-                        if primary_button(ui, label, bw, btn_h).clicked() {
+                        if primary_button(ui, label, bw, btn_h).clicked() && !self.preview_mode {
                             start_dl = true;
                         }
                         ui.add_space(gap);
                         if soft_button(ui, "浏览器打开", Vec2::new(bw, btn_h)).clicked() {
-                            open_browser = true;
+                            open_browser = !self.preview_mode;
                         }
                     } else if soft_button(ui, "浏览器打开", Vec2::new(w, btn_h)).clicked() {
-                        open_browser = true;
+                        open_browser = !self.preview_mode;
                     }
                 });
                 if start_dl {
@@ -8365,6 +9123,7 @@ impl eframe::App for MiApp {
         self.poll_dir_exists_check(ctx);
         self.poll_updates(ctx);
         self.poll_file_dialog(ctx);
+        self.poll_storage_recovery(ctx);
         self.record_window_pos(ctx);
         if let Some(dirty_at) = self.pos_dirty_at
             && dirty_at.elapsed() >= std::time::Duration::from_millis(450)
@@ -8389,6 +9148,54 @@ impl eframe::App for MiApp {
                     self.navigate(ctx, Screen::Settings, true);
                     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+                TrayAction::ShowHubSubPage(page) => {
+                    self.window_visible
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    self.navigate(ctx, Screen::Settings, true);
+                    let target = match page {
+                        crate::tray::TrayHubPage::Mirror => SettingsSubPage::Mirror,
+                        crate::tray::TrayHubPage::Modules => SettingsSubPage::Modules,
+                        crate::tray::TrayHubPage::TrayMenu => SettingsSubPage::TrayMenu,
+                    };
+                    self.set_settings_sub_page(target, ctx);
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+                TrayAction::SelectMirrorDevice(ep) => {
+                    if let Some(d) = &self.daemon {
+                        let _ = d.tx.try_send(DaemonCommand::StartMirror(ep));
+                    }
+                }
+                TrayAction::StopMirror => {
+                    if let Some(d) = &self.daemon {
+                        let _ = d.tx.try_send(DaemonCommand::StopMirror);
+                    }
+                }
+                TrayAction::RefreshDevices => {
+                    if let Some(d) = &self.daemon {
+                        let _ = d.tx.try_send(DaemonCommand::RefreshDevices);
+                    }
+                }
+                TrayAction::ToggleQuickAction(act) => {
+                    if let Some(d) = &self.daemon {
+                        let _ = d.tx.try_send(DaemonCommand::ToggleQuickSetting(act));
+                    }
+                }
+                TrayAction::TriggerExtension { id, device } => {
+                    if let Some(d) = &self.daemon {
+                        let cmd = if id == "mi-ble" {
+                            DaemonCommand::StartBle
+                        } else {
+                            DaemonCommand::PhoneExtension { id, device }
+                        };
+                        let _ = d.tx.try_send(cmd);
+                    }
+                }
+                TrayAction::SystemPowerEvent { resumed } => {
+                    if let Some(d) = &self.daemon {
+                        let _ = d.tx.try_send(DaemonCommand::SystemPowerEvent { resumed });
+                    }
                 }
                 TrayAction::Quit => {
                     self.persist_window_pos_sync(ctx);

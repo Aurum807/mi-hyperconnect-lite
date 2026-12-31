@@ -480,6 +480,14 @@ impl PhysicalActor {
                                 self.retire_primary().await?;
                                 continue;
                             } else {
+                                tracing::warn!(
+                                    target: "session",
+                                    "[session-diag] session={} stage=idle_timeout link={} elapsed_ms={} limit_ms={}",
+                                    self.session.log_id(),
+                                    self.transport.kind(),
+                                    last.elapsed().as_millis(),
+                                    self.session.inner.options.idle_timeout.as_millis()
+                                );
                                 anyhow::bail!("Physical link timed out: peer offline");
                             }
                         }
@@ -507,9 +515,28 @@ impl PhysicalActor {
                                 anyhow::bail!("P2P Physical link timed out");
                             }
                         }
-                        if self.closing.is_none()
-                            && last_heartbeat.elapsed() >= Duration::from_secs(5)
-                        {
+                        let idle_half = self.session.inner.options.idle_timeout / 2;
+                        let primary_overdue = self
+                            .transport
+                            .last_received()
+                            .is_some_and(|t| t.elapsed() >= idle_half);
+                        let hb_interval = if primary_overdue {
+                            Duration::from_secs(2)
+                        } else {
+                            Duration::from_secs(5)
+                        };
+                        if self.closing.is_none() && last_heartbeat.elapsed() >= hb_interval {
+                            if primary_overdue && self.physical_ready {
+                                tracing::debug!(
+                                    target: "session",
+                                    "[session-diag] session={} stage=heartbeat_probe_overdue link={} idle_ms={}",
+                                    self.session.log_id(),
+                                    self.transport.kind(),
+                                    self.transport
+                                        .last_received()
+                                        .map_or(0, |t| t.elapsed().as_millis())
+                                );
+                            }
                             let uptime = self.started.elapsed().as_millis() as u64;
                             if self.physical_ready && self.transport.is_active() {
                                 match PhysicalFrame::heartbeat(uptime, 1)

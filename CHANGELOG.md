@@ -1,5 +1,31 @@
 # Changelog
 
+## Windows ARM64 v2.7.0（独立发布通道 `arm64-v2.7.0`）
+
+- **基于 `v2.7.0-dev.21` 移植原生 Windows ARM64（`aarch64-pc-windows-msvc`，PE `0xAA64`）**：保留全部最新功能（Issue #45 便携模式与自定义数据目录、Issue #46 圆角托盘菜单与投屏断联修复），工作区 `Cargo.toml` 仍维持 `2.7.0-dev.21`，仅 ARM64 目标通过 `mi_core::APP_VERSION` 独立发布为 `2.7.0`。
+- **独立 ARM64 自动更新通道**：ARM64 应用内更新改查 `/releases?per_page=20` 并仅选取同时附带 `mi-hyperconnect-win-arm64.zip` 与 `SHA256SUMS.txt` 的正式 Release（同版本优先 `arm64-v*`），且 `arm64-v2.7.0` 发布时设置 `make_latest: false`，确保 x64 `releases/latest` 与 `v*` 更新链路完全不受影响。
+- **对接已发布 `mi-mirror-v1.0.2` 并屏蔽未测试扩展**：妙享桌面绑定已发布的 `mi-mirror-win-arm64.zip`（与 x64 `mi-mirror-win64.zip` 共用统一 `mi-mirror-SHA256SUMS.txt`，互不冲突）；在 ARM64 `v2.7.0` 中隐藏、禁用且不内嵌 `mi-notify`、`mi-camera`、`mi-ble`（同步在托盘自定义菜单与后台指令层加固拦截）。
+- **同版本跨架构后台接管**：`daemon.ipc` 新增 `arch` 字段（旧版缺省时回退读取 PE 头），允许原生 ARM64 接管同版本或 `dev` 仿真 x64 后台（自动刷新自启与右键菜单），拒绝 x64 反向接管原生 ARM64，且跨架构接管时保留旧 x64 程序不予删除。
+- **待真机验证**：骁龙 X Elite / X Plus 等 ARM64 实体机运行验证（原生启动/托盘动画、Prism 仿真下 `MiScreenShare.exe` 投屏解码/键鼠映射/底部三键、Wi-Fi Direct 传输及便携目录热插拔）尚未执行。
+
+## v2.7.0-dev.21（本地预览，未发布）
+
+- **Issue #46 妙享桌面托盘快捷方式与自定义右键菜单**：
+  - Windows 托盘在「左键双击打开设置」模式下改为自绘 `UpdateLayeredWindow` + `ab_glyph` 浅色圆角菜单（`16pt` 圆角与设置窗口一致，纯零 GPU 后台运行）；「右键单击打开设置」模式保持直达设置且不弹菜单。
+  - 右键一级菜单包含「妙享桌面」（仅在 `mi-mirror` 已安装时显示，待配置时跳转模块设置）、默认显示的「传文件」、最多 2 个默认隐藏的可自定义栏目、「打开主界面」和「退出小米互联轻量版」。
+  - 点击「妙享桌面」按设置页同款 `240ms` `ease_out_cubic` 滑入/渐隐动画切换至二级菜单；仅展示支持投屏的手机（自动屏蔽平板与电脑），区分「投屏中 / 连接中 / 已连接 / 已发现 / 已断开」，支持多 IP 去重、同名设备稳定 ID 区分、点击刷新列表（保持菜单展开）及结束当前投屏。
+  - 在「启动与系统」新增「自定义右键菜单」二级页面，复用妙享桌面「鼠标快捷操作」同款逐列展开动画；扩展项（通知/相机/BLE）仅在对应模块就绪时显示。
+  - 托盘选择手机时复用现有 `DaemonCommand::StartMirror`、`ActiveMirrorSlot` 与认证会话：已投屏设备优先激活现有窗口，未连接手机自动连接后拉起投屏，支持多设备间安全切换而不中断其他设备会话；新增 `[mirror-diag]` / `[session-diag]` 脱敏诊断日志与 `diagnostics.rs` 计数。
+  - 投屏断联审查与修复：`D-01` cast 通道关闭时立即退出投屏循环；`D-02` 监听底层会话断开事件；`D-04` 替换插件实例前先等待旧任务退出避免管道冲突；`D-05` peer reaper 处理 `TryRecvError::Lagged` 并按设备取消活跃投屏；默认 `idle_timeout` 由 `18s` 调整为 `30s` 并在半超时后加速心跳探测。
+- **Issue #45 便携模式及自定义数据目录**：
+  - 新增 `crates/core/src/storage.rs` 与统一路径解析 `crates/core/src/paths.rs`，支持 **默认模式（AppData）**、**便携模式（程序目录 `portable-data/`）** 与 **自定义目录** 三种模式，以及 `--data-dir` / `--subpage` 启动参数。
+  - 确定性引导解析优先级（不依赖工作目录）：`--data-dir` / `MI_HC_DATA_DIR` > `<程序目录>/storage-bootstrap.json` > `<程序目录>/portable.flag`（或 `portable.txt`）> `<默认目录>/storage-bootstrap.json` > 系统默认 AppData。
+  - 统一管理配置、账号缓存、图标、日志、剪贴板缓存、`p2p_restore.json`、`mirror-nav.state`、`daemon.ipc`、更新缓存、扩展状态及按架构隔离的 `modules\windows-aarch64\` 与 `ffmpeg-cache\<platform>\`，与用户 `receive_dir` 严格分离。
+  - 实现 6 阶段可恢复迁移事务（目标/权限/磁盘空间/父子重叠/重解析点/网络共享校验、排除临时运行文件、保留 DPAPI 原密文、暂存复制与 SHA-256 校验、提交引导与回滚/崩溃恢复日志）；目标目录失效或移动盘拔出时进入恢复提示，绝不静默创建空账号数据。
+  - 保留 DPAPI 与私有权限机制，新增 `DpapiDecryptError` 类型化识别跨电脑/用户无法解密凭证的情况并保留其余配置；更新 `scripts/windows-dist/一键卸载还原.bat` 与 `updater.rs` 替换脚本（并新增单测）确保不会删除便携/自定义目录。
+- **版本号更新**：工作区版本更新至 `2.7.0-dev.21`。
+- **尚未完成的实机验证**：真实小米手机投屏与息屏/亮屏断联恢复、Wi-Fi Direct 切换、Windows 睡眠/唤醒、外接 U 盘热插拔、多屏高 DPI 托盘菜单动画观感、ARM64 真机运行均待真机验证。
+
 ## v2.7.0-dev.20（Windows ARM64 原生架构移植预览，未发布）
 
 - **新增 Windows ARM64 原生构建目标（`aarch64-pc-windows-msvc`）**：保留原有 Windows x64（`mi-hyperconnect-win64.zip`）与 Linux x64 支持，新增真正原生 ARM64 PE 产物（`Machine = 0xAA64`，非 x64 改名或仿真）。

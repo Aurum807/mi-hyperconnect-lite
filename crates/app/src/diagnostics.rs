@@ -1150,6 +1150,8 @@ pub fn analyze_log_text(
         // double-count (its reason may itself contain "Physical link timed out").
         if line.contains("peer disconnected:")
             || line.contains("active session disconnected")
+            || line.contains("[mirror-diag]")
+            || line.contains("[session-diag] ")
             || (line.contains("Physical link timed out") && !line.contains("已断开："))
         {
             stats.disconnect_count += 1;
@@ -1178,7 +1180,7 @@ pub fn analyze_log_text(
             cause: "对端在认证完成后 5~36ms 内主动关闭了 pcmanager:miLyraShareTransfer（错误码 36018）。在 HyperOS 上常见于：电脑端未通过 PhysicalSync 声明 WifiCapabilities（v2.2.x 已自动检测本机 Wi-Fi 网卡并支持原生 P2P 接入）、电脑无可用 Wi-Fi 网卡/无线开关被关闭，或原版后台服务冲突。".into(),
             suggestion: format!(
                 "1) 确认已升级至最新版本（当前 v{}）、在设置中开启「高速传输（Wi-Fi 直连）」并确认本机存在可用 Wi-Fi 网卡且无线开关已开启（若仅插有线以太网且无 Wi-Fi 网卡，部分 HyperOS 机型因未检测到 Wi-Fi 直连能力可能会立即返回 36018；有 Wi-Fi 时无需断开有线网，已连 Wi-Fi 时可开启「优先保留当前 Wi-Fi」，需 Windows 已配对和网卡支持。手机强制要求直连时可打开「允许切换 Wi-Fi」，期间可能断网）；2) 确认已卸载/停用原版 micont_service 与 MiPcContinuityService；3) 若仍出现 36018，请点击下方「复制反馈报告」发送给我们。",
-                env!("CARGO_PKG_VERSION")
+                mi_core::APP_VERSION
             ),
         });
     }
@@ -1316,7 +1318,7 @@ pub fn analyze_log_text(
 
     DiagnosticReport {
         generated_at: simple_timestamp(),
-        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        app_version: mi_core::APP_VERSION.to_string(),
         os_arch: format!("{} / {}", std::env::consts::OS, std::env::consts::ARCH),
         log_path,
         log_size_bytes,
@@ -1969,7 +1971,7 @@ mod tests {
         let report = analyze_log_text(log, "daemon.log".into(), 64, vec![], vec![]);
         let md = report.to_feedback_markdown();
         assert!(!md.contains("v2.2.1"));
-        assert!(md.contains(env!("CARGO_PKG_VERSION")));
+        assert!(md.contains(mi_core::APP_VERSION));
     }
 
     #[test]

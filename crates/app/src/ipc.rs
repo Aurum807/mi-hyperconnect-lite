@@ -138,6 +138,8 @@ pub struct IpcEndpoint {
     #[serde(default)]
     pub version: Option<String>,
     #[serde(default)]
+    pub arch: Option<String>,
+    #[serde(default)]
     pub exe_path: Option<PathBuf>,
     #[serde(default)]
     pub pid: Option<u32>,
@@ -162,6 +164,8 @@ struct HelloAuth {
     #[serde(default)]
     show_only: bool,
     #[serde(default)]
+    open_subpage: Option<String>,
+    #[serde(default)]
     open_send: bool,
     #[serde(default)]
     is_send_client: bool,
@@ -179,7 +183,7 @@ fn tokens_equal(a: &str, b: &str) -> bool {
 }
 
 pub fn ipc_file() -> PathBuf {
-    mi_core::paths::data_dir().join("daemon.ipc")
+    mi_core::paths::ipc_endpoint_file()
 }
 
 pub fn load_endpoint() -> Option<IpcEndpoint> {
@@ -203,11 +207,15 @@ pub struct DaemonSnapshot {
     pub account: Option<mi_core::AccountRecord>,
     pub devices: Vec<mi_core::discovery::DeviceEndpoint>,
     pub connected_peers: Vec<(Ipv4Addr, u16)>,
+    pub connecting_peers: Vec<(Ipv4Addr, u16)>,
     pub pending_send_files: Vec<PathBuf>,
     pub session_state: String,
     pub lan_pc_listening_port: Option<u16>,
     pub lan_pc_advertising: bool,
     pub mirror_active: bool,
+    pub mirror_connecting: bool,
+    pub mirror_peer_key: Option<(Ipv4Addr, u16)>,
+    pub mirror_device_instance: Option<String>,
     pub mirror_device_name: Option<String>,
     pub phone_extensions: std::collections::BTreeMap<String, Option<String>>,
     pub logs: std::collections::VecDeque<String>,
@@ -219,6 +227,7 @@ impl DaemonSnapshot {
             DaemonEvent::AccountUpdated(a) => self.account = a.clone(),
             DaemonEvent::DevicesUpdated(d) => self.devices = d.clone(),
             DaemonEvent::ConnectedPeersUpdated(c) => self.connected_peers = c.clone(),
+            DaemonEvent::ConnectingPeersUpdated(c) => self.connecting_peers = c.clone(),
             DaemonEvent::SessionState(s) => self.session_state = s.clone(),
             DaemonEvent::LanPcStatus {
                 listening_port,
@@ -230,8 +239,14 @@ impl DaemonSnapshot {
             DaemonEvent::MirrorStateChanged {
                 active,
                 device_name,
+                peer_key,
+                device_instance,
+                connecting,
             } => {
                 self.mirror_active = *active;
+                self.mirror_connecting = *connecting;
+                self.mirror_peer_key = *peer_key;
+                self.mirror_device_instance = device_instance.clone();
                 self.mirror_device_name = device_name.clone();
             }
             DaemonEvent::PhoneExtensionStateChanged {
@@ -261,6 +276,7 @@ impl DaemonSnapshot {
             DaemonEvent::AccountUpdated(self.account.clone()),
             DaemonEvent::DevicesUpdated(self.devices.clone()),
             DaemonEvent::ConnectedPeersUpdated(self.connected_peers.clone()),
+            DaemonEvent::ConnectingPeersUpdated(self.connecting_peers.clone()),
             DaemonEvent::LanPcStatus {
                 listening_port: self.lan_pc_listening_port,
                 advertising: self.lan_pc_advertising,
@@ -268,6 +284,9 @@ impl DaemonSnapshot {
             DaemonEvent::MirrorStateChanged {
                 active: self.mirror_active,
                 device_name: self.mirror_device_name.clone(),
+                peer_key: self.mirror_peer_key,
+                device_instance: self.mirror_device_instance.clone(),
+                connecting: self.mirror_connecting,
             },
         ];
         if !self.session_state.is_empty() {
@@ -292,7 +311,7 @@ pub async fn run_server(
     bcast_tx: broadcast::Sender<DaemonEvent>,
     snapshot: Arc<Mutex<DaemonSnapshot>>,
     shutdown_rx: watch::Receiver<bool>,
-    on_show_settings: impl Fn() + Send + Sync + 'static,
+    on_show_settings: impl Fn(Option<&str>) + Send + Sync + 'static,
     on_show_send: impl Fn(&[PathBuf]) + Send + Sync + 'static,
 ) -> Result<()> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
@@ -301,7 +320,8 @@ pub async fn run_server(
     save_endpoint(&IpcEndpoint {
         port,
         token: token.clone(),
-        version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+        version: Some(mi_core::APP_VERSION.to_owned()),
+        arch: Some(std::env::consts::ARCH.to_owned()),
         exe_path: std::env::current_exe().ok(),
         pid: Some(std::process::id()),
     })?;
@@ -327,7 +347,7 @@ async fn run_server_on_listener(
     bcast_tx: broadcast::Sender<DaemonEvent>,
     snapshot: Arc<Mutex<DaemonSnapshot>>,
     mut shutdown_rx: watch::Receiver<bool>,
-    on_show_settings: impl Fn() + Send + Sync + 'static,
+    on_show_settings: impl Fn(Option<&str>) + Send + Sync + 'static,
     on_show_send: impl Fn(&[PathBuf]) + Send + Sync + 'static,
 ) -> Result<()> {
     let on_show = Arc::new(on_show_settings);
@@ -430,7 +450,7 @@ async fn run_server_on_listener(
             }
             let ack_json = br#"{"ok":true}"#;
             if hello.show_only {
-                on_show();
+                on_show(hello.open_subpage.as_deref());
                 let _ = write_line_timeout(&mut write_half, ack_json).await;
                 return;
             }
@@ -609,6 +629,7 @@ fn perform_client_handshake(
         op: "hello_auth".into(),
         client_proof: compute_client_proof(token, &client_nonce, &challenge.server_nonce),
         show_only,
+        open_subpage: None,
         open_send,
         is_send_client,
         append_files: append_files.to_vec(),
@@ -626,7 +647,15 @@ fn perform_client_handshake(
 
 /// Ask an already-running daemon to open/focus the settings window.
 pub fn ping_existing_show() -> bool {
-    let Some(ep) = load_endpoint() else {
+    let mut ep_opt = load_endpoint();
+    if ep_opt.is_none()
+        && let Some(default_ipc) = mi_core::paths::default_ipc_endpoint_file()
+        && default_ipc != ipc_file()
+        && let Ok(bytes) = std::fs::read(&default_ipc)
+    {
+        ep_opt = serde_json::from_slice::<IpcEndpoint>(&bytes).ok();
+    }
+    let Some(ep) = ep_opt else {
         return false;
     };
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, ep.port));
@@ -641,7 +670,15 @@ pub fn ping_existing_show() -> bool {
 
 /// Forward selected files to an already-open Send Window (coalescing Explorer multi-select).
 pub fn ping_existing_send(files: &[PathBuf]) -> bool {
-    let Some(ep) = load_endpoint() else {
+    let mut ep_opt = load_endpoint();
+    if ep_opt.is_none()
+        && let Some(default_ipc) = mi_core::paths::default_ipc_endpoint_file()
+        && default_ipc != ipc_file()
+        && let Ok(bytes) = std::fs::read(&default_ipc)
+    {
+        ep_opt = serde_json::from_slice::<IpcEndpoint>(&bytes).ok();
+    }
+    let Some(ep) = ep_opt else {
         return false;
     };
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, ep.port));
@@ -832,6 +869,10 @@ static LAST_SETTINGS_SPAWN: std::sync::Mutex<Option<std::time::Instant>> =
 static LAST_SEND_SPAWN: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 
 pub fn spawn_settings_window() {
+    spawn_settings_window_subpage(None);
+}
+
+pub fn spawn_settings_window_subpage(subpage: Option<&str>) {
     if crate::win32_window::focus_existing_window_by_title("小米互联轻量版") {
         return;
     }
@@ -848,6 +889,9 @@ pub fn spawn_settings_window() {
     };
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("--settings");
+    if let Some(sub) = subpage {
+        cmd.arg("--subpage").arg(sub);
+    }
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -916,9 +960,30 @@ fn paths_refer_to_same_exe(a: &Path, b: &Path) -> bool {
     }
 }
 
-fn should_takeover_running_daemon(
+fn normalize_arch(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "x86_64" | "amd64" => Some("x86_64"),
+        "aarch64" | "arm64" => Some("aarch64"),
+        _ => None,
+    }
+}
+
+fn detect_running_daemon_arch(running: &IpcEndpoint) -> Option<&'static str> {
+    if let Some(a) = running.arch.as_deref().and_then(normalize_arch) {
+        return Some(a);
+    }
+    let exe = running.exe_path.as_deref()?;
+    match mi_core::pe::inspect_pe_file(exe).ok()? {
+        mi_core::pe::PeBinaryArch::NativeAmd64 => Some("x86_64"),
+        mi_core::pe::PeBinaryArch::NativeArm64 => Some("aarch64"),
+        _ => None,
+    }
+}
+
+fn should_takeover_running_daemon_for(
     running: &IpcEndpoint,
     current_version: &str,
+    current_arch: &str,
     current_exe: Option<&Path>,
 ) -> bool {
     let same_exe = match (running.exe_path.as_deref(), current_exe) {
@@ -930,11 +995,28 @@ fn should_takeover_running_daemon(
         // Refuse to self-terminate if the endpoint points at this exact binary.
         None => !same_exe,
         Some(running_ver) => {
-            // Even if the executable path matches (e.g. replaced in-place or via symlink),
-            // a strictly newer binary should take over the older running daemon.
-            mi_core::updater::newer_local_build(current_version, running_ver)
+            if mi_core::updater::newer_local_build(current_version, running_ver) {
+                return true;
+            }
+            // Allow native Windows ARM64 to take over a same-version emulated x64 daemon,
+            // while refusing the reverse (x64 must never displace native ARM64).
+            if mi_core::updater::same_local_version(current_version, running_ver) {
+                return !same_exe
+                    && normalize_arch(current_arch) == Some("aarch64")
+                    && detect_running_daemon_arch(running) == Some("x86_64");
+            }
+            false
         }
     }
+}
+
+#[cfg(test)]
+fn should_takeover_running_daemon(
+    running: &IpcEndpoint,
+    current_version: &str,
+    current_exe: Option<&Path>,
+) -> bool {
+    should_takeover_running_daemon_for(running, current_version, std::env::consts::ARCH, current_exe)
 }
 
 fn is_dev_build_path(path: &Path) -> bool {
@@ -1014,7 +1096,35 @@ fn send_shutdown_to_endpoint(ep: &IpcEndpoint) -> bool {
     let Ok(json) = serde_json::to_string(&DaemonCommand::Shutdown) else {
         return false;
     };
-    writeln!(stream, "{json}").is_ok() && stream.flush().is_ok()
+    if writeln!(stream, "{json}").is_err() || stream.flush().is_err() {
+        return false;
+    }
+    // Half-close write side and briefly drain pending init_events so dropping
+    // the socket does not send a TCP RST (os error 10054) that aborts an older
+    // daemon before it reads `DaemonCommand::Shutdown`.
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let mut drain = [0u8; 2048];
+    let mut drained = 0usize;
+    let deadline = std::time::Instant::now() + Duration::from_millis(1200);
+    while drained < 256 * 1024 && std::time::Instant::now() < deadline {
+        match std::io::Read::read(&mut stream, &mut drain) {
+            Ok(0) => break,
+            Ok(n) => drained = drained.saturating_add(n),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    true
 }
 
 #[cfg(target_os = "windows")]
@@ -1250,20 +1360,38 @@ pub fn takeover_older_daemon_if_needed() -> bool {
     let Ok(current_exe) = std::env::current_exe() else {
         return false;
     };
-    let Some(ep) = load_endpoint() else {
+    let mut ep_opt = load_endpoint();
+    if ep_opt.is_none()
+        && let Some(default_ipc) = mi_core::paths::default_ipc_endpoint_file()
+        && default_ipc != ipc_file()
+        && let Ok(bytes) = std::fs::read(&default_ipc)
+    {
+        ep_opt = serde_json::from_slice::<IpcEndpoint>(&bytes).ok();
+    }
+    let Some(ep) = ep_opt else {
         // Without a verified `daemon.ipc` endpoint (version/PID/exe), never
         // broadly kill or delete other-path `mi-hyperconnect.exe` processes
         // (H-01): another copy may be newer or an unrelated user window.
         return false;
     };
-    if !should_takeover_running_daemon(&ep, env!("CARGO_PKG_VERSION"), Some(&current_exe)) {
+    if !should_takeover_running_daemon_for(
+        &ep,
+        mi_core::APP_VERSION,
+        std::env::consts::ARCH,
+        Some(&current_exe),
+    ) {
         return false;
     }
+    let running_arch = detect_running_daemon_arch(&ep);
+    let cross_arch = running_arch.is_some_and(|ra| Some(ra) != normalize_arch(std::env::consts::ARCH));
     tracing::info!(
         running_version = ?ep.version,
+        running_arch = ?running_arch,
         running_exe = ?ep.exe_path,
-        current_version = env!("CARGO_PKG_VERSION"),
-        "detected older running daemon; initiating automatic takeover"
+        current_version = mi_core::APP_VERSION,
+        current_arch = std::env::consts::ARCH,
+        cross_arch,
+        "detected older or emulated running daemon; initiating automatic takeover"
     );
 
     // Only track the verified endpoint's own executable — never sweep
@@ -1279,7 +1407,7 @@ pub fn takeover_older_daemon_if_needed() -> bool {
         return false;
     }
     // Retain side-by-side development builds for rollback. Only request graceful exit.
-    let preview = env!("CARGO_PKG_VERSION").contains('-')
+    let preview = mi_core::APP_VERSION.contains('-')
         || ep.version.as_deref().is_some_and(|v| v.contains('-'));
     let mut released = false;
     for _ in 0..35 {
@@ -1292,7 +1420,7 @@ pub fn takeover_older_daemon_if_needed() -> bool {
     }
 
     #[cfg(target_os = "windows")]
-    if !released && !preview
+    if !released
         && let Some(pid) = ep.pid
         && pid != std::process::id()
         && let Some(ref exe_path) = verified_old_exe
@@ -1315,7 +1443,7 @@ pub fn takeover_older_daemon_if_needed() -> bool {
         {
             remove_endpoint();
         }
-        if !preview && let Some(ref old_exe) = verified_old_exe {
+        if !preview && !cross_arch && let Some(ref old_exe) = verified_old_exe {
             #[cfg(target_os = "windows")]
             {
                 let remaining_targets: Vec<(u32, PathBuf)> =
@@ -1615,7 +1743,7 @@ mod tests {
                 bcast_tx,
                 snapshot,
                 stop_rx,
-                || {},
+                |_| {},
                 |_| {},
             ));
 
@@ -1741,6 +1869,7 @@ mod tests {
             port: 12345,
             token: "t".into(),
             version: None,
+            arch: None,
             exe_path: None,
             pid: None,
         };
@@ -1755,6 +1884,7 @@ mod tests {
             port: 12345,
             token: "t".into(),
             version: Some("2.4.1".into()),
+            arch: None,
             exe_path: Some(old_path.clone()),
             pid: Some(100),
         };
@@ -1823,6 +1953,115 @@ mod tests {
         ));
     }
 
+    fn make_minimal_pe(machine: u16) -> Vec<u8> {
+        let mut buf = vec![0u8; 0x100];
+        buf[0..2].copy_from_slice(b"MZ");
+        buf[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        buf[0x80..0x84].copy_from_slice(b"PE\0\0");
+        buf[0x84..0x86].copy_from_slice(&machine.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn cross_arch_takeover_prefers_native_arm64_over_same_version_x64() {
+        let dir = std::env::temp_dir().join(format!("mhc-xarch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let x64_exe = dir.join("x64.exe");
+        let arm64_exe = dir.join("arm64.exe");
+        std::fs::write(&x64_exe, make_minimal_pe(mi_core::pe::IMAGE_FILE_MACHINE_AMD64)).unwrap();
+        std::fs::write(&arm64_exe, make_minimal_pe(mi_core::pe::IMAGE_FILE_MACHINE_ARM64)).unwrap();
+
+        let running_x64 = IpcEndpoint {
+            port: 12345,
+            token: "t".into(),
+            version: Some("2.7.0".into()),
+            arch: Some("x86_64".into()),
+            exe_path: Some(x64_exe.clone()),
+            pid: Some(10),
+        };
+        assert!(should_takeover_running_daemon_for(
+            &running_x64,
+            "2.7.0",
+            "aarch64",
+            Some(&arm64_exe)
+        ));
+        assert!(!should_takeover_running_daemon_for(
+            &running_x64,
+            "2.7.0",
+            "x86_64",
+            Some(&arm64_exe)
+        ));
+        assert!(!should_takeover_running_daemon_for(
+            &running_x64,
+            "2.7.0",
+            "aarch64",
+            Some(&x64_exe)
+        ));
+
+        let running_arm64 = IpcEndpoint {
+            version: Some("2.7.0".into()),
+            arch: Some("aarch64".into()),
+            exe_path: Some(arm64_exe.clone()),
+            ..running_x64.clone()
+        };
+        assert!(!should_takeover_running_daemon_for(
+            &running_arm64,
+            "2.7.0",
+            "x86_64",
+            Some(&x64_exe)
+        ));
+        assert!(!should_takeover_running_daemon_for(
+            &running_arm64,
+            "2.7.0",
+            "aarch64",
+            Some(&x64_exe)
+        ));
+
+        // Legacy endpoint without `arch` field resolves architecture from PE header.
+        let legacy_x64 = IpcEndpoint {
+            arch: None,
+            ..running_x64
+        };
+        assert!(should_takeover_running_daemon_for(
+            &legacy_x64,
+            "2.7.0",
+            "aarch64",
+            Some(&arm64_exe)
+        ));
+        let legacy_arm64 = IpcEndpoint {
+            arch: None,
+            ..running_arm64
+        };
+        assert!(!should_takeover_running_daemon_for(
+            &legacy_arm64,
+            "2.7.0",
+            "x86_64",
+            Some(&x64_exe)
+        ));
+
+        // ARM64 v2.7.0 takes over x64 v2.7.0-dev.21, never vice versa.
+        let running_dev21 = IpcEndpoint {
+            version: Some("2.7.0-dev.21".into()),
+            arch: Some("x86_64".into()),
+            exe_path: Some(x64_exe.clone()),
+            ..legacy_arm64.clone()
+        };
+        assert!(should_takeover_running_daemon_for(
+            &running_dev21,
+            "2.7.0",
+            "aarch64",
+            Some(&arm64_exe)
+        ));
+        assert!(!should_takeover_running_daemon_for(
+            &legacy_arm64,
+            "2.7.0-dev.21",
+            "x86_64",
+            Some(&x64_exe)
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn safe_old_exe_cleanup_checks_filename_identity_and_dev_paths() {
         let root = std::env::temp_dir().join(format!("mhc-takeover-{}", uuid::Uuid::new_v4()));
@@ -1883,5 +2122,57 @@ mod tests {
             device_name: None,
         });
         assert!(!snap.phone_extensions.contains_key("mi-notify"));
+    }
+
+    #[test]
+    fn send_shutdown_to_endpoint_delivers_command_with_large_init_backlog() {
+        let token = "0123456789abcdef0123456789abcdef".to_owned();
+        let mut snap = DaemonSnapshot::default();
+        for i in 0..120 {
+            snap.apply(&DaemonEvent::Log(format!("backlog-log-line-{i}: {}", "x".repeat(120))));
+        }
+        let snapshot = Arc::new(Mutex::new(snap));
+        let (cmd_tx, mut cmd_rx) = tmpsc::channel(8);
+        let (bcast_tx, _) = broadcast::channel(8);
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv_token = token.clone();
+            let srv = tokio::spawn(run_server_on_listener(
+                listener,
+                srv_token,
+                cmd_tx,
+                bcast_tx,
+                snapshot,
+                stop_rx,
+                |_| {},
+                |_| {},
+            ));
+            let ep = IpcEndpoint {
+                port: addr.port(),
+                token,
+                version: Some("2.7.0-dev.19".into()),
+                arch: None,
+                exe_path: None,
+                pid: None,
+            };
+            let sent = tokio::task::spawn_blocking(move || send_shutdown_to_endpoint(&ep))
+                .await
+                .unwrap();
+            assert!(sent, "shutdown request should complete without RST");
+            let got = tokio::time::timeout(Duration::from_secs(2), cmd_rx.recv())
+                .await
+                .expect("timed out waiting for Shutdown");
+            assert!(
+                matches!(got, Some(DaemonCommand::Shutdown)),
+                "expected DaemonCommand::Shutdown, got {got:?}"
+            );
+            srv.abort();
+        });
     }
 }

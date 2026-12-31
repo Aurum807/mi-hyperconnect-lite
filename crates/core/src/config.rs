@@ -11,6 +11,91 @@ pub enum TrayOpenMode {
     RightClick,
 }
 
+/// Optional quick action assignable to the 2 customizable tray right-click menu slots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TrayCustomAction {
+    #[default]
+    None,
+    HighSpeedTransfer,
+    AutoStart,
+    ClipboardSync,
+    AutoAcceptIncoming,
+    RefreshDevices,
+    PhoneNotify,
+    PhoneCamera,
+    BleDiscovery,
+}
+
+impl TrayCustomAction {
+    pub const ALL: &'static [Self] = &[
+        Self::None,
+        Self::HighSpeedTransfer,
+        Self::AutoStart,
+        Self::ClipboardSync,
+        Self::AutoAcceptIncoming,
+        Self::RefreshDevices,
+        Self::PhoneNotify,
+        Self::PhoneCamera,
+        Self::BleDiscovery,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "不显示",
+            Self::HighSpeedTransfer => "高速传输（Wi-Fi 直连）",
+            Self::AutoStart => "开机自动启动",
+            Self::ClipboardSync => "跨设备剪贴板同步",
+            Self::AutoAcceptIncoming => "自动接收来文件",
+            Self::RefreshDevices => "刷新局域网设备",
+            Self::PhoneNotify => "手机通知",
+            Self::PhoneCamera => "手机相机",
+            Self::BleDiscovery => "蓝牙附近发现",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::None => "不显示",
+            Self::HighSpeedTransfer => "高速传输",
+            Self::AutoStart => "开机自启",
+            Self::ClipboardSync => "剪贴板同步",
+            Self::AutoAcceptIncoming => "自动接收",
+            Self::RefreshDevices => "刷新设备",
+            Self::PhoneNotify => "手机通知",
+            Self::PhoneCamera => "手机相机",
+            Self::BleDiscovery => "蓝牙发现",
+        }
+    }
+
+    pub fn required_module_id(self) -> Option<&'static str> {
+        match self {
+            Self::PhoneNotify => Some("mi-notify"),
+            Self::PhoneCamera => Some("mi-camera"),
+            Self::BleDiscovery => Some("mi-ble"),
+            _ => None,
+        }
+    }
+
+    pub fn is_toggle(self) -> bool {
+        matches!(
+            self,
+            Self::HighSpeedTransfer
+                | Self::AutoStart
+                | Self::ClipboardSync
+                | Self::AutoAcceptIncoming
+        )
+    }
+}
+
+/// Deduplicates the two customizable tray menu slots (keeps slot 0 on collision).
+pub fn sanitize_tray_custom_slots(mut slots: [TrayCustomAction; 2]) -> [TrayCustomAction; 2] {
+    if slots[0] != TrayCustomAction::None && slots[0] == slots[1] {
+        slots[1] = TrayCustomAction::None;
+    }
+    slots
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum TransferSpeedUnit {
@@ -103,6 +188,9 @@ pub struct AppConfig {
     pub auto_start: bool,
     pub show_tray_icon: bool,
     pub tray_open_mode: TrayOpenMode,
+    /// Two optional right-click tray menu quick-action slots (both hidden by default).
+    #[serde(default)]
+    pub tray_custom_slots: [TrayCustomAction; 2],
     pub update_source: UpdateSource,
     pub high_speed_transfer: bool,
     pub native_wfd: bool,
@@ -185,7 +273,10 @@ pub fn default_native_titlebar() -> bool {
 
 /// Share only one byte with the external module, never the account configuration.
 pub fn publish_mirror_nav(pinned: bool) -> Option<std::path::PathBuf> {
-    let path = paths::try_data_dir().ok()?.join("mirror-nav.state");
+    if paths::is_storage_unavailable() {
+        return None;
+    }
+    let path = paths::mirror_nav_state_file();
     let value = if pinned { b"1" } else { b"0" };
     if std::fs::read(&path).ok().as_deref() != Some(value.as_slice()) {
         write_private_file_sync(&path, value).ok()?;
@@ -210,6 +301,7 @@ impl Default for AppConfig {
             auto_start: true,
             show_tray_icon: true,
             tray_open_mode: TrayOpenMode::DoubleClick,
+            tray_custom_slots: [TrayCustomAction::None, TrayCustomAction::None],
             update_source: UpdateSource::GitHub,
             high_speed_transfer: false,
             native_wfd: true,
@@ -900,5 +992,33 @@ mod tests {
         for non_tablet in [0, 1, 3, 4, 21, 99] {
             assert!(!is_tablet_device_type(non_tablet), "unexpected tablet: {non_tablet}");
         }
+    }
+
+    #[test]
+    fn tray_custom_slots_default_hidden_and_roundtrip() {
+        let legacy: AppConfig = serde_json::from_str(r#"{"show_tray_icon":true}"#).unwrap();
+        assert_eq!(
+            legacy.tray_custom_slots,
+            [TrayCustomAction::None, TrayCustomAction::None]
+        );
+        let cfg = AppConfig {
+            tray_custom_slots: [
+                TrayCustomAction::HighSpeedTransfer,
+                TrayCustomAction::AutoStart,
+            ],
+            ..AppConfig::default()
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(json.contains("high_speed_transfer"));
+        assert!(json.contains("auto_start"));
+        let decoded: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.tray_custom_slots, cfg.tray_custom_slots);
+        assert_eq!(
+            sanitize_tray_custom_slots([
+                TrayCustomAction::AutoStart,
+                TrayCustomAction::AutoStart
+            ]),
+            [TrayCustomAction::AutoStart, TrayCustomAction::None]
+        );
     }
 }

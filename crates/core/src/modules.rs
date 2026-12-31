@@ -99,16 +99,16 @@ pub const BUILTIN_MODULES: &[ModuleSpec] = &[
         id: MODULE_ID_MIRROR,
         name: "妙享桌面模块 (mi-mirror)",
         summary: "独立进程投屏与底部导航栏模块（不含小米官方二进制，安装后从本地官方安装包自动提取校验）",
-        version: "1.0.1",
+        version: "1.0.2",
         api_version: MIRROR_API_VERSION,
         min_host_version: "2.6.0",
         release_tag_prefix: "mi-mirror-v",
-        release_tag: "mi-mirror-v1.0.1",
+        release_tag: "mi-mirror-v1.0.2",
         asset_name: "mi-mirror-win64.zip",
         checksums_asset: "mi-mirror-SHA256SUMS.txt",
-        download_url: "https://github.com/Aurum807/mi-hyperconnect-modules/releases/download/mi-mirror-v1.0.1/mi-mirror-win64.zip",
-        sha256: "cf64c02eef1bf3c71edaef2a4aa63d3ba17f567b1499001ffb51d7ce728cea01",
-        size_bytes: 556453,
+        download_url: "https://github.com/Aurum807/mi-hyperconnect-modules/releases/download/mi-mirror-v1.0.2/mi-mirror-win64.zip",
+        sha256: "a5667d062f9b062e917bfbf8dd88340fcc3f54b8ebb200b583b17884ecba0b7e",
+        size_bytes: 515678,
         entry_file: "mi-mirror.exe",
         extractor_file: Some("mi-mirror-extract.exe"),
         runtime_dir_name: Some("mi-mirror-runtime"),
@@ -116,13 +116,13 @@ pub const BUILTIN_MODULES: &[ModuleSpec] = &[
         windows_only: true,
         arm64: ModuleArchPackage {
             asset_name: "mi-mirror-win-arm64.zip",
-            download_url: None,
-            sha256: Some("2398c19fd5c2d82df9e40c499d5b3a50a9db647b4f0b22f0ae7978be5d64cdf0"),
-            size_bytes: 485644,
+            download_url: Some("https://github.com/Aurum807/mi-hyperconnect-modules/releases/download/mi-mirror-v1.0.2/mi-mirror-win-arm64.zip"),
+            sha256: Some("1c8a89e85993663524c57469e8441e6965e8b2d92e0be78c50ef0df0c250dd8e"),
+            size_bytes: 503986,
             manifest_pin: None,
             supported: true,
             unsupported_reason: None,
-            compatibility_note: Some("ARM64 原生提取器 + 独立 IPC 桥；官方 MiScreenShare.exe 仅提供 x64，将作为隔离 x64 子进程依赖 Windows 11 Prism 仿真运行，待真机验证"),
+            compatibility_note: Some("ARM64 原生提取器 + 独立 IPC 桥（自动下载 ARM64 架构包）；官方 MiScreenShare.exe 仅提供 x64，将作为隔离 x64 子进程依赖 Windows 11 Prism 仿真运行"),
         },
     },
     ModuleSpec {
@@ -147,12 +147,12 @@ pub const BUILTIN_MODULES: &[ModuleSpec] = &[
         arm64: ModuleArchPackage {
             asset_name: "mi-notify-win-arm64.zip",
             download_url: None,
-            sha256: Some("647b467d3339e1342c3d77b0b749b5f096b8faa62a524387665dd520ef7e3769"),
-            size_bytes: 10561,
-            manifest_pin: Some("f3e6535dc6a9c047f3d86b1b0664c9052e9ce3f5c561d9ef31b68ce5f025e455"),
-            supported: true,
-            unsupported_reason: None,
-            compatibility_note: Some("ARM64 兼容（.NET AnyCPU / windows-any + Windows 通知中心），待真机验证"),
+            sha256: None,
+            size_bytes: 0,
+            manifest_pin: None,
+            supported: false,
+            unsupported_reason: Some("测试中，当前版本暂未开放"),
+            compatibility_note: None,
         },
     },
     ModuleSpec {
@@ -177,12 +177,12 @@ pub const BUILTIN_MODULES: &[ModuleSpec] = &[
         arm64: ModuleArchPackage {
             asset_name: "mi-camera-win-arm64.zip",
             download_url: None,
-            sha256: Some("2065cc69cb9efbe5e47da6716125c229ba1eb87a350c36c32ba51c9e5e049101"),
-            size_bytes: 142278,
-            manifest_pin: Some("a2ad9aa70c3af88bf7bc535d869c78360594715d76e87efeceb97100ab7078a9"),
-            supported: true,
-            unsupported_reason: None,
-            compatibility_note: Some("ARM64 原生虚拟摄像头媒体源（RSMedia.dll 0xAA64）；需本机 ARM64 FFmpeg（RS_FFMPEG 或 PATH），待真机验证"),
+            sha256: None,
+            size_bytes: 0,
+            manifest_pin: None,
+            supported: false,
+            unsupported_reason: Some("测试中，当前版本暂未开放"),
+            compatibility_note: None,
         },
     },
     ModuleSpec {
@@ -207,12 +207,12 @@ pub const BUILTIN_MODULES: &[ModuleSpec] = &[
         arm64: ModuleArchPackage {
             asset_name: "mi-ble-win-arm64.zip",
             download_url: None,
-            sha256: Some("a3082c788a33cee73a1b57490ad51a4907d430e4ced659ca17e214c3b5c9918a"),
-            size_bytes: 4610,
-            manifest_pin: Some("b601d1e54ba7da27320dae59314a77d500f6030b16207e048b753464bb03d75e"),
-            supported: true,
-            unsupported_reason: None,
-            compatibility_note: Some("ARM64 兼容（.NET AnyCPU / windows-any + WinRT BLE），待真机验证"),
+            sha256: None,
+            size_bytes: 0,
+            manifest_pin: None,
+            supported: false,
+            unsupported_reason: Some("测试中，当前版本暂未开放"),
+            compatibility_note: None,
         },
     },
 ];
@@ -230,10 +230,14 @@ fn preview_pin(id: &str) -> Option<&'static str> {
     }
 }
 pub fn verified_extension(id: &str) -> Result<PathBuf> {
-    ensure!(preview_pin(id).is_some(), "未知实验模块");
     let spec = find_module(id).context("模块未登记")?;
+    ensure!(
+        spec.is_visible_on_host(),
+        "该扩展仍在测试中，当前版本暂未开放"
+    );
+    ensure!(preview_pin(id).is_some(), "未知实验模块");
     let dir = module_install_dir(id);
-    validate_module_dir(&dir, spec, env!("CARGO_PKG_VERSION"))?;
+    validate_module_dir(&dir, spec, crate::APP_VERSION)?;
     Ok(dir.join(spec.entry_file))
 }
 
@@ -352,6 +356,13 @@ pub enum ModuleUpdateCheck {
 
 pub fn find_module(id: &str) -> Option<&'static ModuleSpec> {
     BUILTIN_MODULES.iter().find(|m| m.id == id)
+}
+
+/// Modules exposed on the current host platform.
+/// Windows ARM64 v2.7.0 intentionally exposes ONLY `mi-mirror` until the other
+/// experimental phone extensions finish ARM64 testing and public release.
+pub fn visible_modules() -> impl Iterator<Item = &'static ModuleSpec> {
+    BUILTIN_MODULES.iter().filter(|m| m.is_visible_on_host())
 }
 
 pub fn module_install_dir(id: &str) -> PathBuf {
@@ -524,7 +535,7 @@ pub fn validate_module_dir_for(
 pub fn verify_ready_mirror_module() -> Result<(PathBuf, PathBuf)> {
     let spec = find_module(MODULE_ID_MIRROR).context("mi-mirror module spec missing")?;
     let (install_dir, _) = locate_module_dir(spec).context("妙享桌面模块未安装")?;
-    let manifest = validate_module_dir(&install_dir, spec, env!("CARGO_PKG_VERSION"))?;
+    let manifest = validate_module_dir(&install_dir, spec, crate::APP_VERSION)?;
     let runtime_dir = resolve_runtime_dir(&install_dir);
     if let Some(deps) = &manifest.official_dependencies {
         for f in &deps.files {
@@ -585,6 +596,9 @@ pub fn inspect_module(id: &str) -> ModuleStatus {
     let Some(spec) = find_module(id) else {
         return ModuleStatus::NotInstalled;
     };
+    if !spec.is_visible_on_host() {
+        return ModuleStatus::NotInstalled;
+    }
     let can_rollback = module_rollback_dir(id).join(MANIFEST_FILE_NAME).is_file();
     let Some((install_dir, managed)) = locate_module_dir(spec) else {
         return ModuleStatus::NotInstalled;
@@ -605,7 +619,7 @@ pub fn inspect_module(id: &str) -> ModuleStatus {
             };
         }
     };
-    if let Err(err) = check_manifest_compatibility(&manifest, env!("CARGO_PKG_VERSION")) {
+    if let Err(err) = check_manifest_compatibility(&manifest, crate::APP_VERSION) {
         return ModuleStatus::Incompatible {
             version: manifest.version,
             reason: format!("{err:#}"),
@@ -614,7 +628,7 @@ pub fn inspect_module(id: &str) -> ModuleStatus {
             can_rollback,
         };
     }
-    if preview_pin(spec.id).is_some() && validate_module_dir(&install_dir, spec, env!("CARGO_PKG_VERSION")).is_err() {
+    if preview_pin(spec.id).is_some() && validate_module_dir(&install_dir, spec, crate::APP_VERSION).is_err() {
         return ModuleStatus::Incompatible {
             version: manifest.version,
             reason: "模块与当前版本不匹配，请修复或重新安装".into(),
@@ -764,7 +778,7 @@ fn build_http_client(read_timeout: Duration) -> Result<Client> {
     Client::builder()
         .user_agent(format!(
             "mi-hyperconnect-lite/{}",
-            env!("CARGO_PKG_VERSION")
+            crate::APP_VERSION
         ))
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(read_timeout)
@@ -812,6 +826,10 @@ fn bundled_upgrade(spec: &'static ModuleSpec, current: &str) -> Option<ModuleRel
 /// Always fetches `SHA256SUMS` from direct GitHub (never trusting mirror checksums alone).
 pub async fn check_module_update(id: &str, _source: UpdateSource) -> Result<ModuleUpdateCheck> {
     let spec = find_module(id).with_context(|| format!("unknown module id: {id}"))?;
+    ensure!(
+        spec.is_visible_on_host(),
+        "该扩展仍在测试中，当前版本暂未开放"
+    );
     let current = match inspect_module(id) {
         ModuleStatus::Ready { version, .. }
         | ModuleStatus::NeedsOfficialDeps { version, .. }
@@ -973,6 +991,10 @@ where
     F: FnMut(ModuleDownloadProgress) + Send,
 {
     let spec = find_module(id).with_context(|| format!("unknown module id: {id}"))?;
+    ensure!(
+        spec.is_visible_on_host(),
+        "该扩展仍在测试中，当前版本暂未开放"
+    );
     if let Some(reason) = spec.unsupported_reason_on_host() {
         bail!("模块「{}」{reason}", spec.name);
     }
@@ -1009,7 +1031,16 @@ where
 }
 
 impl ModuleSpec {
+    pub fn is_visible_on_host_for(&self, _host_platform: &str) -> bool {
+        self.id == MODULE_ID_MIRROR
+    }
+
+    pub fn is_visible_on_host(&self) -> bool {
+        self.is_visible_on_host_for(paths::host_platform())
+    }
+
     pub fn is_supported_on_host(&self) -> bool {
+    if !self.is_visible_on_host() { return false; }
         if self.windows_only && !cfg!(target_os = "windows") {
             return false;
         }
@@ -1020,6 +1051,7 @@ impl ModuleSpec {
     }
 
     pub fn unsupported_reason_on_host(&self) -> Option<&'static str> {
+    if !self.is_visible_on_host() { return Some("该扩展仍在测试中，当前版本暂未开放"); }
         if self.windows_only && !cfg!(target_os = "windows") {
             return Some("仅支持 Windows 平台");
         }
@@ -1111,21 +1143,11 @@ pub fn bundled_archive(spec: &ModuleSpec) -> Option<&'static [u8]> {
 }
 
 fn preview_archive(spec: &ModuleSpec) -> Option<&'static [u8]> {
-    #[cfg(any(
-        all(windows, target_arch = "x86_64"),
-        all(test, not(all(windows, target_arch = "aarch64")))
-    ))]
+    #[cfg(all(test, not(all(windows, target_arch = "aarch64"))))]
     match spec.id {
         "mi-notify" => return Some(include_bytes!("../assets/mi-notify-win64.zip")),
         "mi-ble" => return Some(include_bytes!("../assets/mi-ble-win64.zip")),
         "mi-camera" => return Some(include_bytes!("../assets/mi-camera-win64.zip")),
-        _ => {}
-    }
-    #[cfg(all(windows, target_arch = "aarch64"))]
-    match spec.id {
-        "mi-notify" => return Some(include_bytes!("../assets/mi-notify-win-arm64.zip")),
-        "mi-ble" => return Some(include_bytes!("../assets/mi-ble-win-arm64.zip")),
-        "mi-camera" => return Some(include_bytes!("../assets/mi-camera-win-arm64.zip")),
         _ => {}
     }
     let _ = spec;
@@ -1198,7 +1220,7 @@ async fn fetch_archive(
 }
 
 fn use_local_preview(spec: &ModuleSpec) -> bool {
-    env!("CARGO_PKG_VERSION").contains("-dev.") && spec.active_manifest_pin().is_some()
+    crate::APP_VERSION.contains("-dev.") && spec.active_manifest_pin().is_some()
 }
 
 async fn acquire_archive(
@@ -1423,7 +1445,7 @@ where
     if cancel.load(Ordering::Acquire) {
         bail!("已取消下载");
     }
-    if let Some(path) = reuse_preview(spec, &root, expected_sha256, env!("CARGO_PKG_VERSION")) {
+    if let Some(path) = reuse_preview(spec, &root, expected_sha256, crate::APP_VERSION) {
         let size = spec.active_size_bytes();
         on_progress(ModuleDownloadProgress {
             source: None,
@@ -1453,7 +1475,7 @@ where
             .await
             .context("module extract task panicked")??;
 
-        let manifest = validate_module_dir(&extract_dir, spec, env!("CARGO_PKG_VERSION"))?;
+        let manifest = validate_module_dir(&extract_dir, spec, crate::APP_VERSION)?;
         let receipt = InstalledReceipt {
             id: spec.id.to_owned(),
             version: manifest.version.clone(),
@@ -1486,6 +1508,10 @@ where
 pub fn install_module_from_local_zip(id: &str, zip_path: &Path) -> Result<PathBuf> {
     let spec = find_module(id).with_context(|| format!("unknown module id: {id}"))?;
     ensure!(
+        spec.is_visible_on_host(),
+        "该扩展仍在测试中，当前版本暂未开放"
+    );
+    ensure!(
         zip_path.is_file(),
         "模块压缩包不存在: {}",
         zip_path.display()
@@ -1494,7 +1520,7 @@ pub fn install_module_from_local_zip(id: &str, zip_path: &Path) -> Result<PathBu
         spec,
         zip_path,
         &paths::modules_dir(),
-        env!("CARGO_PKG_VERSION"),
+        crate::APP_VERSION,
     )
 }
 
@@ -1606,7 +1632,7 @@ fn swap_staged_module(spec: &ModuleSpec, extract_dir: &Path, modules_root: &Path
 /// Rolls back a managed module to its previously installed version in `.rollback/<id>/`.
 pub fn rollback_module(id: &str) -> Result<String> {
     let spec = find_module(id).with_context(|| format!("unknown module id: {id}"))?;
-    rollback_module_in(spec, &paths::modules_dir(), env!("CARGO_PKG_VERSION"))
+    rollback_module_in(spec, &paths::modules_dir(), crate::APP_VERSION)
 }
 
 fn rollback_module_in(
@@ -1882,7 +1908,7 @@ mod tests {
 
     #[tokio::test]
     async fn phone_release_bounded_install() -> Result<()> {
-        if !env!("CARGO_PKG_VERSION").contains("-dev.") { return Ok(()); }
+        if !crate::APP_VERSION.contains("-dev.") { return Ok(()); }
         assert!(BUILTIN_MODULES[1..].iter().all(use_local_preview));
         let root = std::env::temp_dir().join(format!("rs-bounded-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root)?;
@@ -1898,7 +1924,7 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(6));
             let zip = root.join(spec.asset_name);
             fs::write(&zip, bytes)?;
-            assert!(install_local_zip_into(spec, &zip, &root, env!("CARGO_PKG_VERSION"))?.is_file());
+            assert!(install_local_zip_into(spec, &zip, &root, crate::APP_VERSION)?.is_file());
             assert!(acquire_archive(spec, spec.download_url, UpdateSource::GitHub, spec.size_bytes,
                 spec.sha256, &AtomicBool::new(true), &mut |_| {}).await.is_err());
         }
@@ -1927,7 +1953,7 @@ mod tests {
             assert_eq!(bytes.len() as u64, spec.size_bytes);
             let zip = root.join(spec.asset_name);
             fs::write(&zip, bytes)?;
-            let host = env!("CARGO_PKG_VERSION");
+            let host = crate::APP_VERSION;
             let entry = install_local_zip_into(spec, &zip, &root, host)?;
             assert!(entry.is_file());
             assert_eq!(reuse_preview(spec, &root, spec.sha256, host), Some(entry));
@@ -2019,7 +2045,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("rs_mirror_test_{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
         let spec = find_module(MODULE_ID_MIRROR).unwrap();
-        let host = env!("CARGO_PKG_VERSION");
+        let host = crate::APP_VERSION;
         let entry = install_local_zip_into(spec, &zip, &root, host).unwrap();
         assert!(entry.is_file() && entry.starts_with(&root));
         let installed = validate_module_dir(entry.parent().unwrap(), spec, host).unwrap();
@@ -2144,6 +2170,36 @@ mod tests {
     }
 
     #[test]
+    fn arm64_masks_non_mirror_modules_and_keeps_distinct_mirror_v102_urls() {
+        let mirror = find_module(MODULE_ID_MIRROR).unwrap();
+        assert_eq!(mirror.version, "1.0.2");
+        assert_eq!(mirror.release_tag, "mi-mirror-v1.0.2");
+        let arm_url = mirror.arm64.download_url.unwrap();
+        assert!(effective_download_url(mirror.download_url, UpdateSource::GitHub).is_ok());
+        assert!(effective_download_url(arm_url, UpdateSource::GitHub).is_ok());
+        assert!(mirror.download_url.ends_with("/mi-mirror-win64.zip"));
+        assert!(arm_url.ends_with("/mi-mirror-win-arm64.zip"));
+        assert_ne!(mirror.download_url, arm_url);
+        let arm_sha = mirror.arm64.sha256.unwrap();
+        assert_eq!(arm_sha.len(), 64);
+        assert!(arm_sha.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(mirror.sha256, arm_sha);
+
+        for spec in BUILTIN_MODULES {
+            assert_eq!(spec.is_visible_on_host_for("windows-x86_64"), spec.id == MODULE_ID_MIRROR);
+            assert_eq!(
+                spec.is_visible_on_host_for("windows-aarch64"),
+                spec.id == MODULE_ID_MIRROR
+            );
+            if spec.id != MODULE_ID_MIRROR {
+                assert!(spec.arm64.download_url.is_none());
+                assert!(spec.arm64.sha256.is_none());
+                assert!(!spec.arm64.supported);
+            }
+        }
+    }
+
+    #[test]
     fn zip_slip_paths_are_rejected() {
         assert!(sanitize_zip_rel_path("../evil.exe").is_err());
         assert!(sanitize_zip_rel_path("a/../../evil.exe").is_err());
@@ -2180,7 +2236,7 @@ mod archive_tests {
         let path = root.join(spec.asset_name);
         fs::write(&path, data).unwrap();
         let installed =
-            install_local_zip_into(spec, &path, &root, env!("CARGO_PKG_VERSION")).unwrap();
+            install_local_zip_into(spec, &path, &root, crate::APP_VERSION).unwrap();
         assert!(installed.is_file());
         let manifest: ModuleManifest =
             serde_json::from_slice(&fs::read(root.join(spec.id).join(MANIFEST_FILE_NAME)).unwrap())

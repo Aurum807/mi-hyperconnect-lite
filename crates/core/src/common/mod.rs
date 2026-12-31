@@ -42,6 +42,25 @@ pub fn lock_or_recover<'a, T>(mutex: &'a Mutex<T>, label: &str) -> MutexGuard<'a
     })
 }
 
+/// Acquires a `std::sync::RwLock` write guard, recovering if poisoned.
+#[inline]
+pub fn lock_or_recover_write<T>(rw: &std::sync::RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    rw.write().unwrap_or_else(|err| err.into_inner())
+}
+
+/// Typed error emitted when Windows DPAPI cannot decrypt stored credentials
+/// (for example after copying a portable/custom directory to another PC or Windows user).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DpapiDecryptError(pub u32);
+
+impl std::fmt::Display for DpapiDecryptError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DPAPI decryption failed (win32 error {:#010x})", self.0)
+    }
+}
+
+impl std::error::Error for DpapiDecryptError {}
+
 pub(crate) fn aes_encrypt(key: &[u8], data: &[u8]) -> Result<Vec<u8>> {
     let cipher = Aes256Gcm::new_from_slice(key)
         .map_err(|_| anyhow::anyhow!("invalid AES-256-GCM key length"))?;
@@ -858,10 +877,12 @@ mod dpapi {
             let error_code = unsafe { GetLastError() };
             // Failure path: `output_blob` contents are undefined (the docs only
             // define `pDataOut` on success), so do not read or `LocalFree` it.
-            return Err(anyhow::anyhow!(
-                "DPAPI {} failed (win32 error {error_code:#010x})",
-                if protect { "encryption" } else { "decryption" }
-            ));
+            if protect {
+                return Err(anyhow::anyhow!(
+                    "DPAPI encryption failed (win32 error {error_code:#010x})"
+                ));
+            }
+            return Err(anyhow::Error::new(super::DpapiDecryptError(error_code)));
         }
         let result = if output_blob.cb_data == 0 {
             Ok(Vec::new())

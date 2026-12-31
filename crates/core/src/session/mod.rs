@@ -94,7 +94,7 @@ impl Default for ConnectOptions {
             publish_notifications: false,
             build_region: None,
             timeout: Duration::from_secs(30),
-            idle_timeout: Duration::from_secs(18),
+            idle_timeout: Duration::from_secs(30),
         }
     }
 }
@@ -171,6 +171,37 @@ pub struct Channel {
     inner: Arc<ChannelInner>,
     lease: Option<Arc<CastLease>>,
 }
+
+impl Channel {
+    pub(crate) fn closed_for_test() -> Self {
+        let (commands, _) = mpsc::channel(1);
+        let (key_tx, _) = tokio::sync::watch::channel(None);
+        let (stop_tx, _) = tokio::sync::watch::channel(true);
+        let (control, _) = mpsc::channel(1);
+        let (events, _) = broadcast::channel(1);
+        Self {
+            inner: Arc::new(ChannelInner {
+                id: 0,
+                generation: 0,
+                service: "test".into(),
+                link_kind: LinkKind::Lan,
+                local_ip: Ipv4Addr::LOCALHOST,
+                peer_ip: Ipv4Addr::LOCALHOST,
+                commands,
+                key_tx,
+                stop_tx,
+                control,
+                events,
+                initial: Mutex::new(None),
+                closed: AtomicBool::new(true),
+                pending_bytes: Arc::new(AtomicUsize::new(0)),
+                last_activity: Mutex::new(std::time::Instant::now()),
+            }),
+            lease: None,
+        }
+    }
+}
+
 #[derive(Default)]
 struct CastPool {
     #[allow(dead_code)]

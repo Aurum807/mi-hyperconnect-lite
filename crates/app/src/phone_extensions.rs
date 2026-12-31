@@ -306,10 +306,17 @@ async fn notifications(s: &Session, exe: &Path, log: &Reporter) -> Result<()> {
 pub(crate) async fn camera_dependencies(install: bool) -> Result<PathBuf> {
     let setup = mi_core::modules::verified_extension("mi-camera")?
         .with_file_name("CameraSetup.exe");
-    let result = Command::new(setup)
-        .arg(if install { "--prepare" } else { "--resolve" })
+    let mut cmd = Command::new(setup);
+    cmd.arg(if install { "--prepare" } else { "--resolve" })
         .creation_flags(0x08000000)
-        .kill_on_drop(true)
+        .kill_on_drop(true);
+    // Prefer architecture-isolated FFmpeg inside the active app data dir (portable/custom)
+    // when the caller did not already specify RS_FFMPEG.
+    let cached_ffmpeg = mi_core::paths::ffmpeg_cache_dir().join("ffmpeg.exe");
+    if std::env::var_os("RS_FFMPEG").is_none() && cached_ffmpeg.is_file() {
+        cmd.env("RS_FFMPEG", &cached_ffmpeg);
+    }
+    let result = cmd
         .output()
         .await
         .context("无法启动相机依赖检查，请一键修复")?;

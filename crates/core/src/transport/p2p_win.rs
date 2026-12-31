@@ -318,7 +318,7 @@ mod imp {
     }
 
     fn restore_state_path() -> PathBuf {
-        crate::paths::data_dir().join("p2p_restore.json")
+        crate::paths::p2p_restore_file()
     }
 
     fn p2p_profile_name(ssid: &str) -> String {

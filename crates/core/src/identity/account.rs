@@ -348,6 +348,13 @@ impl Credentials {
     }
 }
 
+/// Returns `true` when `err` originated from Windows DPAPI decryption failing
+/// (e.g. portable/custom data copied to another PC or Windows user).
+pub fn is_dpapi_decrypt_error(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.downcast_ref::<crate::common::DpapiDecryptError>().is_some())
+}
+
 /// True when any cause in `err`'s chain is a [`std::io::Error`].
 ///
 /// This separates a transient filesystem failure (antivirus lock, permission

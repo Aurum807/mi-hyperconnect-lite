@@ -289,6 +289,94 @@ mod imp {
         }
     }
 
+    pub fn focus_existing_mirror_window(plugin_pid: Option<u32>) -> bool {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+            fn CloseHandle(handle: isize) -> i32;
+            fn QueryFullProcessImageNameW(
+                hproc: isize,
+                flags: u32,
+                name: *mut u16,
+                size: *mut u32,
+            ) -> i32;
+        }
+        unsafe extern "system" {
+            fn EnumWindows(
+                cb: unsafe extern "system" fn(isize, isize) -> i32,
+                lparam: isize,
+            ) -> i32;
+            fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+            fn IsWindowVisible(hwnd: isize) -> i32;
+        }
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+        struct SearchCtx {
+            plugin_pid: Option<u32>,
+            found_hwnd: isize,
+        }
+        unsafe extern "system" fn enum_cb(hwnd: isize, lparam: isize) -> i32 {
+            // SAFETY: `lparam` points to caller's stack `SearchCtx` during synchronous `EnumWindows`.
+            let ctx = unsafe { &mut *(lparam as *mut SearchCtx) };
+            // SAFETY: Win32 query on enumerated HWND.
+            if unsafe { IsWindowVisible(hwnd) } == 0 {
+                return 1;
+            }
+            let mut pid = 0u32;
+            // SAFETY: `pid` is valid writable stack local.
+            unsafe {
+                let _ = GetWindowThreadProcessId(hwnd, &mut pid);
+            }
+            if pid == 0 {
+                return 1;
+            }
+            if let Some(target_pid) = ctx.plugin_pid
+                && pid == target_pid
+            {
+                ctx.found_hwnd = hwnd;
+                return 0;
+            }
+            // SAFETY: Queries executable image name read-only for matching `MiScreenShare.exe`.
+            let hproc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if hproc != 0 {
+                let mut buf = [0u16; 512];
+                let mut len = buf.len() as u32;
+                let ok = unsafe {
+                    QueryFullProcessImageNameW(hproc, 0, buf.as_mut_ptr(), &mut len)
+                };
+                unsafe {
+                    let _ = CloseHandle(hproc);
+                }
+                if ok != 0 {
+                    let path = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
+                    if path.ends_with(r"\miscreenshare.exe") {
+                        ctx.found_hwnd = hwnd;
+                        return 0;
+                    }
+                }
+            }
+            1
+        }
+        let mut ctx = SearchCtx {
+            plugin_pid: plugin_pid.filter(|&p| p != 0),
+            found_hwnd: 0,
+        };
+        // SAFETY: Synchronous enumeration with valid stack pointer.
+        unsafe {
+            let _ = EnumWindows(enum_cb, (&mut ctx as *mut SearchCtx) as isize);
+            if ctx.found_hwnd != 0 {
+                if IsIconic(ctx.found_hwnd) != 0 {
+                    let _ = ShowWindow(ctx.found_hwnd, SW_RESTORE);
+                } else {
+                    let _ = ShowWindow(ctx.found_hwnd, SW_SHOW);
+                }
+                let _ = SetForegroundWindow(ctx.found_hwnd);
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn focus_existing_window_by_title(title: &str) -> bool {
         let wide: Vec<u16> = OsStr::new(title)
             .encode_wide()
@@ -357,8 +445,8 @@ mod imp {
 #[cfg(target_os = "windows")]
 pub use imp::{
     apply_rounded_corners, attach_parent_console, begin_drag, clamp_pos_to_virtual_screen,
-    enable_dpi_awareness, focus_existing_window_by_title, primary_work_area_logical_size,
-    system_dpi_scale, window_work_area_logical_size,
+    enable_dpi_awareness, focus_existing_mirror_window, focus_existing_window_by_title,
+    primary_work_area_logical_size, system_dpi_scale, window_work_area_logical_size,
 };
 
 #[cfg(not(target_os = "windows"))]
@@ -393,6 +481,11 @@ pub fn attach_parent_console() {}
 #[cfg(not(target_os = "windows"))]
 #[allow(dead_code)]
 pub fn begin_drag(_frame: &eframe::Frame) {}
+
+#[cfg(not(target_os = "windows"))]
+pub fn focus_existing_mirror_window(_plugin_pid: Option<u32>) -> bool {
+    false
+}
 
 #[cfg(not(target_os = "windows"))]
 pub fn focus_existing_window_by_title(_title: &str) -> bool {
