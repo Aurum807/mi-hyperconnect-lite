@@ -2088,12 +2088,14 @@ mod tests {
             files: vec![],
             official_dependencies: None,
         };
-        assert!(check_manifest_compatibility(&m, "2.6.0").is_ok());
-        assert!(check_manifest_compatibility(&m, "2.10.3").is_ok());
-        assert!(check_manifest_compatibility(&m, "2.5.1").is_err());
-        assert!(check_manifest_compatibility(&m, "3.0.0").is_err());
+        assert!(check_manifest_compatibility_for(&m, "2.6.0", "windows-x86_64").is_ok());
+        assert!(check_manifest_compatibility_for(&m, "2.10.3", "windows-x86_64").is_ok());
+        assert!(check_manifest_compatibility_for(&m, "2.5.1", "windows-x86_64").is_err());
+        assert!(check_manifest_compatibility_for(&m, "3.0.0", "windows-x86_64").is_err());
+        assert!(check_manifest_compatibility_for(&m, "2.6.0", "linux-x86_64").is_err());
+        assert!(check_manifest_compatibility_for(&m, "2.6.0", "windows-aarch64").is_err());
         m.api_version = "mirror-ipc-v99".into();
-        assert!(check_manifest_compatibility(&m, "2.6.0").is_err());
+        assert!(check_manifest_compatibility_for(&m, "2.6.0", "windows-x86_64").is_err());
     }
 
     #[test]
@@ -2290,22 +2292,45 @@ mod archive_tests {
     fn check_supplied_bundle() {
         let spec = &BUILTIN_MODULES[0];
         let data = bundled_archive(spec).unwrap();
-        assert_eq!(data.len() as u64, spec.size_bytes);
+        assert_eq!(data.len() as u64, spec.active_size_bytes());
         let upgrade = bundled_upgrade(spec, "1.0.0").unwrap();
         assert_eq!(upgrade.version, spec.version);
         assert!(bundled_upgrade(spec, spec.version).is_none());
         assert!(bundled_upgrade(spec, "99.0.0").is_none());
-        verify_archive(data, spec.sha256).unwrap();
+        verify_archive(data, spec.active_sha256().unwrap()).unwrap();
         let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         fs::create_dir_all(&root).unwrap();
-        let path = root.join(spec.asset_name);
+        let path = root.join(spec.active_asset_name());
         fs::write(&path, data).unwrap();
-        let installed = install_local_zip_into(spec, &path, &root, crate::APP_VERSION).unwrap();
-        assert!(installed.is_file());
-        let manifest: ModuleManifest =
-            serde_json::from_slice(&fs::read(root.join(spec.id).join(MANIFEST_FILE_NAME)).unwrap())
+        #[cfg(windows)]
+        {
+            let installed = install_local_zip_into(spec, &path, &root, crate::APP_VERSION).unwrap();
+            assert!(installed.is_file());
+            let manifest: ModuleManifest = serde_json::from_slice(
+                &fs::read(root.join(spec.id).join(MANIFEST_FILE_NAME)).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(manifest.version, spec.version);
+        }
+        #[cfg(not(windows))]
+        {
+            let err = install_local_zip_into(spec, &path, &root, crate::APP_VERSION)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("平台不兼容"),
+                "unexpected cross-platform error: {err}"
+            );
+            let extracted = root.join("extracted");
+            extract_archive_bytes(data, &extracted).unwrap();
+            let manifest: ModuleManifest =
+                serde_json::from_slice(&fs::read(extracted.join(MANIFEST_FILE_NAME)).unwrap())
+                    .unwrap();
+            assert_eq!(manifest.version, spec.version);
+            assert_eq!(manifest.platform, "windows-x86_64");
+            check_manifest_compatibility_for(&manifest, crate::APP_VERSION, "windows-x86_64")
                 .unwrap();
-        assert_eq!(manifest.version, spec.version);
+        }
         fs::remove_dir_all(root).unwrap();
     }
 }

@@ -40,6 +40,7 @@ pub enum TrayAction {
         id: String,
         device: Option<DeviceEndpoint>,
     },
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     SystemPowerEvent {
         resumed: bool,
     },
@@ -98,6 +99,7 @@ impl TrayMirrorCapability {
         !matches!(self, Self::Hidden)
     }
 
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn is_ready(&self) -> bool {
         matches!(self, Self::Ready { .. })
     }

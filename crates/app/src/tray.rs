@@ -406,10 +406,10 @@ impl AppTray {
         if let Ok(act) = self.menu_action_rx.try_recv() {
             return Some(act);
         }
+        #[cfg(target_os = "windows")]
         while let Ok(raw) = self.rx.try_recv() {
             match raw {
                 RawTrayEvent::Action(act) => return Some(act),
-                #[cfg(target_os = "windows")]
                 RawTrayEvent::OpenMenu(pos) => {
                     if self.snapshot.open_mode == TrayOpenMode::DoubleClick
                         && let Some(ref menu) = self.custom_menu
@@ -418,6 +418,10 @@ impl AppTray {
                     }
                 }
             }
+        }
+        #[cfg(not(target_os = "windows"))]
+        if let Ok(RawTrayEvent::Action(act)) = self.rx.try_recv() {
+            return Some(act);
         }
         None
     }
