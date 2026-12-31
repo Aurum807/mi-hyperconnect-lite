@@ -22,9 +22,11 @@ use std::sync::{
     atomic::{AtomicU8, Ordering},
     mpsc,
 };
-use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 #[cfg(not(target_os = "windows"))]
-use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
+use tray_icon::menu::{
+    CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu,
+};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 fn mode_to_u8(mode: TrayOpenMode) -> u8 {
     match mode {
@@ -62,7 +64,10 @@ fn should_open_hub(mode: TrayOpenMode, event: &TrayIconEvent) -> bool {
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn should_open_context_menu(mode: TrayOpenMode, event: &TrayIconEvent) -> Option<Option<(i32, i32)>> {
+fn should_open_context_menu(
+    mode: TrayOpenMode,
+    event: &TrayIconEvent,
+) -> Option<Option<(i32, i32)>> {
     if mode != TrayOpenMode::DoubleClick {
         return None;
     }
@@ -73,7 +78,10 @@ fn should_open_context_menu(mode: TrayOpenMode, event: &TrayIconEvent) -> Option
             position,
             ..
         } => {
-            let pos = if position.x.is_finite() && position.y.is_finite() && (position.x != 0.0 || position.y != 0.0) {
+            let pos = if position.x.is_finite()
+                && position.y.is_finite()
+                && (position.x != 0.0 || position.y != 0.0)
+            {
                 Some((position.x.round() as i32, position.y.round() as i32))
             } else {
                 None
@@ -147,7 +155,10 @@ fn ensure_global_handler() {
         #[cfg(not(target_os = "windows"))]
         MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
             let action = {
-                let guard = DISPATCH.menu_actions.lock().unwrap_or_else(|e| e.into_inner());
+                let guard = DISPATCH
+                    .menu_actions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 guard
                     .iter()
                     .find(|(id, _)| *id == event.id)
@@ -270,9 +281,12 @@ pub struct AppTray {
 }
 
 impl AppTray {
+    #[allow(dead_code)]
     pub fn new(wake: Arc<dyn Fn() + Send + Sync>, open_mode: TrayOpenMode) -> Result<Self> {
-        let mut snap = TrayMenuSnapshot::default();
-        snap.open_mode = open_mode;
+        let snap = TrayMenuSnapshot {
+            open_mode,
+            ..Default::default()
+        };
         Self::new_with_snapshot(wake, snap)
     }
 
@@ -317,7 +331,10 @@ impl AppTray {
         #[cfg(not(target_os = "windows"))]
         let tray = {
             let (menu, actions) = build_linux_menu(&snapshot)?;
-            *DISPATCH.menu_actions.lock().unwrap_or_else(|e| e.into_inner()) = actions;
+            *DISPATCH
+                .menu_actions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = actions;
             TrayIconBuilder::new()
                 .with_tooltip(tooltip_for_mode(snapshot.open_mode))
                 .with_icon(tray_icon)
@@ -367,7 +384,10 @@ impl AppTray {
         }
         #[cfg(not(target_os = "windows"))]
         if let Ok((menu, actions)) = build_linux_menu(&snapshot) {
-            *DISPATCH.menu_actions.lock().unwrap_or_else(|e| e.into_inner()) = actions;
+            *DISPATCH
+                .menu_actions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = actions;
             self.tray.set_menu(Some(Box::new(menu)));
         }
     }
@@ -375,9 +395,7 @@ impl AppTray {
     pub fn set_visible(&self, visible: bool) {
         let _ = self.tray.set_visible(visible);
         #[cfg(target_os = "windows")]
-        if !visible
-            && let Some(ref menu) = self.custom_menu
-        {
+        if !visible && let Some(ref menu) = self.custom_menu {
             menu.hide();
         }
         tracing::info!("[tray] updated visible={visible}");
@@ -476,18 +494,19 @@ mod win_loop {
         });
         let mut cur_show = initial_snapshot.show_tray_icon;
         let mut cur_snap = initial_snapshot;
-        let mut tray: Option<AppTray> = match AppTray::new_with_snapshot(wake.clone(), cur_snap.clone()) {
-            Ok(t) => {
-                if !cur_show {
-                    t.set_visible(false);
+        let mut tray: Option<AppTray> =
+            match AppTray::new_with_snapshot(wake.clone(), cur_snap.clone()) {
+                Ok(t) => {
+                    if !cur_show {
+                        t.set_visible(false);
+                    }
+                    Some(t)
                 }
-                Some(t)
-            }
-            Err(e) => {
-                tracing::warn!("[tray] failed to create tray icon: {e:#}");
-                None
-            }
-        };
+                Err(e) => {
+                    tracing::warn!("[tray] failed to create tray icon: {e:#}");
+                    None
+                }
+            };
 
         let mut msg = Msg::default();
         loop {
@@ -540,6 +559,7 @@ mod win_loop {
                 break;
             }
             // Sleep in kernel waiting for OS window/tray messages (0.0% idle CPU).
+            // SAFETY: Null handle array with `count = 0` waits purely on thread input queue messages.
             unsafe {
                 let _ = MsgWaitForMultipleObjectsEx(0, core::ptr::null(), 500, QS_ALLINPUT, 0);
             }
@@ -565,9 +585,7 @@ pub fn run_daemon_tray_loop(
     let mut cur_show = initial_snapshot.show_tray_icon;
     let mut cur_snap = initial_snapshot;
     let mut tray: Option<AppTray> = AppTray::new_with_snapshot(wake.clone(), cur_snap.clone()).ok();
-    if !cur_show
-        && let Some(t) = &tray
-    {
+    if !cur_show && let Some(t) = &tray {
         t.set_visible(false);
     }
     loop {

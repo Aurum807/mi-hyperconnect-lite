@@ -341,9 +341,10 @@ mod imp {
             if hproc != 0 {
                 let mut buf = [0u16; 512];
                 let mut len = buf.len() as u32;
-                let ok = unsafe {
-                    QueryFullProcessImageNameW(hproc, 0, buf.as_mut_ptr(), &mut len)
-                };
+                // SAFETY: `hproc` is a valid process handle and `buf`/`len` match its writable capacity.
+                let ok =
+                    unsafe { QueryFullProcessImageNameW(hproc, 0, buf.as_mut_ptr(), &mut len) };
+                // SAFETY: `hproc` was opened above and is closed exactly once here.
                 unsafe {
                     let _ = CloseHandle(hproc);
                 }

@@ -12,7 +12,9 @@ pub enum TrayOpenMode {
 }
 
 /// Optional quick action assignable to the 2 customizable tray right-click menu slots.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum TrayCustomAction {
     #[default]
@@ -986,11 +988,17 @@ mod tests {
     fn phone_and_tablet_device_type_predicates_match_lyra_types() {
         assert!(is_phone_device_type(1));
         for non_phone in [0, 2, 3, 4, 21, 99] {
-            assert!(!is_phone_device_type(non_phone), "unexpected phone: {non_phone}");
+            assert!(
+                !is_phone_device_type(non_phone),
+                "unexpected phone: {non_phone}"
+            );
         }
         assert!(is_tablet_device_type(2));
         for non_tablet in [0, 1, 3, 4, 21, 99] {
-            assert!(!is_tablet_device_type(non_tablet), "unexpected tablet: {non_tablet}");
+            assert!(
+                !is_tablet_device_type(non_tablet),
+                "unexpected tablet: {non_tablet}"
+            );
         }
     }
 
@@ -1014,10 +1022,7 @@ mod tests {
         let decoded: AppConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded.tray_custom_slots, cfg.tray_custom_slots);
         assert_eq!(
-            sanitize_tray_custom_slots([
-                TrayCustomAction::AutoStart,
-                TrayCustomAction::AutoStart
-            ]),
+            sanitize_tray_custom_slots([TrayCustomAction::AutoStart, TrayCustomAction::AutoStart]),
             [TrayCustomAction::AutoStart, TrayCustomAction::None]
         );
     }

@@ -164,6 +164,58 @@ jobs:
           if (Get-Command dumpbin.exe -ErrorAction SilentlyContinue) {
             dumpbin.exe /headers $exe | Select-String "machine|magic|resource"
           }
+          $cargoToml = Get-Content -Raw Cargo.toml
+          if ($cargoToml -match '(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"') {
+            $expectedVer = $Matches[1]
+          } else {
+            throw "Could not parse workspace.package version from Cargo.toml"
+          }
+          $vi = (Get-Item -LiteralPath $exe).VersionInfo
+          Write-Host "VersionInfo: FileVersion=$($vi.FileVersion) ProductVersion=$($vi.ProductVersion) ProductName=$($vi.ProductName)"
+          if (-not ($vi.ProductVersion -like "$expectedVer*")) {
+            throw "ProductVersion mismatch: got '$($vi.ProductVersion)', expected '$expectedVer'"
+          }
+          if (-not ($vi.FileVersion -like "$expectedVer*")) {
+            throw "FileVersion mismatch: got '$($vi.FileVersion)', expected '$expectedVer'"
+          }
+          $exeBytes = [System.IO.File]::ReadAllBytes($exe)
+          function Test-BytePattern([byte[]]$Haystack, [byte[]]$Needle) {
+            if ($Needle.Length -eq 0 -or $Haystack.Length -lt $Needle.Length) { return $false }
+            $first = $Needle[0]
+            $limit = $Haystack.Length - $Needle.Length
+            $idx = [System.Array]::IndexOf($Haystack, $first, 0)
+            while ($idx -ge 0 -and $idx -le $limit) {
+              $ok = $true
+              for ($j = 1; $j -lt $Needle.Length; $j++) {
+                if ($Haystack[$idx + $j] -ne $Needle[$j]) { $ok = $false; break }
+              }
+              if ($ok) { return $true }
+              if ($idx -eq $limit) { break }
+              $idx = [System.Array]::IndexOf($Haystack, $first, $idx + 1)
+            }
+            return $false
+          }
+          $isArm = "${{ matrix.target }}" -like "aarch64-*"
+          $requiredAsset = if ($isArm) { "crates/core/assets/mi-mirror-win-arm64.zip" } else { "crates/core/assets/mi-mirror-win64.zip" }
+          $forbiddenAssets = if ($isArm) {
+            @("crates/core/assets/mi-mirror-win64.zip", "crates/core/assets/mi-ble-win64.zip", "crates/core/assets/mi-camera-win64.zip", "crates/core/assets/mi-notify-win64.zip")
+          } else {
+            @("crates/core/assets/mi-mirror-win-arm64.zip", "crates/core/assets/mi-ble-win64.zip", "crates/core/assets/mi-camera-win64.zip", "crates/core/assets/mi-notify-win64.zip")
+          }
+          $reqBytes = [System.IO.File]::ReadAllBytes((Resolve-Path $requiredAsset).Path)
+          if (-not (Test-BytePattern $exeBytes $reqBytes)) {
+            throw "EMBED VIOLATION: Required module archive '$requiredAsset' not found inside $exe"
+          }
+          Write-Host "Verified embedded module archive: $requiredAsset ($($reqBytes.Length) bytes)"
+          foreach ($forb in $forbiddenAssets) {
+            if (Test-Path -LiteralPath $forb) {
+              $forbBytes = [System.IO.File]::ReadAllBytes((Resolve-Path $forb).Path)
+              if (Test-BytePattern $exeBytes $forbBytes) {
+                throw "EMBED VIOLATION: Forbidden module archive '$forb' found inside $exe"
+              }
+              Write-Host "Verified NOT embedded: $forb"
+            }
+          }
 
       - name: Smoke test --version (Linux)
         if: runner.os == 'Linux'
@@ -319,11 +371,38 @@ jobs:
           sha256sum *.zip *.tar.gz > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Prepare release notes path
+        id: notes
+        run: |
+          if [ -f "docs/releases/${GITHUB_REF_NAME}.md" ]; then
+            echo "has_file=true" >> "$GITHUB_OUTPUT"
+            echo "path=docs/releases/${GITHUB_REF_NAME}.md" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_file=false" >> "$GITHUB_OUTPUT"
+            echo "path=" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Publish GitHub Release
+        if: steps.notes.outputs.has_file == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          body_path: ${{ steps.notes.outputs.path }}
+          draft: false
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          make_latest: ${{ !contains(github.ref_name, '-') }}
+          files: |
+            release-assets/*.zip
+            release-assets/*.tar.gz
+            release-assets/SHA256SUMS.txt
+
+      - name: Publish GitHub Release (generated notes)
+        if: steps.notes.outputs.has_file != 'true'
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          draft: false
           prerelease: ${{ contains(github.ref_name, '-') }}
+          make_latest: ${{ !contains(github.ref_name, '-') }}
           files: |
             release-assets/*.zip
             release-assets/*.tar.gz

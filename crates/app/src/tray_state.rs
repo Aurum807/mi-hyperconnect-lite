@@ -20,7 +20,9 @@ const DISCONNECTED_RETENTION: Duration = Duration::from_secs(120);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayHubPage {
     Mirror,
+    #[allow(dead_code)]
     Modules,
+    #[allow(dead_code)]
     TrayMenu,
 }
 
@@ -128,7 +130,9 @@ pub struct TrayMenuSnapshot {
     pub open_mode: TrayOpenMode,
     pub mirror_capability: TrayMirrorCapability,
     pub mirror_active: bool,
+    #[allow(dead_code)]
     pub mirror_connecting: bool,
+    #[allow(dead_code)]
     pub mirror_device_key: Option<String>,
     pub mirror_device_name: Option<String>,
     pub mirror_devices: Vec<TrayMirrorDevice>,
@@ -423,12 +427,7 @@ impl TrayStateTracker {
         self.mirror_device_name = device_name;
     }
 
-    pub fn set_extension_state(
-        &mut self,
-        id: String,
-        active: bool,
-        device_name: Option<String>,
-    ) {
+    pub fn set_extension_state(&mut self, id: String, active: bool, device_name: Option<String>) {
         if active {
             self.active_extensions.insert(id, device_name);
         } else {
@@ -459,7 +458,10 @@ impl TrayStateTracker {
                     None => (false, None),
                 }
             };
-            extensions.insert(id.to_owned(), map_ext_quick_state(id, &status, active_device, active));
+            extensions.insert(
+                id.to_owned(),
+                map_ext_quick_state(id, &status, active_device, active),
+            );
         }
 
         let mirror_devices = self.build_mirror_devices();
@@ -481,7 +483,12 @@ impl TrayStateTracker {
         }
     }
 
-    fn classify_device_state(&self, stable_key: &str, ep: &DeviceEndpoint, is_known_disconnected: bool) -> TrayDeviceState {
+    fn classify_device_state(
+        &self,
+        stable_key: &str,
+        ep: &DeviceEndpoint,
+        is_known_disconnected: bool,
+    ) -> TrayDeviceState {
         let is_target_mirror = self
             .mirror_device_key
             .as_deref()
@@ -697,7 +704,11 @@ mod tests {
         tracker.set_devices(vec![p1_lan, p1_wifi2.clone(), p2, pad, other_pc]);
 
         let snap = tracker.build_snapshot();
-        assert_eq!(snap.mirror_devices.len(), 2, "tablets/PCs and duplicate IP must be filtered");
+        assert_eq!(
+            snap.mirror_devices.len(),
+            2,
+            "tablets/PCs and duplicate IP must be filtered"
+        );
         // Connected endpoint wins dedupe for peer-aaaa1111 and sorts first.
         assert_eq!(snap.mirror_devices[0].endpoint.ip, p1_wifi2.ip);
         assert_eq!(snap.mirror_devices[0].state, TrayDeviceState::Connected);
@@ -714,7 +725,12 @@ mod tests {
 
         tracker.set_devices(vec![p1.clone()]);
         tracker.set_connected_peers(vec![(p1.ip, p1.port)]);
-        tracker.set_mirror_state(true, false, Some("inst-phone-1".into()), Some("我的手机".into()));
+        tracker.set_mirror_state(
+            true,
+            false,
+            Some("inst-phone-1".into()),
+            Some("我的手机".into()),
+        );
         let s1 = tracker.build_snapshot();
         assert_eq!(s1.mirror_devices[0].state, TrayDeviceState::Mirroring);
 
@@ -736,8 +752,10 @@ mod tests {
 
     #[test]
     fn custom_slots_gate_extension_items_by_install_readiness() {
-        let mut cfg = AppConfig::default();
-        cfg.tray_custom_slots = [TrayCustomAction::PhoneNotify, TrayCustomAction::AutoStart];
+        let cfg = AppConfig {
+            tray_custom_slots: [TrayCustomAction::PhoneNotify, TrayCustomAction::AutoStart],
+            ..AppConfig::default()
+        };
         let mut tracker = TrayStateTracker::from_config(&cfg);
         tracker.set_module_status_for_test("mi-notify", ModuleStatus::NotInstalled);
 

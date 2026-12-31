@@ -156,8 +156,7 @@ impl TransferSpeedTracker {
                     self.samples.clear();
                 }
                 self.samples.push_back((now, *transferred));
-                while self.samples.len() > 2
-                    && now.duration_since(self.samples[0].0) > Self::WINDOW
+                while self.samples.len() > 2 && now.duration_since(self.samples[0].0) > Self::WINDOW
                 {
                     self.samples.pop_front();
                 }
@@ -991,7 +990,8 @@ fn append_inbound_timeout_hint(
 fn retry_seconds(attempts: u32, err: &str) -> u64 {
     if err.contains("peer rejected account authentication")
         || err.contains("invalid account authentication signature")
-        || err.contains("account authentication completion proof mismatch") {
+        || err.contains("account authentication completion proof mismatch")
+    {
         (2u64 << attempts.min(5)).min(60)
     } else {
         (1u64 << attempts.min(4)).min(15)
@@ -1000,7 +1000,10 @@ fn retry_seconds(attempts: u32, err: &str) -> u64 {
 
 #[test]
 fn auth_backoff_keeps_network_retry_fast() {
-    assert_eq!(retry_seconds(12, "peer rejected account authentication"), 60);
+    assert_eq!(
+        retry_seconds(12, "peer rejected account authentication"),
+        60
+    );
     assert_eq!(retry_seconds(12, "TCP timeout"), 15);
     assert_eq!(retry_seconds(1, "WLAN changed"), 2);
 }
@@ -4051,7 +4054,14 @@ where
                                         });
                                         continue;
                                     }
-                                    let target_info: anyhow::Result<(PathBuf, Option<PathBuf>, Option<PathBuf>, PathBuf, Option<String>)> = (|| {
+                                    type StorageTargetInfo = (
+                                        PathBuf,
+                                        Option<PathBuf>,
+                                        Option<PathBuf>,
+                                        PathBuf,
+                                        Option<String>,
+                                    );
+                                    let target_info: anyhow::Result<StorageTargetInfo> = (|| {
                                         let user_boot = paths::user_bootstrap_file()
                                             .ok_or_else(|| anyhow::anyhow!("无法确定默认引导配置路径"))?;
                                         match mode {
@@ -4524,7 +4534,7 @@ where
                                     mirror_slot.stop_and_wait(Duration::from_millis(2000)).await;
                                 }
                                 DaemonCommand::Shutdown => {
-                                    pending_mirror_target = None;
+                                    let _ = pending_mirror_target.take();
                                     extensions.clear();
                                     mirror_slot.stop_and_wait(Duration::from_millis(1200)).await;
                                     if let Some(h) = qr_abort.take() {
@@ -4614,6 +4624,7 @@ pub fn expand_send_paths(inputs: Vec<PathBuf>) -> Vec<PathBuf> {
 struct ActiveMirrorEntry {
     peer_key: PeerKey,
     instance: String,
+    #[allow(dead_code)]
     device_name: String,
     requested_at: Instant,
     plugin_pid: Arc<AtomicU32>,
@@ -5089,7 +5100,11 @@ fn spawn_peer_workers<F>(
     confirm_offer: Option<PeerConfirmOfferFn>,
     mirror_ctx: Option<(tokio::sync::watch::Receiver<bool>, ActiveMirrorSlot)>,
     emit: F,
-) -> (SupervisedTask, SupervisedTask, Option<tokio::task::AbortHandle>)
+) -> (
+    SupervisedTask,
+    SupervisedTask,
+    Option<tokio::task::AbortHandle>,
+)
 where
     F: Fn(DaemonEvent) + Send + Sync + Clone + 'static,
 {
@@ -6234,7 +6249,12 @@ fn map_transfer_event(
     prefs: TransferDisplayPrefs,
     speed_bps: Option<u64>,
 ) -> TransferSnapshot {
-    let make = |filename: String, transferred: u64, total: u64, status: String, done: bool, failed: bool| {
+    let make = |filename: String,
+                transferred: u64,
+                total: u64,
+                status: String,
+                done: bool,
+                failed: bool| {
         TransferSnapshot {
             direction: direction.into(),
             filename,
@@ -6255,9 +6275,14 @@ fn map_transfer_event(
         TransferEvent::WaitingForIncoming => {
             make("等待对端发送".into(), 0, 1, "等待中".into(), false, false)
         }
-        TransferEvent::WaitingForPhone => {
-            make("等待对端确认接收…".into(), 0, 1, "等待确认".into(), false, false)
-        }
+        TransferEvent::WaitingForPhone => make(
+            "等待对端确认接收…".into(),
+            0,
+            1,
+            "等待确认".into(),
+            false,
+            false,
+        ),
         TransferEvent::Offer(files) => make(
             files
                 .first()
@@ -6621,19 +6646,23 @@ mod win_clip {
         // Each advertised format can be corrupt or delayed independently. Copy
         // one at a time, release the clipboard before decoding, and never mix
         // data from two different clipboard generations.
+        // SAFETY: `GetClipboardSequenceNumber` has no preconditions.
         let seq = unsafe { GetClipboardSequenceNumber() };
         for format in [png_fmt, CF_DIBV5, CF_DIB, CF_HDROP] {
             if format == 0 || !is_available(format) {
                 continue;
             }
+            // SAFETY: `OpenClipboard(0)` is paired with `ClipboardOpenGuard` drop.
             if unsafe { OpenClipboard(0) } == 0 {
                 return WinClipImageRead::Retry;
             }
             let guard = ClipboardOpenGuard;
+            // SAFETY: `GetClipboardSequenceNumber` has no preconditions.
             if unsafe { GetClipboardSequenceNumber() } != seq {
                 return WinClipImageRead::Retry;
             }
             let decoded = if format == CF_HDROP {
+                // SAFETY: `guard` holds an active `OpenClipboard` lock.
                 let path = unsafe { single_hdrop_image_path() };
                 drop(guard);
                 path.and_then(|path| {
@@ -6657,6 +6686,7 @@ mod win_clip {
                     decode_image_bytes(&bytes, false)
                 })
             } else {
+                // SAFETY: `guard` holds an active `OpenClipboard` lock.
                 let bytes = unsafe { copy_clipboard_hglobal(format) };
                 drop(guard);
                 bytes.and_then(|bytes| {
@@ -7937,18 +7967,35 @@ mod tests {
     }
 }
 // BLE only wakes the existing authenticated transport. Never parse an endpoint from an advertisement.
-fn ble_route(prior: &DeviceEndpoint, current: Option<&DeviceEndpoint>, age: Duration,
-             connected: bool, interfaces: &[Ipv4Addr],
-             route: impl Fn(Ipv4Addr,u16)->Option<Ipv4Addr>) -> Option<DeviceEndpoint> {
-    if connected || age>=Duration::from_secs(1800) || prior.instance.is_empty() {return None;}
+fn ble_route(
+    prior: &DeviceEndpoint,
+    current: Option<&DeviceEndpoint>,
+    age: Duration,
+    connected: bool,
+    interfaces: &[Ipv4Addr],
+    route: impl Fn(Ipv4Addr, u16) -> Option<Ipv4Addr>,
+) -> Option<DeviceEndpoint> {
+    if connected || age >= Duration::from_secs(1800) || prior.instance.is_empty() {
+        return None;
+    }
     for candidate in current.into_iter().chain(std::iter::once(prior)) {
-        if candidate.instance!=prior.instance || !candidate.ip.is_private() || candidate.port==0
-            || candidate.ip.octets()[..3]==[192,168,49] || interfaces.contains(&candidate.ip)
-            || !mi_core::config::is_phone_device_type(candidate.device_type) {continue;}
-        let Some(ip)=route(candidate.ip,candidate.port) else {continue};
-        if !interfaces.contains(&ip) || ip.is_loopback() || ip.is_unspecified(){continue;}
-        let mut ep=candidate.clone();
-        ep.local_ip=ip;
+        if candidate.instance != prior.instance
+            || !candidate.ip.is_private()
+            || candidate.port == 0
+            || candidate.ip.octets()[..3] == [192, 168, 49]
+            || interfaces.contains(&candidate.ip)
+            || !mi_core::config::is_phone_device_type(candidate.device_type)
+        {
+            continue;
+        }
+        let Some(ip) = route(candidate.ip, candidate.port) else {
+            continue;
+        };
+        if !interfaces.contains(&ip) || ip.is_loopback() || ip.is_unspecified() {
+            continue;
+        }
+        let mut ep = candidate.clone();
+        ep.local_ip = ip;
         return Some(ep);
     }
     None
@@ -7958,39 +8005,47 @@ fn ble_identity_matches(expected: Option<&str>, actual: &str) -> bool {
     !actual.is_empty() && expected == Some(actual)
 }
 
-fn owns_ble_attempt(expected:u64,actual:Option<u64>)->bool {actual==Some(expected)}
+fn owns_ble_attempt(expected: u64, actual: Option<u64>) -> bool {
+    actual == Some(expected)
+}
 
 #[derive(Default)]
 struct BleWindow {
     last_signal: Option<Instant>,
-    deadline:Option<Instant>,
-    next:Option<Instant>,
-    tried:BTreeSet<PeerKey>,
+    deadline: Option<Instant>,
+    next: Option<Instant>,
+    tried: BTreeSet<PeerKey>,
 }
 impl BleWindow {
     fn network_changed(&mut self, now: Instant) -> bool {
-        let Some(signal) = self.last_signal else {return false};
+        let Some(signal) = self.last_signal else {
+            return false;
+        };
         let expires = signal + Duration::from_secs(45);
-        if now >= expires {return false;}
+        if now >= expires {
+            return false;
+        }
         self.deadline = Some(expires.min(now + Duration::from_secs(15)));
         self.next = None;
         self.tried.clear();
         true
     }
 
-    fn open(&mut self,now:Instant) {
+    fn open(&mut self, now: Instant) {
         self.last_signal = Some(now);
-        self.deadline=Some(now+Duration::from_secs(15));
-        self.next=None;
+        self.deadline = Some(now + Duration::from_secs(15));
+        self.next = None;
         self.tried.clear();
     }
-    fn due(&mut self,now:Instant)->bool {
-        if self.deadline.is_none_or(|t|now>=t) || self.next.is_some_and(|t|now<t) {return false;}
-        self.next=Some(now+Duration::from_secs(1));
+    fn due(&mut self, now: Instant) -> bool {
+        if self.deadline.is_none_or(|t| now >= t) || self.next.is_some_and(|t| now < t) {
+            return false;
+        }
+        self.next = Some(now + Duration::from_secs(1));
         true
     }
-    fn can_try(&self,key:PeerKey,now:Instant)->bool {
-        self.deadline.is_some_and(|t|now<t) && !self.tried.contains(&key)
+    fn can_try(&self, key: PeerKey, now: Instant) -> bool {
+        self.deadline.is_some_and(|t| now < t) && !self.tried.contains(&key)
     }
 }
 
@@ -8001,7 +8056,7 @@ mod ble_route_tests {
     fn fresh_signal_can_recheck_route_without_extending_presence() {
         let now = Instant::now();
         let mut w = BleWindow::default();
-        let key = (Ipv4Addr::new(10,0,0,10),1234);
+        let key = (Ipv4Addr::new(10, 0, 0, 10), 1234);
         assert!(!w.network_changed(now));
         w.open(now);
         w.tried.insert(key);
@@ -8017,38 +8072,46 @@ mod ble_route_tests {
 
     #[test]
     fn wake_expires_and_never_owns_a_replacement() {
-        let mut w=BleWindow::default();
-        let t=Instant::now();
+        let mut w = BleWindow::default();
+        let t = Instant::now();
         assert!(!w.due(t));
         w.open(t);
         assert!(w.due(t));
         assert!(!w.due(t));
-        assert!(w.due(t+Duration::from_secs(2)));
-        assert!(!w.due(t+Duration::from_secs(15)));
-        assert!(owns_ble_attempt(42,Some(42)));
-        assert!(!owns_ble_attempt(42,Some(43)));
-        assert!(!owns_ble_attempt(42,None));
+        assert!(w.due(t + Duration::from_secs(2)));
+        assert!(!w.due(t + Duration::from_secs(15)));
+        assert!(owns_ble_attempt(42, Some(42)));
+        assert!(!owns_ble_attempt(42, Some(43)));
+        assert!(!owns_ble_attempt(42, None));
     }
     #[test]
     fn failed_current_port_falls_back_once_per_signal() {
-        let nic=Ipv4Addr::new(10,0,1,2);
-        let mut prior=DeviceEndpoint::new(nic,Ipv4Addr::new(10,0,2,3),1234);
-        prior.instance="test".into();
-        prior.device_type=1;
-        let mut current=prior.clone();
-        current.port=5678;
-        let t=Instant::now();
-        let mut w=BleWindow::default();
-        let select=|w:&BleWindow|ble_route(&prior,Some(&current),Duration::ZERO,false,&[nic],
-            |ip,port|w.can_try((ip,port),t).then_some(nic));
+        let nic = Ipv4Addr::new(10, 0, 1, 2);
+        let mut prior = DeviceEndpoint::new(nic, Ipv4Addr::new(10, 0, 2, 3), 1234);
+        prior.instance = "test".into();
+        prior.device_type = 1;
+        let mut current = prior.clone();
+        current.port = 5678;
+        let t = Instant::now();
+        let mut w = BleWindow::default();
+        let select = |w: &BleWindow| {
+            ble_route(
+                &prior,
+                Some(&current),
+                Duration::ZERO,
+                false,
+                &[nic],
+                |ip, port| w.can_try((ip, port), t).then_some(nic),
+            )
+        };
         w.open(t);
-        assert_eq!(select(&w).unwrap().port,5678);
-        w.tried.insert((current.ip,current.port));
-        assert_eq!(select(&w).unwrap().port,1234);
-        w.tried.insert((prior.ip,prior.port));
+        assert_eq!(select(&w).unwrap().port, 5678);
+        w.tried.insert((current.ip, current.port));
+        assert_eq!(select(&w).unwrap().port, 1234);
+        w.tried.insert((prior.ip, prior.port));
         assert!(select(&w).is_none());
         w.open(t);
-        assert_eq!(select(&w).unwrap().port,5678);
+        assert_eq!(select(&w).unwrap().port, 5678);
     }
     #[test]
     fn active_mirror_slot_prevents_duplicate_and_allows_clean_switch() {
@@ -8063,7 +8126,14 @@ mod ble_route_tests {
             let (tx1, _rx1) = tokio::sync::watch::channel(false);
             let pid1 = Arc::new(AtomicU32::new(0));
             let g1 = slot
-                .try_claim(p1, "inst-1".into(), "Phone 1".into(), pid1.clone(), tx1, |_| {})
+                .try_claim(
+                    p1,
+                    "inst-1".into(),
+                    "Phone 1".into(),
+                    pid1.clone(),
+                    tx1,
+                    |_| {},
+                )
                 .expect("first claim succeeds");
             assert!(slot.is_active());
             assert!(slot.matches_device(p1, Some("inst-1")));
@@ -8072,8 +8142,15 @@ mod ble_route_tests {
             // Duplicate claim for same or another device while active must fail.
             let (tx_dup, _) = tokio::sync::watch::channel(false);
             assert!(
-                slot.try_claim(p2, "inst-2".into(), "Phone 2".into(), Arc::new(AtomicU32::new(0)), tx_dup, |_| {})
-                    .is_none()
+                slot.try_claim(
+                    p2,
+                    "inst-2".into(),
+                    "Phone 2".into(),
+                    Arc::new(AtomicU32::new(0)),
+                    tx_dup,
+                    |_| {}
+                )
+                .is_none()
             );
 
             // Dropping guard clears slot cleanly so switching to Phone 2 succeeds.
@@ -8081,7 +8158,14 @@ mod ble_route_tests {
             assert!(!slot.is_active());
             let (tx2, _) = tokio::sync::watch::channel(false);
             let g2 = slot
-                .try_claim(p2, "inst-2".into(), "Phone 2".into(), Arc::new(AtomicU32::new(0)), tx2, |_| {})
+                .try_claim(
+                    p2,
+                    "inst-2".into(),
+                    "Phone 2".into(),
+                    Arc::new(AtomicU32::new(0)),
+                    tx2,
+                    |_| {},
+                )
                 .expect("second claim succeeds after release");
             assert!(slot.matches_device(p2, Some("inst-2")));
             drop(g2);
@@ -8125,21 +8209,44 @@ mod ble_route_tests {
 
     #[test]
     fn routed_phone_switch_and_fallback() {
-        let nic=Ipv4Addr::new(192,168,2,4);
-        let mut old=DeviceEndpoint::new(Ipv4Addr::new(192,168,1,4),Ipv4Addr::new(192,168,1,9),1234);
-        old.instance="synthetic".into();
-        old.device_type=1;
-        let mut new=old.clone();
-        new.ip=Ipv4Addr::new(10,1,2,3);
-        let choose=|age,live,unreachable|ble_route(&old,Some(&new),Duration::from_secs(age),live,&[nic],
-            |ip,_| if ip==new.ip && unreachable {None} else {Some(nic)});
-        assert_eq!(choose(0,false,false).unwrap().ip,new.ip);
-        let fallback=choose(3,false,true).unwrap();
-        assert_eq!((fallback.ip,fallback.local_ip),(old.ip,nic));
-        assert!(choose(1800,false,false).is_none());
-        assert!(choose(1,true,false).is_none());
-        assert!(ble_route(&old,None,Duration::ZERO,false,&[],|_,_|Some(nic)).is_none());
-        new.ip=Ipv4Addr::new(8,8,8,8);
-        assert!(ble_route(&new,None,Duration::ZERO,false,&[nic],|_,_|panic!("public route")).is_none());
+        let nic = Ipv4Addr::new(192, 168, 2, 4);
+        let mut old = DeviceEndpoint::new(
+            Ipv4Addr::new(192, 168, 1, 4),
+            Ipv4Addr::new(192, 168, 1, 9),
+            1234,
+        );
+        old.instance = "synthetic".into();
+        old.device_type = 1;
+        let mut new = old.clone();
+        new.ip = Ipv4Addr::new(10, 1, 2, 3);
+        let choose = |age, live, unreachable| {
+            ble_route(
+                &old,
+                Some(&new),
+                Duration::from_secs(age),
+                live,
+                &[nic],
+                |ip, _| {
+                    if ip == new.ip && unreachable {
+                        None
+                    } else {
+                        Some(nic)
+                    }
+                },
+            )
+        };
+        assert_eq!(choose(0, false, false).unwrap().ip, new.ip);
+        let fallback = choose(3, false, true).unwrap();
+        assert_eq!((fallback.ip, fallback.local_ip), (old.ip, nic));
+        assert!(choose(1800, false, false).is_none());
+        assert!(choose(1, true, false).is_none());
+        assert!(ble_route(&old, None, Duration::ZERO, false, &[], |_, _| Some(nic)).is_none());
+        new.ip = Ipv4Addr::new(8, 8, 8, 8);
+        assert!(
+            ble_route(&new, None, Duration::ZERO, false, &[nic], |_, _| panic!(
+                "public route"
+            ))
+            .is_none()
+        );
     }
 }

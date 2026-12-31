@@ -24,7 +24,7 @@
   <img alt="Peak Speed 50-60 MB/s" src="https://img.shields.io/badge/Peak%20Speed-50--60%20MB%2Fs-F59E0B">
   <img alt="Daemon RAM 22.2MB (v2.2.2)" src="https://img.shields.io/badge/RAM-~22.2%20MB%20(Private%20~3.8%20MB)-16A34A">
   <img alt="No Official Binaries or OpenSSL" src="https://img.shields.io/badge/Binaries-Zero%20Official%20%7C%20No%20OpenSSL-2563EB">
-  <img alt="Release v2.6.0" src="https://img.shields.io/badge/Release-v2.6.0-6366F1">
+  <img alt="Release v2.7.0" src="https://img.shields.io/badge/Release-v2.7.0-6366F1">
   <img alt="License MIT" src="https://img.shields.io/badge/License-MIT-0EA5E9">
 </p>
 
@@ -80,16 +80,17 @@
 
 ## 核心亮点
 
-- **模块化可选扩展与「妙享桌面」独立模块（`v2.6.0` 新增，Windows x64）**：主程序保持轻量免安装、零官方二进制；可选模块已独立拆分至 [**Aurum807/mi-hyperconnect-modules**](https://github.com/Aurum807/mi-hyperconnect-modules) 仓库，与主程序完全隔离。在「功能与设置 → 扩展中心」中内置模块下载链接，支持 **GitHub 直连 / 国内加速镜像（`gh-proxy.com`）** 按需下载安装 `mi-mirror` 可选模块（含离线本地 `.zip` 安装、版本兼容检查、更新检查、一键回退与卸载）。模块不包含任何小米官方二进制文件，安装后通过内置 `mi-mirror-extract.exe` 自动复用已有组件或本机安装包，缺失时从小米官网下载后提取并校验数字签名与 SHA-256（绝不运行官方安装包）。未安装模块时首页隐藏妙享桌面入口，安装就绪后自动出现「妙享桌面」二级设备选择菜单。
-- **蓝牙附近发现（dev.20 实验）** 已移除旧版内置 BLE。安装独立扩展后先在同一局域网连接手机，开启发现，再将电脑切到能访问手机的另一子网。请保持手机原地址不变。BLE 信号只触发重连，文件通过经过认证的加密 IP 连接传输。无路由、访客隔离或仅有蓝牙时不能互传。停止监听、退出或注销后需重新建立设备记录。
+- **动画效果与浅色界面全面升级（`v2.7.0`）**：设置中心二级页支持 `240ms` `ease_out_cubic` 滑入/渐隐过渡；首页与设置列表内置 `egui_glow` 双通道渐进式高斯毛玻璃模糊（滚动淡入淡出更自然）；分组卡片、鼠标映射与右键菜单选项支持逐列错峰展开动画；Windows 托盘在双击模式下升级为自绘 `16pt` 圆角浅色菜单（零 GPU 后台），点击「妙享桌面」平滑滑入二级手机列表；应用内更新成功后自动展示一次更新日志，修复高 DPI 下底部描边裁切并统一为全宽蓝色圆角关闭按钮。
+- **妙享桌面独立模块（`mi-mirror-v1.0.2`，Windows x64 / ARM64）**：主程序保持轻量免安装、零官方二进制；可选模块独立托管于 [**Aurum807/mi-hyperconnect-modules**](https://github.com/Aurum807/mi-hyperconnect-modules)。Windows 主程序已按架构分别内置经过校验的 `mi-mirror-v1.0.2`（支持底部悬浮三键圆角亚克力样式、三键常显设置、鼠标右键/中键/双侧键映射及键盘转发），缺失或升级时支持 **GitHub 直连 / 国内加速镜像（`gh-proxy.com`）** 下载与离线本地 `.zip` 安装，并由 `mi-mirror-extract.exe` 在本机离线提取校验官方组件（绝不运行官方安装包）。
+- **模块开放范围说明**：旧版内置 BLE 蓝牙后端已移除，**当前版本暂不支持通过蓝牙发起跨局域网互传**，请在同一局域网内传输文件。新版蓝牙附近发现（`mi-ble`）、手机相机（`mi-camera`）、手机通知（`mi-notify`）仍处开发阶段，**`v2.7.0` 正式版扩展中心仅开放妙享桌面（`mi-mirror`）**，生产版 EXE 亦不内嵌这三个模块的 ZIP 包。
 - **应用内一键配置 Windows 防火墙（零脚本防杀软误报，`v2.5.0` 新增）**：在「功能与设置」新增 **「Windows 防火墙入站放行 → 一键配置」**，采用 100% 原生 Windows COM API（`INetFwPolicy2` / `INetFwRule`）+ 自提权，零 PowerShell/CMD 派生，兼容卡巴斯基等安全软件不误报，一键放行局域网 / 热点 / Wi-Fi 直连本地子网入站规则。
 - **小米云端设备名同步、退出自动解绑与剪贴板定向同步**：启动/登录/改名时同步自定义名称至小米云端，退出账号时先尝试云端解绑本机设备以减少手机端残留旧电脑图标；支持**剪贴板按设备白名单定向同步**与**实验性局域网 PC 传 PC 开关**（默认关闭）；Windows 10 自动开启原生标题栏并优化混合 DPI 多屏坐标与窗口高度。
 - **多设备同时在线 & 彻底脱离原版（v2.2.2 实测 ~22.2 MB 内存 / 专用 ~3.8 MB）**：后台采用多设备并行会话池，手机、平板等多台小米设备可同时建立 Lyra 会话并同时看到电脑；关闭设置/发送窗口后 GPU 与字体内存立即归零，空载平均 CPU 低至 **0.00%–0.31%**。
 - **开代理 / TUN 也能走物理网卡直连**：通过 Windows `GetIpAddrTable` / `GetIfEntry` 过滤 TUN/PPP/虚拟网卡（即使被重命名），并在全部 LAN UDP/KCP 与 MiExpress TCP 出站套接字上设置 `IP_UNICAST_IF`，让局域网互传流量绕过 Clash / Mihomo / sing-box 等代理或 TUN 路由直连物理网卡，无需关闭系统代理。
 - **双模式浅色「发送文件」窗口 + 球状设备排列 + 资源管理器全套入口**：支持第一层「发送到 → 小米互联发送」、第二层经典菜单「显示更多选项 → 用小米互联发送」（紧凑模式仅显示文件名与设备球，点击即发并在完成时展示 2 秒蓝勾/红叉覆盖层后自动切回可添加文件模式）、系统托盘首项「发送文件...」及设置页顶部快捷按钮。
 - **窗口位置记忆 & 托盘「双击 / 右键」滑块**：分别记忆设置窗口与发送窗口位置（多屏边界自动钳制且多进程互不覆盖）；设置页支持切换托盘「左键双击打开设置（带圆角浅色右键菜单：妙享桌面二级手机菜单 / 传文件 / 最多 2 个可自定义快捷栏目 / 打开主界面 / 退出）」或「右键单击直达设置（不弹右键菜单）」。「妙享桌面」仅在对应模块就绪时显示且仅列出支持投屏的手机（自动屏蔽平板与电脑）。
-- **便携模式与自定义数据目录（`v2.7.0-dev.21` 新增）**：在「功能与设置 → 本机与存储」支持切换 **默认模式（AppData）**、**便携模式（程序所在目录 `portable-data/`，相对路径解析、不依赖工作目录）** 与 **自定义目录**。路径解析优先级为：`--data-dir` / `MI_HC_DATA_DIR` > `<程序目录>/storage-bootstrap.json` > `<程序目录>/portable.flag`（或 `portable.txt`）> `<默认数据目录>/storage-bootstrap.json` > 系统默认 AppData。迁移采用暂存复制、SHA-256 校验、引导提交与故障恢复日志机制；不会自动移动或删除用户接收文件目录；目标盘拔出或失效时保留原配置并进入恢复提示，避免静默创建空账号。自动更新与卸载还原脚本不会删除便携数据或自定义目录。
-- **Windows 高速传输与 Wi-Fi 保持（dev.17 实验）** 默认使用局域网。开启「高速传输」后可展开两个子选项，收起时保留选择。检测到可用的空闲无线网卡时优先使用它连接手机热点。无线网卡已联网时按下表处理。
+- **便携模式与自定义数据目录（`v2.7.0` 新增）**：在「功能与设置 → 本机与存储」支持切换 **默认模式（AppData）**、**便携模式（程序所在目录 `portable-data/`，相对路径解析、不依赖工作目录）** 与 **自定义目录**。路径解析优先级为：`--data-dir` / `MI_HC_DATA_DIR` > `<程序目录>/storage-bootstrap.json` > `<程序目录>/portable.flag`（或 `portable.txt`）> `<默认数据目录>/storage-bootstrap.json` > 系统默认 AppData。迁移采用暂存复制、SHA-256 校验、跨进程迁移文件锁、引导提交与故障恢复日志机制；不会自动移动或删除用户接收文件目录；目标盘拔出或失效时保留原配置并进入恢复提示，避免静默创建空账号。自动更新与卸载还原脚本不会删除便携数据或自定义目录。
+- **Windows 高速传输与 Wi-Fi 保持（`v2.7.0`）** 默认使用局域网。开启「高速传输」后可展开两个子选项，收起时保留选择。检测到可用的空闲无线网卡时优先使用它连接手机热点。无线网卡已联网时按下表处理。
 
   | 优先保留当前 Wi-Fi | 允许切换 Wi-Fi | 已联网时的行为 |
   | --- | --- | --- |
@@ -124,18 +125,18 @@ powershell -ExecutionPolicy Bypass -File scripts\bench-memory.ps1 -SampleSeconds
 | `v2.2.0` Rust 后台 (`--daemon`) | 10.0 MB | 20.18 MB | 2.67 MB | 3.54 MB | 0.00% | 仅系统 DLL |
 | **`v2.2.2` Rust 后台 (`--daemon`)** | **10.23 MB** | **22.20 MB** | **3.75 MB** | **4.79 MB** | **0.31%** | **仅系统 DLL** |
 
-> 性能口径说明：上表 Rust 后台内存数据为 **关闭设置窗口后纯 `--daemon` 空闲监听状态**（未连接活跃传输）采样 10 秒所得；已连接与传输中峰值内存未单独做自动化采样；当前版本 `v2.6.0` 含后续模块化、安全与可靠性加固，尚未单独复测内存基线。实测传输峰值速度 **`50–60 MB/s`**（Wi-Fi Direct 5 GHz SoftAP / 局域网 8 通道加密 MiExpress TCP；不同手机、路由器与无线网卡环境会有差异）。
+> 性能口径说明：上表 Rust 后台内存数据为 **关闭设置窗口后纯 `--daemon` 空闲监听状态**（未连接活跃传输）采样 10 秒所得；已连接与传输中峰值内存未单独做自动化采样；当前版本 `v2.7.0` 含后续模块化、动画、安全与可靠性加固，尚未单独复测内存基线。实测传输峰值速度 **`50–60 MB/s`**（Wi-Fi Direct 5 GHz SoftAP / 局域网 8 通道加密 MiExpress TCP；不同手机、路由器与无线网卡环境会有差异）。
 
 ### 平台功能矩阵
 
-| 功能 | Windows 10 (1607+) / 11 x64 | Windows 11 ARM64（独立通道 `arm64-v2.7.0`） | Linux x86_64 |
+| 功能 | Windows 10 (1607+) / 11 x64 | Windows 11 ARM64（`v2.7.0` 统一正式版） | Linux x86_64 |
 | :--- | :---: | :---: | :---: |
 | 局域网 mDNS 发现 / 多设备同时在线 | ✅ | ✅（待真机验证） | ✅ |
 | 局域网双向互传 / 跨设备剪贴板（含定向白名单） | ✅ | ✅（待真机验证） | ✅ |
 | 实验性局域网 PC 传 PC（默认关闭，按需开启） | ✅ | ✅（待真机验证） | ✅ |
-| 蓝牙附近发现与跨子网重连 | 实验性，需可达路由及近期认证 | 暂未开放（ARM64 `v2.7.0` 已屏蔽） | — |
-| 手机通知扩展（`mi-notify`） | 实验性 | 暂未开放（ARM64 `v2.7.0` 已屏蔽） | — |
-| 手机相机扩展（`mi-camera`） | 实验性（x64 媒体源 + 自动 FFmpeg） | 暂未开放（ARM64 `v2.7.0` 已屏蔽） | — |
+| 蓝牙附近发现（`mi-ble`） | 开发中，v2.7.0 正式版暂不开放 | 开发中，v2.7.0 正式版暂不开放 | — |
+| 手机通知扩展（`mi-notify`） | 开发中，v2.7.0 正式版暂不开放 | 开发中，v2.7.0 正式版暂不开放 | — |
+| 手机相机扩展（`mi-camera`） | 开发中，v2.7.0 正式版暂不开放 | 开发中，v2.7.0 正式版暂不开放 | — |
 | 妙享桌面扩展（`mi-mirror`） | ✅（`mi-mirror-v1.0.2` x64） | ✅（`mi-mirror-v1.0.2` ARM64 原生提取器 + AnyCPU 桥；官方 `MiScreenShare.exe` 为隔离 x64 子进程依赖 Win11 Prism 仿真，待真机验证） | — |
 | 应用内原生 COM 防火墙一键 UAC 放行 | ✅ | ✅（待真机验证） | — |
 | `IP_UNICAST_IF` 物理网卡直连绕过代理 | ✅ | ✅（待真机验证） | —（按系统路由） |
@@ -161,7 +162,7 @@ powershell -ExecutionPolicy Bypass -File scripts\bench-memory.ps1 -SampleSeconds
 ### 方式一：下载 Release 一键包（无需配置环境）
 
 1. **建议先停用/卸载原版小米互联**（如无安装可跳过），避免原版 `micont_service` / `MiPcContinuityService` 冲突。
-2. 前往 [**GitHub Releases**](https://github.com/Aurum807/mi-hyperconnect-lite/releases/latest) 下载 **`mi-hyperconnect-win64.zip`**（Linux 用户下载 **`mi-hyperconnect-linux-x86_64.tar.gz`**），**Windows 11 ARM64 用户**前往独立发布页 [**Windows ARM64 `arm64-v2.7.0`**](https://github.com/Aurum807/mi-hyperconnect-lite/releases/tag/arm64-v2.7.0) 下载 **`mi-hyperconnect-win-arm64.zip`** 与 **`SHA256SUMS.txt`**（ARM64 走独立更新通道 `arm64-v*`，仅下载 ARM64 版本，与 x64 互不冲突；完整变更见 [CHANGELOG.md](CHANGELOG.md)）。
+2. 前往 [**GitHub Releases `v2.7.0`（Latest）**](https://github.com/Aurum807/mi-hyperconnect-lite/releases/latest) 下载对应平台安装包与 **`SHA256SUMS.txt`**：Windows x64 下载 **`mi-hyperconnect-win64.zip`**，Windows 11 ARM64 下载 **`mi-hyperconnect-win-arm64.zip`**，Linux x86_64 下载 **`mi-hyperconnect-linux-x86_64.tar.gz`**（`v2.7.0` 起已统一包含 ARM64 正式资产，并兼容历史 `arm64-v2.7.0` 独立标签通道；完整变更见 [CHANGELOG.md](CHANGELOG.md)）。
 3. **核对校验值（推荐）**：
    ```powershell
    Get-FileHash -Algorithm SHA256 .\mi-hyperconnect-win64.zip
@@ -243,4 +244,4 @@ cargo +stable-x86_64-pc-windows-msvc build --release --locked --target aarch64-p
 
 在「功能与设置」展开「设备与扩展」。进入「本机与存储」可修改设备名和文件接收目录。进入「扩展中心」可管理妙享桌面。首次安装优先校验并使用内置包，缺失或校验失败时按所选来源优先尝试下载，失败后尝试另一来源。妙享桌面会自动查找本机组件与安装包，必要时从小米官网下载约 408 MB，校验完成后自动启用。
 
-Windows x64 主程序已内置经 SHA-256 校验的妙享扩展 ZIP，无需单独复制 module-cache。小米官方运行组件不包含在主程序中。
+Windows x64 / ARM64 主程序已分别内置经 SHA-256 校验的 `mi-mirror-v1.0.2` 对应架构 ZIP，无需单独复制 module-cache。小米官方运行组件不包含在主程序中，三个未完成扩展（`mi-ble`、`mi-camera`、`mi-notify`）亦未内嵌至生产版主程序中。

@@ -264,7 +264,12 @@ fn main() -> Result<()> {
     }
 
     if cli.whats_new {
-        return open_update_gui(config, ui::local_release_info(mi_core::APP_VERSION), false, true);
+        return open_update_gui(
+            config,
+            ui::local_release_info(mi_core::APP_VERSION),
+            false,
+            true,
+        );
     }
     if cli.update_ui {
         let Some(_update_guard) = single_instance::acquire_update() else {
@@ -313,7 +318,9 @@ fn main() -> Result<()> {
         let mut settings_lock = single_instance::acquire_settings();
         if took_over {
             for _ in 0..40 {
-                if settings_lock.is_some() { break; }
+                if settings_lock.is_some() {
+                    break;
+                }
                 std::thread::sleep(std::time::Duration::from_millis(75));
                 settings_lock = single_instance::acquire_settings();
             }
@@ -331,7 +338,8 @@ fn main() -> Result<()> {
         } else {
             cli.subpage.as_deref()
         };
-        let initial_screen = if cli.settings || config.setup_completed || initial_subpage.is_some() {
+        let initial_screen = if cli.settings || config.setup_completed || initial_subpage.is_some()
+        {
             Screen::Settings
         } else {
             Screen::Login
@@ -456,24 +464,36 @@ fn open_gui(
 // Also recognize updates initiated by the 2.6 updater, which passes no flags.
 fn update_confirmed(log: &str, pid: u32) -> bool {
     log.rsplit_once("Replaced ").is_some_and(|(_, attempt)| {
-        attempt.rsplit_once("Started new version (PID ").is_some_and(|(_, start)| {
-            start.starts_with(&format!("{pid}); verifying it stays up."))
-                && start.contains("New version is running; syncing companion scripts and cleaning up.")
-        })
+        attempt
+            .rsplit_once("Started new version (PID ")
+            .is_some_and(|(_, start)| {
+                start.starts_with(&format!("{pid}); verifying it stays up."))
+                    && start.contains(
+                        "New version is running; syncing companion scripts and cleaning up.",
+                    )
+            })
     })
 }
 
 fn show_notes_after_update(exe: std::path::PathBuf) {
-    let Ok(dir) = paths::try_logs_dir() else { return };
+    let Ok(dir) = paths::try_logs_dir() else {
+        return;
+    };
     std::thread::spawn(move || {
         use std::io::{Read, Seek, SeekFrom};
         let path = dir.join("updater-apply.log");
         for _ in 0..40 {
             std::thread::sleep(std::time::Duration::from_millis(250));
-            let Ok(mut file) = std::fs::File::open(&path) else { continue };
-            let Ok(len) = file.metadata().map(|m| m.len()) else { continue };
+            let Ok(mut file) = std::fs::File::open(&path) else {
+                continue;
+            };
+            let Ok(len) = file.metadata().map(|m| m.len()) else {
+                continue;
+            };
             let mut tail = Vec::new();
-            if file.seek(SeekFrom::Start(len.saturating_sub(16384))).is_ok()
+            if file
+                .seek(SeekFrom::Start(len.saturating_sub(16384)))
+                .is_ok()
                 && file.take(16384).read_to_end(&mut tail).is_ok()
                 && update_confirmed(&String::from_utf8_lossy(&tail), std::process::id())
             {
@@ -486,7 +506,8 @@ fn show_notes_after_update(exe: std::path::PathBuf) {
 
 #[test]
 fn update_notes_require_success_for_current_launch() {
-    let start = "Replaced app with the new version.\nStarted new version (PID 123); verifying it stays up.";
+    let start =
+        "Replaced app with the new version.\nStarted new version (PID 123); verifying it stays up.";
     let ok = format!("{start}\nNew version is running; syncing companion scripts and cleaning up.");
     assert!(update_confirmed(&ok, 123));
     assert!(!update_confirmed(&ok, 12));
@@ -500,7 +521,11 @@ fn open_update_gui(
     preview_mode: bool,
     installed: bool,
 ) -> Result<()> {
-    let title = if installed { "更新日志 · 小米互联轻量版" } else { "发现新版本 · 小米互联轻量版" };
+    let title = if installed {
+        "更新日志 · 小米互联轻量版"
+    } else {
+        "发现新版本 · 小米互联轻量版"
+    };
     let (rgba, iw, ih) = icon::build_brand_rgba(64);
     let native_titlebar = ui::should_use_native_titlebar(&config);
     let [win_w, win_h] =
@@ -555,13 +580,14 @@ fn run_daemon_host(config: AppConfig) {
     shell_menu::ensure_registered(config.show_shell_menu);
 
     let popup_tx = popup_win32::spawn_popup_thread();
-    let tracker = Arc::new(std::sync::Mutex::new(tray_state::TrayStateTracker::from_config(&config)));
+    let tracker = Arc::new(std::sync::Mutex::new(
+        tray_state::TrayStateTracker::from_config(&config),
+    ));
     let initial_tray_snap = tracker
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .build_snapshot();
-    let (tray_state_tx, tray_state_rx) =
-        std::sync::mpsc::channel::<tray_state::TrayMenuSnapshot>();
+    let (tray_state_tx, tray_state_rx) = std::sync::mpsc::channel::<tray_state::TrayMenuSnapshot>();
     let (ipc_bcast_tx, _) = tokio::sync::broadcast::channel::<DaemonEvent>(128);
     let snapshot = Arc::new(std::sync::Mutex::new(ipc::DaemonSnapshot::default()));
     let shutdown_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));

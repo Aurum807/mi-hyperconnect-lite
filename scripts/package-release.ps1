@@ -19,10 +19,9 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
         $libRs = Get-Content -Raw (Join-Path $RepoRoot "crates\core\src\lib.rs")
         if ($libRs -match '(?ms)#\[cfg\(all\(target_os\s*=\s*"windows",\s*target_arch\s*=\s*"aarch64"\)\)\]\s*pub\s+const\s+APP_VERSION:\s*&str\s*=\s*"([^"]+)"') {
             $Version = $Matches[1]
-        } else {
-            throw "Could not parse ARM64 APP_VERSION from crates\core\src\lib.rs"
         }
-    } else {
+    }
+    if ([string]::IsNullOrWhiteSpace($Version)) {
         $cargoToml = Get-Content -Raw (Join-Path $RepoRoot "Cargo.toml")
         if ($cargoToml -match '(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"') {
             $Version = $Matches[1]

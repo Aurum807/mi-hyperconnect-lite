@@ -28,7 +28,9 @@ impl Running {
     pub fn done(&self) -> bool {
         self.task.is_finished()
     }
-    pub fn watching(&self) -> bool {self.stop.is_some() && !self.done()}
+    pub fn watching(&self) -> bool {
+        self.stop.is_some() && !self.done()
+    }
     pub fn stop(&mut self) {
         self.stop.take();
     }
@@ -81,7 +83,10 @@ pub fn start(
                 let registration = timeout(
                     Duration::from_secs(5),
                     session.extension_advertise(service, true),
-                ).await.context("手机服务注册超时").and_then(|r| r.map_err(Into::into));
+                )
+                .await
+                .context("手机服务注册超时")
+                .and_then(|r| r);
                 match registration {
                     Ok(_) => registered += 1,
                     Err(_) if id == "mi-notify" => log("一个通知通道注册失败，正在尝试其他通道"),
@@ -145,7 +150,9 @@ fn notice(data: &[u8], peer: &str) -> Option<Vec<u8>> {
     }
     fn object(v: &Value) -> Option<Value> {
         match v {
-            Value::String(s) => serde_json::from_str::<Value>(s).ok().filter(Value::is_object),
+            Value::String(s) => serde_json::from_str::<Value>(s)
+                .ok()
+                .filter(Value::is_object),
             Value::Object(_) => Some(v.clone()),
             _ => None,
         }
@@ -168,14 +175,23 @@ fn notice(data: &[u8], peer: &str) -> Option<Vec<u8>> {
         object(params.get("payload").or_else(|| params.get("data"))?)?
     };
     let p = payload.as_object()?;
-    let mid = [rpc.get("mid"), root.get("mid"), params.get("mid"), p.get("mid"),
-        rpc.get("id"), root.get("id")].into_iter().flatten()
-        .find(|v| v.is_u64() || v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 128))
-        .cloned().unwrap_or_else(|| {
-            // JSON-RPC notifications need no request id. Derive a local replay key.
-            use sha2::{Digest,Sha256};
-            json!(format!("local-{}",hex::encode(Sha256::digest(data))))
-        });
+    let mid = [
+        rpc.get("mid"),
+        root.get("mid"),
+        params.get("mid"),
+        p.get("mid"),
+        rpc.get("id"),
+        root.get("id"),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|v| v.is_u64() || v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 128))
+    .cloned()
+    .unwrap_or_else(|| {
+        // JSON-RPC notifications need no request id. Derive a local replay key.
+        use sha2::{Digest, Sha256};
+        json!(format!("local-{}", hex::encode(Sha256::digest(data))))
+    });
     let mut clean = json!({"sourceDeviceId":peer});
     for key in [
         "packageName",
@@ -199,9 +215,11 @@ fn notice(data: &[u8], peer: &str) -> Option<Vec<u8>> {
     {
         return None;
     }
-    if [&root, &rpc, &params, &payload].iter().any(|layer|
-        layer.get("verifyCode").is_some_and(|v| !v.is_null() && v.as_str() != Some("")))
-    {
+    if [&root, &rpc, &params, &payload].iter().any(|layer| {
+        layer
+            .get("verifyCode")
+            .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
+    }) {
         clean["title"] = json!("验证码通知");
         clean["content"] = json!("请在手机上查看");
     }
@@ -260,13 +278,15 @@ async fn notifications(s: &Session, exe: &Path, log: &Reporter) -> Result<()> {
     let mut replies = BufReader::new(proc.stdout.take().context("通知回执不可用")?).lines();
     let feedback = async {
         while let Some(line) = replies.next_line().await? {
-            let Ok(reply) = serde_json::from_str::<Value>(&line) else {continue};
-            match (reply["action"].as_str(),reply["display"].as_str()) {
-                (Some("invalid"),_) => log("通知字段校验失败，未记录正文"),
-                (Some("remove"),Some("windows")) => log("已请求撤回 Windows 通知"),
-                (_,Some("windows")) => log("已提交通知到 Windows 通知中心"),
-                (_,Some("disabled")) => log("Windows 通知不可用或已关闭"),
-                (_,Some("fallback")) => log("Windows 通知调用失败，已改用本地提示"),
+            let Ok(reply) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            match (reply["action"].as_str(), reply["display"].as_str()) {
+                (Some("invalid"), _) => log("通知字段校验失败，未记录正文"),
+                (Some("remove"), Some("windows")) => log("已请求撤回 Windows 通知"),
+                (_, Some("windows")) => log("已提交通知到 Windows 通知中心"),
+                (_, Some("disabled")) => log("Windows 通知不可用或已关闭"),
+                (_, Some("fallback")) => log("Windows 通知调用失败，已改用本地提示"),
                 _ => {}
             }
         }
@@ -304,8 +324,8 @@ async fn notifications(s: &Session, exe: &Path, log: &Reporter) -> Result<()> {
 }
 
 pub(crate) async fn camera_dependencies(install: bool) -> Result<PathBuf> {
-    let setup = mi_core::modules::verified_extension("mi-camera")?
-        .with_file_name("CameraSetup.exe");
+    let setup =
+        mi_core::modules::verified_extension("mi-camera")?.with_file_name("CameraSetup.exe");
     let mut cmd = Command::new(setup);
     cmd.arg(if install { "--prepare" } else { "--resolve" })
         .creation_flags(0x08000000)
@@ -430,16 +450,18 @@ async fn preview(
     log("Windows 已请求画面，正在查询手机镜头");
     let metadata = camera_metadata(s);
     let controller_present = s.camera_services()[2];
-    let control = async { if controller_present {
-        log("正在连接手机镜头和控制服务");
-        match timeout(Duration::from_secs(8), s.camera_controller_channel()).await {
-            Ok(Ok(ch)) => (Some(Stream(ch)), "控制通道已建立"),
-            Ok(Err(_)) => (None, "控制通道未建立"),
-            Err(_) => (None, "控制通道超时"),
+    let control = async {
+        if controller_present {
+            log("正在连接手机镜头和控制服务");
+            match timeout(Duration::from_secs(8), s.camera_controller_channel()).await {
+                Ok(Ok(ch)) => (Some(Stream(ch)), "控制通道已建立"),
+                Ok(Err(_)) => (None, "控制通道未建立"),
+                Err(_) => (None, "控制通道超时"),
+            }
+        } else {
+            (None, "未公布控制服务")
         }
-    } else {
-        (None, "未公布控制服务")
-    }};
+    };
     let ((_metadata, meta), (controller, ctrl)) = tokio::join!(metadata, control);
     let status = format!("{meta} · {ctrl}");
     log(&format!("{status} · 等待手机预览"));
@@ -468,12 +490,20 @@ async fn preview(
             };
             ensure!(packet.len() <= 4 * 1024 * 1024, "预览数据包过大");
             let bytes = stream.feed(&packet)?;
-            if bytes.is_empty() {continue;}
+            if bytes.is_empty() {
+                continue;
+            }
             if !started {
-                log(if stream.length_prefixed { "已识别长度前缀视频流，正在解码" } else { "已识别 Annex B 视频流，正在解码" });
+                log(if stream.length_prefixed {
+                    "已识别长度前缀视频流，正在解码"
+                } else {
+                    "已识别 Annex B 视频流，正在解码"
+                });
                 started = true;
             }
-            timeout(Duration::from_secs(4), input.write_all(&bytes)).await.context("解码器输入阻塞")??;
+            timeout(Duration::from_secs(4), input.write_all(&bytes))
+                .await
+                .context("解码器输入阻塞")??;
         }
         #[allow(unreachable_code)]
         Ok::<(), anyhow::Error>(())
@@ -493,68 +523,32 @@ async fn preview(
     tokio::select! {r=pump=>r,r=render=>r}
 }
 
-
-#[cfg(test)]
-mod phone_notice_tests {
-    use super::*;
-    #[test]
-    fn idless_forward_has_stable_replay_key() {
-        let v=br#"{"method":"notif.forward","params":{"packageName":"test","notificationId":9,"postTime":1}}"#;
-        let a=notice(v,"peer").unwrap();
-        assert_eq!(a,notice(v,"peer").unwrap());
-        assert!(serde_json::from_slice::<Value>(&a).unwrap()["mid"].as_str().unwrap().starts_with("local-"));
-    }
-    #[test]
-    fn fragmented_camera_start() {
-        for bytes in [&[0,0,1,0x67,4][..], &[0,0,0,1,0x67,4][..]] {
-            for n in 1..=bytes.len() {
-                let mut s = CameraStream::default();
-                let out:Vec<_> = bytes.chunks(n).flat_map(|c| s.feed(c).unwrap()).collect();
-                assert_eq!(out,bytes);
-            }
-        }
-        let bytes = [0,0,0,3,0x67,1,2,0,0,0,2,0x68,4];
-        for n in 1..=bytes.len() {
-            let mut s = CameraStream::default();
-            let out:Vec<_> = bytes.chunks(n).flat_map(|c| s.feed(c).unwrap()).collect();
-            assert_eq!(out,[0,0,0,1,0x67,1,2,0,0,0,1,0x68,4]);
-        }
-        for bad in [[0,0,0,0,0x67], [0xff,0,0,1,0x67], [0,0,0,4,0xff]] {
-            assert!(CameraStream::default().feed(&bad).is_err());
-        }
-    }
-    #[test]
-    fn wrapped_messages_keep_session_identity_and_hide_codes() {
-        let payload = json!({"sourceDeviceId":"fake","packageName":"demo","notificationId":0,
-            "postTime":123,"title":"secret","content":"123456"});
-        let rpc = json!({"method":"notif.forward","params":{"verifyCode":"123456","payload":payload.to_string()}});
-        let packet = json!({"method":"rpc/call","id":42,"params":rpc.to_string()});
-        let out=notice(packet.to_string().as_bytes(),"peer").unwrap();
-        let v:Value=serde_json::from_slice(&out).unwrap();
-        assert_eq!(v["mid"],42);
-        assert_eq!(v["params"]["sourceDeviceId"],"peer");
-        assert!(!v.to_string().contains("123456"));
-        assert!(notice(br#"{"method":"other","params":{}}"#,"peer").is_none());
-        assert!(notice(&vec![0;65537],"peer").is_none());
-    }
-}
-
-
 // The extension cannot supply routes, identity, or credentials.
-pub fn start_ble(filter: u16, wake: tokio::sync::mpsc::Sender<()>,
-    emit: impl Fn(DaemonEvent) + Send + Sync + 'static) -> Running {
-    let (tx,mut stop)=oneshot::channel();
-    let task=tokio::spawn(async move {
-        let state=|active,label:&str| emit(DaemonEvent::PhoneExtensionStateChanged {
-            id:"mi-ble".into(),active,device_name:active.then(||label.to_owned())
-        });
-        let run=async {
-            let exe=tokio::task::spawn_blocking(||mi_core::modules::verified_extension("mi-ble")).await??;
-            if !matches!(stop.try_recv(),Err(oneshot::error::TryRecvError::Empty)) {return Ok(());}
-            let mut p=child(&exe).arg("--watch").stdout(Stdio::piped()).spawn()?;
-            let mut stdin=p.stdin.take().context("缺少控制管道")?;
+pub fn start_ble(
+    filter: u16,
+    wake: tokio::sync::mpsc::Sender<()>,
+    emit: impl Fn(DaemonEvent) + Send + Sync + 'static,
+) -> Running {
+    let (tx, mut stop) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        let state = |active, label: &str| {
+            emit(DaemonEvent::PhoneExtensionStateChanged {
+                id: "mi-ble".into(),
+                active,
+                device_name: active.then(|| label.to_owned()),
+            })
+        };
+        let run = async {
+            let exe =
+                tokio::task::spawn_blocking(|| mi_core::modules::verified_extension("mi-ble"))
+                    .await??;
+            if !matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+                return Ok(());
+            }
+            let mut p = child(&exe).arg("--watch").stdout(Stdio::piped()).spawn()?;
+            let mut stdin = p.stdin.take().context("缺少控制管道")?;
             stdin.write_all(format!("{filter}\n").as_bytes()).await?;
-            let mut lines=BufReader::new(p.stdout.take().context("缺少发现管道")?).lines();
+            let mut lines = BufReader::new(p.stdout.take().context("缺少发现管道")?).lines();
             tokio::select! {
                 biased;
                 _=&mut stop=>return Ok(()),
@@ -562,9 +556,11 @@ pub fn start_ble(filter: u16, wake: tokio::sync::mpsc::Sender<()>,
                     ensure!(r??.as_deref()==Some("ready"),"请检查蓝牙适配器与权限");
                 }
             }
-            state(true,"正在监听");
-            emit(DaemonEvent::Log("[mi-ble] 已开始被动监听，等待匹配信号".into()));
-            let mut last=None;
+            state(true, "正在监听");
+            emit(DaemonEvent::Log(
+                "[mi-ble] 已开始被动监听，等待匹配信号".into(),
+            ));
+            let mut last = None;
             loop {
                 tokio::select! {
                     _=&mut stop=>{
@@ -592,14 +588,17 @@ pub fn start_ble(filter: u16, wake: tokio::sync::mpsc::Sender<()>,
                 }
             }
         };
-        let message=match run.await {
-            Ok(())=>"已停止监听".to_owned(),
-            Err(e)=>format!("监听失败 · {e}"),
+        let message = match run.await {
+            Ok(()) => "已停止监听".to_owned(),
+            Err(e) => format!("监听失败 · {e}"),
         };
         emit(DaemonEvent::Log(format!("[mi-ble] {message}")));
-        state(false,"");
+        state(false, "");
     });
-    Running{stop:Some(tx),task}
+    Running {
+        stop: Some(tx),
+        task,
+    }
 }
 
 // Normalize H.264 with 4-byte big-endian NAL sizes. Preserve Annex B
@@ -614,7 +613,9 @@ struct CameraStream {
 
 impl CameraStream {
     fn feed(&mut self, mut data: &[u8]) -> Result<Vec<u8>> {
-        if self.annex_b {return Ok(data.to_vec());}
+        if self.annex_b {
+            return Ok(data.to_vec());
+        }
         let mut out = Vec::new();
         while !data.is_empty() {
             if self.remaining != 0 {
@@ -624,26 +625,90 @@ impl CameraStream {
                 data = &data[n..];
                 continue;
             }
-            let n = (4-self.header.len()).min(data.len());
+            let n = (4 - self.header.len()).min(data.len());
             self.header.extend_from_slice(&data[..n]);
             data = &data[n..];
-            if self.header.len() < 4 {break;}
-            if !self.length_prefixed && (self.header.starts_with(&[0,0,1]) || self.header == [0,0,0,1]) {
+            if self.header.len() < 4 {
+                break;
+            }
+            if !self.length_prefixed
+                && (self.header.starts_with(&[0, 0, 1]) || self.header == [0, 0, 0, 1])
+            {
                 self.annex_b = true;
                 out.extend_from_slice(&self.header);
                 out.extend_from_slice(data);
                 break;
             }
-            if data.is_empty() {break;}
+            if data.is_empty() {
+                break;
+            }
             let size = u32::from_be_bytes(self.header.as_slice().try_into()?) as usize;
             let kind = data[0] & 31;
-            ensure!((1..=4*1024*1024).contains(&size) && data[0] & 128 == 0 && (1..=23).contains(&kind),
-                "预览封装不支持或视频单元长度异常");
+            ensure!(
+                (1..=4 * 1024 * 1024).contains(&size)
+                    && data[0] & 128 == 0
+                    && (1..=23).contains(&kind),
+                "预览封装不支持或视频单元长度异常"
+            );
             self.length_prefixed = true;
             self.remaining = size;
             self.header.clear();
-            out.extend_from_slice(&[0,0,0,1]);
+            out.extend_from_slice(&[0, 0, 0, 1]);
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod phone_notice_tests {
+    use super::*;
+    #[test]
+    fn idless_forward_has_stable_replay_key() {
+        let v=br#"{"method":"notif.forward","params":{"packageName":"test","notificationId":9,"postTime":1}}"#;
+        let a = notice(v, "peer").unwrap();
+        assert_eq!(a, notice(v, "peer").unwrap());
+        assert!(
+            serde_json::from_slice::<Value>(&a).unwrap()["mid"]
+                .as_str()
+                .unwrap()
+                .starts_with("local-")
+        );
+    }
+    #[test]
+    fn fragmented_camera_start() {
+        for bytes in [&[0, 0, 1, 0x67, 4][..], &[0, 0, 0, 1, 0x67, 4][..]] {
+            for n in 1..=bytes.len() {
+                let mut s = CameraStream::default();
+                let out: Vec<_> = bytes.chunks(n).flat_map(|c| s.feed(c).unwrap()).collect();
+                assert_eq!(out, bytes);
+            }
+        }
+        let bytes = [0, 0, 0, 3, 0x67, 1, 2, 0, 0, 0, 2, 0x68, 4];
+        for n in 1..=bytes.len() {
+            let mut s = CameraStream::default();
+            let out: Vec<_> = bytes.chunks(n).flat_map(|c| s.feed(c).unwrap()).collect();
+            assert_eq!(out, [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 0, 1, 0x68, 4]);
+        }
+        for bad in [
+            [0, 0, 0, 0, 0x67],
+            [0xff, 0, 0, 1, 0x67],
+            [0, 0, 0, 4, 0xff],
+        ] {
+            assert!(CameraStream::default().feed(&bad).is_err());
+        }
+    }
+    #[test]
+    fn wrapped_messages_keep_session_identity_and_hide_codes() {
+        let payload = json!({"sourceDeviceId":"fake","packageName":"demo","notificationId":0,
+            "postTime":123,"title":"secret","content":"123456"});
+        let rpc = json!({"method":"notif.forward","params":{"verifyCode":"123456","payload":payload.to_string()}});
+        let packet = json!({"method":"rpc/call","id":42,"params":rpc.to_string()});
+        let out = notice(packet.to_string().as_bytes(), "peer").unwrap();
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["mid"], 42);
+        assert_eq!(v["params"]["sourceDeviceId"], "peer");
+        assert!(!v.to_string().contains("123456"));
+        assert!(notice(br#"{"method":"other","params":{}}"#, "peer").is_none());
+        assert!(notice(&vec![0; 65537], "peer").is_none());
     }
 }

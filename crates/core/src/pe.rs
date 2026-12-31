@@ -135,8 +135,7 @@ fn is_clr_anycpu_pe32(
     if clr_rva == 0 || clr_size < 20 {
         return false;
     }
-    let Some(clr_file_off) = rva_to_file_offset(bytes, sec_table_off, num_sections, clr_rva)
-    else {
+    let Some(clr_file_off) = rva_to_file_offset(bytes, sec_table_off, num_sections, clr_rva) else {
         return false;
     };
     // IMAGE_COR20_HEADER.Flags is a u32 at offset +16.

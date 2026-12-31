@@ -48,7 +48,12 @@ jobs:
           if ($libRs -match '(?ms)#\[cfg\(all\(target_os\s*=\s*"windows",\s*target_arch\s*=\s*"aarch64"\)\)\]\s*pub\s+const\s+APP_VERSION:\s*&str\s*=\s*"([^"]+)"') {
             $appVer = $Matches[1]
           } else {
-            throw "Could not parse ARM64 APP_VERSION from crates/core/src/lib.rs"
+            $cargoToml = Get-Content -Raw "Cargo.toml"
+            if ($cargoToml -match '(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"') {
+              $appVer = $Matches[1]
+            } else {
+              throw "Could not parse ARM64 APP_VERSION or Cargo.toml version"
+            }
           }
           $tagVer = "${{ github.ref_name }}" -replace '^arm64-v', ''
           Write-Host "tag=${{ github.ref_name }} (version=$tagVer), ARM64 APP_VERSION=$appVer"

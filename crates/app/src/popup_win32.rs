@@ -2857,8 +2857,8 @@ mod tests {
         use crate::daemon::TransferSnapshot;
         use mi_core::TransferSpeedUnit;
 
-        let make = |show_speed, show_size, unit, failed, transferred, total, speed_bps| {
-            TransferSnapshot {
+        let make =
+            |show_speed, show_size, unit, failed, transferred, total, speed_bps| TransferSnapshot {
                 direction: "发送 → Xiaomi 17".into(),
                 filename: "video.mp4".into(),
                 transferred,
@@ -2871,8 +2871,7 @@ mod tests {
                 show_speed,
                 speed_unit: unit,
                 show_size,
-            }
-        };
+            };
 
         let mb = 1024 * 1024;
         assert_eq!(

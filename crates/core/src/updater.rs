@@ -376,7 +376,8 @@ pub fn parse_arm64_releases_json(
 ) -> Result<Option<ReleaseInfo>> {
     let dtos: Vec<GithubReleaseDto> =
         serde_json::from_slice(bytes).context("解析 GitHub Releases 列表 JSON 失败")?;
-    let mut best: Option<(ReleaseInfo, ((u64, u64, u64), bool))> = None;
+    type Arm64Candidate = (ReleaseInfo, ((u64, u64, u64), bool));
+    let mut best: Option<Arm64Candidate> = None;
     for dto in dtos {
         let Some((info, ver, is_arm64_channel)) = parse_release_dto(dto, preferred_asset, true)
         else {
@@ -564,17 +565,71 @@ async fn fetch_expected_sha(
     }
 }
 
-async fn fetch_release_once(
+/// Normalizes an expected release version or release tag handed to the
+/// self-installer into canonical `major.minor.patch` form without relaxing
+/// semver or architecture isolation rules.
+///
+/// Accepts `X.Y.Z` and `vX.Y.Z` / `VX.Y.Z` on all architectures, and accepts
+/// `arm64-vX.Y.Z` ONLY when `allow_arm64_tag` is `true` (Windows ARM64).
+pub fn normalize_install_expected_version_for(
+    expected_version: &str,
+    allow_arm64_tag: bool,
+) -> Option<String> {
+    let trimmed = expected_version.trim();
+    let core = if allow_arm64_tag {
+        if let Some(rest) = trimmed.strip_prefix(ARM64_RELEASE_TAG_PREFIX) {
+            // Require bare `X.Y.Z` immediately after `arm64-v` (reject `arm64-vv2.7.1`).
+            if rest.starts_with(['v', 'V']) {
+                return None;
+            }
+            rest
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    let (maj, min, pat) = parse_semver(core)?;
+    Some(format!("{maj}.{min}.{pat}"))
+}
+
+/// Validates the `--version` stdout reported by an extracted update binary
+/// against a canonical `major.minor.patch` expected version.
+pub fn verify_reported_binary_version(reported_stdout: &str, clean_ver: &str) -> Result<()> {
+    let reported = reported_stdout.trim();
+    let expected_line = format!("mi-hyperconnect {clean_ver}");
+    ensure!(
+        reported == expected_line || reported == clean_ver,
+        "新版程序版本号校验不匹配（预期 {expected_line}，实际 {reported}）"
+    );
+    Ok(())
+}
+
+/// Resolves the update API URL, expected archive name, and feed mode for a
+/// given `(target_os, target_arch, source)` tuple so GitHub Direct and China
+/// Mirror share identical architecture selection rules.
+pub fn select_update_endpoint(
+    target_os: &str,
+    target_arch: &str,
     source: UpdateSource,
-    preferred_asset: &str,
-) -> Result<Option<ReleaseInfo>> {
-    let is_arm64_win = cfg!(all(target_os = "windows", target_arch = "aarch64"));
+) -> Result<(String, &'static str, bool)> {
+    let is_arm64_win = target_os == "windows" && target_arch == "aarch64";
     let api_raw = if is_arm64_win {
         GITHUB_ARM64_RELEASES_API
     } else {
         GITHUB_RELEASES_API
     };
-    let url = apply_source_url(api_raw, source)?;
+    let resolved_url = apply_source_url(api_raw, source)?;
+    let asset_name = expected_asset_name_for(target_os, target_arch);
+    Ok((resolved_url, asset_name, is_arm64_win))
+}
+
+async fn fetch_release_once(
+    source: UpdateSource,
+    preferred_asset: &str,
+) -> Result<Option<ReleaseInfo>> {
+    let (url, _, is_arm64_win) =
+        select_update_endpoint(std::env::consts::OS, std::env::consts::ARCH, source)?;
     let client = build_client(CHECK_TIMEOUT, source)?;
     let resp = client
         .get(&url)
@@ -873,11 +928,9 @@ pub fn launch_self_install(zip_path: &Path, expected_version: &str) -> Result<()
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
-    let clean_ver = expected_version.trim().trim_start_matches('v');
-    ensure!(
-        !clean_ver.is_empty() && parse_semver(clean_ver).is_some(),
-        "无效的目标版本号：{expected_version}"
-    );
+    let allow_arm64_tag = cfg!(all(target_os = "windows", target_arch = "aarch64"));
+    let clean_ver = normalize_install_expected_version_for(expected_version, allow_arm64_tag)
+        .ok_or_else(|| anyhow::anyhow!("无效的目标版本号：{expected_version}"))?;
     ensure!(
         zip_path.is_file(),
         "安装包文件不存在：{}",
@@ -1005,11 +1058,13 @@ try {
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .context("校验新版程序版本号失败")?;
-    let reported = String::from_utf8_lossy(&ver_out.stdout).trim().to_owned();
-    let expected_line = format!("mi-hyperconnect {clean_ver}");
-    if !ver_out.status.success() || (reported != expected_line && reported != clean_ver) {
+    let reported = String::from_utf8_lossy(&ver_out.stdout);
+    if !ver_out.status.success() || verify_reported_binary_version(&reported, &clean_ver).is_err() {
         let _ = std::fs::remove_dir_all(&stage_dir);
-        anyhow::bail!("新版程序版本号校验不匹配（预期 {expected_line}，实际 {reported}）");
+        anyhow::bail!(
+            "新版程序版本号校验不匹配（预期 mi-hyperconnect {clean_ver}，实际 {}）",
+            reported.trim()
+        );
     }
 
     // Spawn detached replacer script outside stage_dir so it can clean up stage_dir after exit.
@@ -1697,9 +1752,8 @@ mod tests {
 
         let h_arm = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
         let h_x64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let sums = format!(
-            "{h_x64}  mi-hyperconnect-win64.zip\n{h_arm}  mi-hyperconnect-win-arm64.zip\n"
-        );
+        let sums =
+            format!("{h_x64}  mi-hyperconnect-win64.zip\n{h_arm}  mi-hyperconnect-win-arm64.zip\n");
         assert_eq!(
             parse_sha256sums(&sums, "mi-hyperconnect-win-arm64.zip"),
             Some(h_arm.to_owned())
@@ -1863,8 +1917,248 @@ mod tests {
         assert!(!SELF_INSTALL_PS_SCRIPT.contains("portable-data"));
         assert!(!SELF_INSTALL_PS_SCRIPT.contains("portable.flag"));
         assert!(!SELF_INSTALL_PS_SCRIPT.contains("storage-bootstrap.json"));
-        assert!(SELF_INSTALL_PS_SCRIPT.contains("Copy-Item -LiteralPath $NewExe -Destination $TargetExe"));
-        assert!(SELF_INSTALL_PS_SCRIPT.contains("mi-hyperconnect.exe") || SELF_INSTALL_PS_SCRIPT.contains("$TargetExe"));
+        assert!(
+            SELF_INSTALL_PS_SCRIPT
+                .contains("Copy-Item -LiteralPath $NewExe -Destination $TargetExe")
+        );
+        assert!(
+            SELF_INSTALL_PS_SCRIPT.contains("mi-hyperconnect.exe")
+                || SELF_INSTALL_PS_SCRIPT.contains("$TargetExe")
+        );
         assert!(SELF_INSTALL_PS_SCRIPT.contains("Invoke-Rollback"));
+    }
+
+    #[test]
+    fn x64_and_arm64_update_from_unified_release_normalize_and_verify() {
+        let unified_release = br#"{
+            "tag_name": "v2.7.1",
+            "name": "v2.7.1",
+            "body": "Unified release",
+            "published_at": "2027-01-01T10:00:00Z",
+            "html_url": "https://github.com/Aurum807/mi-hyperconnect-lite/releases/tag/v2.7.1",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {"name": "mi-hyperconnect-win64.zip", "browser_download_url": "https://github.com/Aurum807/mi-hyperconnect-lite/releases/download/v2.7.1/mi-hyperconnect-win64.zip", "size": 5000},
+                {"name": "mi-hyperconnect-win-arm64.zip", "browser_download_url": "https://github.com/Aurum807/mi-hyperconnect-lite/releases/download/v2.7.1/mi-hyperconnect-win-arm64.zip", "size": 4900},
+                {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/Aurum807/mi-hyperconnect-lite/releases/download/v2.7.1/SHA256SUMS.txt", "size": 256}
+            ]
+        }"#;
+        // 1. x64 from unified Release (v2.7.1)
+        let x64_info = parse_release_json(unified_release, "mi-hyperconnect-win64.zip")
+            .unwrap()
+            .unwrap();
+        assert_eq!(x64_info.tag, "v2.7.1");
+        assert_eq!(x64_info.version, "2.7.1");
+        assert_eq!(
+            x64_info.asset.as_ref().unwrap().name,
+            "mi-hyperconnect-win64.zip"
+        );
+        assert!(x64_info.checksums_url.is_some());
+        assert!(is_newer_version(&x64_info.version, "2.7.0"));
+        assert_eq!(
+            normalize_install_expected_version_for(&x64_info.version, false).as_deref(),
+            Some("2.7.1")
+        );
+        assert_eq!(
+            normalize_install_expected_version_for(&x64_info.tag, false).as_deref(),
+            Some("2.7.1")
+        );
+        assert!(verify_reported_binary_version("mi-hyperconnect 2.7.1", "2.7.1").is_ok());
+
+        // 2. ARM64 from unified Release (v2.7.1)
+        let feed = format!("[{}]", std::str::from_utf8(unified_release).unwrap());
+        let arm_info = parse_arm64_releases_json(feed.as_bytes(), "mi-hyperconnect-win-arm64.zip")
+            .unwrap()
+            .unwrap();
+        assert_eq!(arm_info.tag, "v2.7.1");
+        assert_eq!(arm_info.version, "2.7.1");
+        assert_eq!(
+            arm_info.asset.as_ref().unwrap().name,
+            "mi-hyperconnect-win-arm64.zip"
+        );
+        assert!(arm_info.checksums_url.is_some());
+        assert!(is_newer_version(&arm_info.version, "2.7.0"));
+        assert_eq!(
+            normalize_install_expected_version_for(&arm_info.version, true).as_deref(),
+            Some("2.7.1")
+        );
+        assert_eq!(
+            normalize_install_expected_version_for(&arm_info.tag, true).as_deref(),
+            Some("2.7.1")
+        );
+        assert!(verify_reported_binary_version("mi-hyperconnect 2.7.1", "2.7.1").is_ok());
+    }
+
+    #[test]
+    fn arm64_independent_release_normalizes_for_installer_and_rejects_bad_versions() {
+        // 3. ARM64 from independent arm64-v2.7.1 Release
+        let arm_feed = br#"[
+            {
+                "tag_name": "arm64-v2.7.1",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    {"name": "mi-hyperconnect-win-arm64.zip", "browser_download_url": "https://github.com/Aurum807/mi-hyperconnect-lite/releases/download/arm64-v2.7.1/mi-hyperconnect-win-arm64.zip", "size": 4900},
+                    {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/Aurum807/mi-hyperconnect-lite/releases/download/arm64-v2.7.1/SHA256SUMS.txt", "size": 128}
+                ]
+            }
+        ]"#;
+        let info = parse_arm64_releases_json(arm_feed, "mi-hyperconnect-win-arm64.zip")
+            .unwrap()
+            .unwrap();
+        assert_eq!(info.tag, "arm64-v2.7.1");
+        assert_eq!(info.version, "2.7.1");
+        assert_eq!(
+            info.asset.as_ref().unwrap().name,
+            "mi-hyperconnect-win-arm64.zip"
+        );
+        assert_eq!(
+            normalize_install_expected_version_for(&info.version, true).as_deref(),
+            Some("2.7.1")
+        );
+        assert_eq!(
+            normalize_install_expected_version_for(&info.tag, true).as_deref(),
+            Some("2.7.1")
+        );
+        assert!(verify_reported_binary_version("mi-hyperconnect 2.7.1", "2.7.1").is_ok());
+        assert!(verify_reported_binary_version("mi-hyperconnect arm64-v2.7.1", "2.7.1").is_err());
+
+        for bad in [
+            "arm64-vv2.7.1",
+            "arm64-2.7.1",
+            "arm64-v2.7.1-dev.1",
+            "x64-v2.7.1",
+            "v2.7.1;calc",
+            "../2.7.1",
+            "",
+        ] {
+            assert_eq!(
+                normalize_install_expected_version_for(bad, true),
+                None,
+                "expected rejection for ARM64 input {bad:?}"
+            );
+            assert_eq!(
+                normalize_install_expected_version_for(bad, false),
+                None,
+                "expected rejection for x64 input {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn x64_ignores_arm64_independent_release_even_with_win64_asset() {
+        // 4. x64 ignores ARM64 independent Release
+        let arm_release_with_x64 = br#"{
+            "tag_name": "arm64-v2.7.1",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {"name": "mi-hyperconnect-win64.zip", "browser_download_url": "https://github.com/Aurum807/mi-hyperconnect-lite/releases/download/arm64-v2.7.1/mi-hyperconnect-win64.zip", "size": 5000},
+                {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/Aurum807/mi-hyperconnect-lite/releases/download/arm64-v2.7.1/SHA256SUMS.txt", "size": 128}
+            ]
+        }"#;
+        assert_eq!(
+            parse_release_json(arm_release_with_x64, "mi-hyperconnect-win64.zip").unwrap(),
+            None
+        );
+        assert_eq!(
+            normalize_install_expected_version_for("arm64-v2.7.1", false),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_own_arch_asset_never_falls_back_to_other_arch() {
+        // 6. Missing own-architecture asset never falls back to the other architecture.
+        let arm_only_unified = br#"{
+            "tag_name": "v2.7.1",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {"name": "mi-hyperconnect-win-arm64.zip", "browser_download_url": "https://github.com/Aurum807/mi-hyperconnect-lite/releases/download/v2.7.1/mi-hyperconnect-win-arm64.zip", "size": 4900},
+                {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/Aurum807/mi-hyperconnect-lite/releases/download/v2.7.1/SHA256SUMS.txt", "size": 128}
+            ]
+        }"#;
+        let x64_info = parse_release_json(arm_only_unified, "mi-hyperconnect-win64.zip")
+            .unwrap()
+            .unwrap();
+        assert!(x64_info.asset.is_none());
+        let dest = std::env::temp_dir().join(format!("mi-upd-no-fallback-{}", uuid::Uuid::new_v4()));
+        let err = download_release_asset(
+            &x64_info,
+            UpdateSource::GitHub,
+            &dest,
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .await;
+        assert!(err.is_err());
+        assert!(!dest.exists());
+
+        let x64_only_feed = br#"[
+            {
+                "tag_name": "v2.7.2",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    {"name": "mi-hyperconnect-win64.zip", "browser_download_url": "https://github.com/Aurum807/mi-hyperconnect-lite/releases/download/v2.7.2/mi-hyperconnect-win64.zip", "size": 5000},
+                    {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/Aurum807/mi-hyperconnect-lite/releases/download/v2.7.2/SHA256SUMS.txt", "size": 128}
+                ]
+            }
+        ]"#;
+        assert_eq!(
+            parse_arm64_releases_json(x64_only_feed, "mi-hyperconnect-win-arm64.zip").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn github_direct_and_mirror_share_identical_arch_selection() {
+        // 7. GitHub Direct and China Mirror preserve identical architecture selection logic.
+        for (os, arch, expected_asset, expected_arm_feed) in [
+            ("windows", "x86_64", "mi-hyperconnect-win64.zip", false),
+            (
+                "windows",
+                "aarch64",
+                "mi-hyperconnect-win-arm64.zip",
+                true,
+            ),
+        ] {
+            let (gh_url, gh_asset, gh_feed) =
+                select_update_endpoint(os, arch, UpdateSource::GitHub).unwrap();
+            let (mr_url, mr_asset, mr_feed) =
+                select_update_endpoint(os, arch, UpdateSource::Mirror).unwrap();
+            assert_eq!(gh_asset, expected_asset);
+            assert_eq!(mr_asset, expected_asset);
+            assert_eq!(gh_feed, expected_arm_feed);
+            assert_eq!(mr_feed, expected_arm_feed);
+            assert_eq!(mr_url, format!("{MIRROR_PREFIX}{gh_url}"));
+        }
+
+        for raw_url in [
+            "https://github.com/Aurum807/mi-hyperconnect-lite/releases/download/v2.7.1/mi-hyperconnect-win64.zip",
+            "https://github.com/Aurum807/mi-hyperconnect-lite/releases/download/v2.7.1/mi-hyperconnect-win-arm64.zip",
+            "https://github.com/Aurum807/mi-hyperconnect-lite/releases/download/arm64-v2.7.1/mi-hyperconnect-win-arm64.zip",
+        ] {
+            let direct = apply_source_url(raw_url, UpdateSource::GitHub).unwrap();
+            let mirror = apply_source_url(raw_url, UpdateSource::Mirror).unwrap();
+            assert_eq!(direct, raw_url);
+            assert_eq!(mirror, format!("{MIRROR_PREFIX}{raw_url}"));
+        }
+
+        let sums = "https://github.com/Aurum807/mi-hyperconnect-lite/releases/download/arm64-v2.7.1/SHA256SUMS.txt";
+        assert_eq!(
+            decide_checksum_policy(UpdateSource::GitHub, Some(sums))
+                .unwrap()
+                .fetch_source,
+            UpdateSource::GitHub
+        );
+        assert_eq!(
+            decide_checksum_policy(UpdateSource::Mirror, Some(sums))
+                .unwrap()
+                .fetch_source,
+            UpdateSource::GitHub
+        );
     }
 }

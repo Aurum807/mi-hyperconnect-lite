@@ -261,6 +261,7 @@ pub struct ProgressiveBlurHandle(Arc<Mutex<Option<ProgressiveBlurGl>>>);
 
 impl ProgressiveBlurHandle {
     pub fn new(gl: Option<&glow::Context>) -> Self {
+        // SAFETY: `gl` is a valid active OpenGL context supplied by eframe on the UI thread.
         let state = gl.and_then(|gl| match unsafe { ProgressiveBlurGl::new(gl) } {
             Ok(inner) => Some(inner),
             Err(err) => {
@@ -298,6 +299,7 @@ impl ProgressiveBlurHandle {
             }
             let gl = glow_painter.gl();
             let restore_fbo = glow_painter.intermediate_fbo();
+            // SAFETY: Runs inside eframe's glow paint callback with a valid active GL context.
             if let Err(err) = unsafe { blur.draw(gl, &info, restore_fbo, params) } {
                 tracing::warn!("progressive blur draw failed; disabling GPU blur: {err}");
                 blur.failed_runtime = true;
@@ -315,6 +317,7 @@ impl ProgressiveBlurHandle {
         if let Some(mut blur) = guard.take()
             && let Some(gl) = gl
         {
+            // SAFETY: Called during shutdown with the owning GL context still current.
             unsafe { blur.destroy(gl) };
         }
     }
@@ -329,21 +332,28 @@ impl ProgressiveBlurGl {
         let new_iface = shader_version.is_new_shader_interface() as i32;
         let version_decl = shader_version.version_declaration();
 
-        let vert_src = format!("{version_decl}#define NEW_SHADER_INTERFACE {new_iface}\n{VERT_SRC}");
-        let frag_src = format!("{version_decl}#define NEW_SHADER_INTERFACE {new_iface}\n{FRAG_SRC}");
+        let vert_src =
+            format!("{version_decl}#define NEW_SHADER_INTERFACE {new_iface}\n{VERT_SRC}");
+        let frag_src =
+            format!("{version_decl}#define NEW_SHADER_INTERFACE {new_iface}\n{FRAG_SRC}");
 
+        // SAFETY: GL context is active and vertex shader source is valid UTF-8.
         let vert = unsafe { compile_shader(gl, glow::VERTEX_SHADER, &vert_src)? };
+        // SAFETY: GL context is active and fragment shader source is valid UTF-8.
         let frag = match unsafe { compile_shader(gl, glow::FRAGMENT_SHADER, &frag_src) } {
             Ok(s) => s,
             Err(err) => {
+                // SAFETY: `vert` is a live shader owned by this function.
                 unsafe { gl.delete_shader(vert) };
                 return Err(err);
             }
         };
 
+        // SAFETY: Both `vert` and `frag` are compiled shaders on the active GL context.
         let program = match unsafe { link_program(gl, vert, frag) } {
             Ok(p) => p,
             Err(err) => {
+                // SAFETY: Cleans up both owned shaders on link failure.
                 unsafe {
                     gl.delete_shader(vert);
                     gl.delete_shader(frag);
@@ -351,6 +361,7 @@ impl ProgressiveBlurGl {
                 return Err(err);
             }
         };
+        // SAFETY: Detaches and deletes shaders now linked into `program`.
         unsafe {
             gl.detach_shader(program, vert);
             gl.detach_shader(program, frag);
@@ -358,21 +369,31 @@ impl ProgressiveBlurGl {
             gl.delete_shader(frag);
         }
 
+        // SAFETY: Queries attribute location on the live linked `program`.
         let Some(a_pos_loc) = (unsafe { gl.get_attrib_location(program, "a_pos") }) else {
+            // SAFETY: Deletes owned `program` before returning error.
             unsafe { gl.delete_program(program) };
             return Err("shader attribute `a_pos` not found".into());
         };
 
+        // SAFETY: Queries uniform locations on the live linked `program`.
         let u_tex = unsafe { gl.get_uniform_location(program, "u_tex") };
+        // SAFETY: Queries uniform location on the live linked `program`.
         let u_texel_dir = unsafe { gl.get_uniform_location(program, "u_texel_dir") };
+        // SAFETY: Queries uniform location on the live linked `program`.
         let u_y_params = unsafe { gl.get_uniform_location(program, "u_y_params") };
+        // SAFETY: Queries uniform location on the live linked `program`.
         let u_blur_params = unsafe { gl.get_uniform_location(program, "u_blur_params") };
+        // SAFETY: Queries uniform location on the live linked `program`.
         let u_tint_params = unsafe { gl.get_uniform_location(program, "u_tint_params") };
+        // SAFETY: Queries uniform location on the live linked `program`.
         let u_tint_color = unsafe { gl.get_uniform_location(program, "u_tint_color") };
 
+        // SAFETY: Creates a new buffer object on the active GL context.
         let vbo = match unsafe { gl.create_buffer() } {
             Ok(b) => b,
             Err(err) => {
+                // SAFETY: Deletes owned `program` on buffer allocation failure.
                 unsafe { gl.delete_program(program) };
                 return Err(err);
             }
@@ -382,6 +403,7 @@ impl ProgressiveBlurGl {
         for (i, v) in quad.into_iter().enumerate() {
             quad_bytes[i * 4..(i + 1) * 4].copy_from_slice(&v.to_ne_bytes());
         }
+        // SAFETY: Uploads static quad vertex bytes to the newly created `vbo` and unbinds it.
         unsafe {
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
             gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &quad_bytes, glow::STATIC_DRAW);
@@ -390,8 +412,10 @@ impl ProgressiveBlurGl {
 
         let has_vao = supports_vao(gl);
         let vao = if has_vao {
+            // SAFETY: VAO support was checked on the active GL context.
             match unsafe { gl.create_vertex_array() } {
                 Ok(vao) => {
+                    // SAFETY: Configures vertex attribute layout for `vbo` on the new `vao`.
                     unsafe {
                         gl.bind_vertex_array(Some(vao));
                         gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
@@ -456,24 +480,30 @@ impl ProgressiveBlurGl {
         };
         if needs_alloc {
             if let Some(old) = self.slots[slot_idx].take() {
+                // SAFETY: Releases owned framebuffer and textures for the resized slot.
                 unsafe {
                     gl.delete_framebuffer(old.tmp_fbo);
                     gl.delete_texture(old.src_tex);
                     gl.delete_texture(old.tmp_tex);
                 }
             }
+            // SAFETY: Allocates RGBA source texture on the active GL context.
             let src_tex = unsafe { create_rgba_texture(gl, self.internal_format, width, height)? };
-            let tmp_tex = match unsafe { create_rgba_texture(gl, self.internal_format, width, height) }
-            {
-                Ok(t) => t,
-                Err(err) => {
-                    unsafe { gl.delete_texture(src_tex) };
-                    return Err(err);
-                }
-            };
+            // SAFETY: Allocates RGBA temporary blur texture on the active GL context.
+            let tmp_tex =
+                match unsafe { create_rgba_texture(gl, self.internal_format, width, height) } {
+                    Ok(t) => t,
+                    Err(err) => {
+                        // SAFETY: Releases owned `src_tex` on failure.
+                        unsafe { gl.delete_texture(src_tex) };
+                        return Err(err);
+                    }
+                };
+            // SAFETY: Creates a framebuffer object for the temporary blur pass.
             let tmp_fbo = match unsafe { gl.create_framebuffer() } {
                 Ok(f) => f,
                 Err(err) => {
+                    // SAFETY: Releases owned textures on framebuffer allocation failure.
                     unsafe {
                         gl.delete_texture(src_tex);
                         gl.delete_texture(tmp_tex);
@@ -482,6 +512,7 @@ impl ProgressiveBlurGl {
                 }
             };
 
+            // SAFETY: Attaches `tmp_tex` to `tmp_fbo`, verifies completeness, and restores `restore_fbo`.
             let status = unsafe {
                 gl.bind_framebuffer(glow::FRAMEBUFFER, Some(tmp_fbo));
                 gl.framebuffer_texture_2d(
@@ -496,6 +527,7 @@ impl ProgressiveBlurGl {
                 status
             };
             if status != glow::FRAMEBUFFER_COMPLETE {
+                // SAFETY: Releases owned incomplete framebuffer and textures.
                 unsafe {
                     gl.delete_framebuffer(tmp_fbo);
                     gl.delete_texture(src_tex);
@@ -536,6 +568,7 @@ impl ProgressiveBlurGl {
         };
 
         let (src_tex, tmp_tex, tmp_fbo) = {
+            // SAFETY: Active GL context and valid `slot_idx < MAX_BLUR_SLOTS` checked above.
             let slot = unsafe {
                 self.ensure_slot(gl, params.slot, rects.src_w, rects.src_h, restore_fbo)?
             };
@@ -553,6 +586,7 @@ impl ProgressiveBlurGl {
         let u_tint_params = self.u_tint_params.as_ref();
         let u_tint_color = self.u_tint_color.as_ref();
 
+        // SAFETY: Runs two-pass separable blur using valid owned GL handles and restores FBO state.
         unsafe {
             // Capture the already-rendered scroll region straight from the active framebuffer.
             gl.bind_framebuffer(glow::FRAMEBUFFER, restore_fbo);
@@ -649,6 +683,7 @@ impl ProgressiveBlurGl {
 
         if !self.checked_first_draw_error {
             self.checked_first_draw_error = true;
+            // SAFETY: Queries sticky error flag on the active GL context.
             let err = unsafe { gl.get_error() };
             if err != glow::NO_ERROR {
                 return Err(format!("OpenGL error during first blur draw: 0x{err:X}"));
@@ -660,6 +695,7 @@ impl ProgressiveBlurGl {
     unsafe fn destroy(&mut self, gl: &glow::Context) {
         for slot in self.slots.iter_mut() {
             if let Some(s) = slot.take() {
+                // SAFETY: Releases owned framebuffer and textures during shutdown.
                 unsafe {
                     gl.delete_framebuffer(s.tmp_fbo);
                     gl.delete_texture(s.src_tex);
@@ -668,8 +704,10 @@ impl ProgressiveBlurGl {
             }
         }
         if let Some(vao) = self.vao.take() {
+            // SAFETY: Releases owned vertex array during shutdown.
             unsafe { gl.delete_vertex_array(vao) };
         }
+        // SAFETY: Releases owned vertex buffer and shader program during shutdown.
         unsafe {
             gl.delete_buffer(self.vbo);
             gl.delete_program(self.program);
@@ -683,7 +721,9 @@ unsafe fn create_rgba_texture(
     width: i32,
     height: i32,
 ) -> Result<glow::Texture, String> {
+    // SAFETY: Creates a texture object on the caller-supplied active GL context.
     let tex = unsafe { gl.create_texture()? };
+    // SAFETY: Configures sampling parameters and uninitialized RGBA storage for `tex`.
     unsafe {
         gl.bind_texture(glow::TEXTURE_2D, Some(tex));
         gl.tex_parameter_i32(
@@ -727,15 +767,20 @@ unsafe fn compile_shader(
     shader_type: u32,
     source: &str,
 ) -> Result<glow::Shader, String> {
+    // SAFETY: Creates a shader object on the active GL context.
     let shader = unsafe { gl.create_shader(shader_type)? };
+    // SAFETY: Sets UTF-8 GLSL source and compiles `shader`.
     unsafe {
         gl.shader_source(shader, source);
         gl.compile_shader(shader);
     }
+    // SAFETY: Queries compile status of the live `shader`.
     if unsafe { gl.get_shader_compile_status(shader) } {
         Ok(shader)
     } else {
+        // SAFETY: Reads info log from failed `shader` before deleting it.
         let log = unsafe { gl.get_shader_info_log(shader) };
+        // SAFETY: Deletes owned `shader` on compile failure.
         unsafe { gl.delete_shader(shader) };
         Err(format!("shader compile error: {log}"))
     }
@@ -746,16 +791,21 @@ unsafe fn link_program(
     vert: glow::Shader,
     frag: glow::Shader,
 ) -> Result<glow::Program, String> {
+    // SAFETY: Creates a program object on the active GL context.
     let program = unsafe { gl.create_program()? };
+    // SAFETY: Attaches compiled shaders and links `program`.
     unsafe {
         gl.attach_shader(program, vert);
         gl.attach_shader(program, frag);
         gl.link_program(program);
     }
+    // SAFETY: Queries link status of the live `program`.
     if unsafe { gl.get_program_link_status(program) } {
         Ok(program)
     } else {
+        // SAFETY: Reads info log from failed `program` before deleting it.
         let log = unsafe { gl.get_program_info_log(program) };
+        // SAFETY: Deletes owned `program` on link failure.
         unsafe { gl.delete_program(program) };
         Err(format!("program link error: {log}"))
     }
@@ -780,6 +830,7 @@ fn supports_vao(gl: &glow::Context) -> bool {
     const WEBGL_PREFIX: &str = "WebGL ";
     const OPENGL_ES_PREFIX: &str = "OpenGL ES ";
 
+    // SAFETY: Reads the static GL version string from the active GL context.
     let version_string = unsafe { gl.get_parameter_string(glow::VERSION) };
     if let Some(pos) = version_string.rfind(WEBGL_PREFIX) {
         let version_str = &version_string[pos + WEBGL_PREFIX.len()..];
@@ -881,22 +932,14 @@ mod tests {
             let smooth_u = u * u * (3.0 - 2.0 * u);
             let blur_t = (u * u) * 0.75 + smooth_u * 0.25;
             let mut tint = ramp_tint * blur_t;
-            let into_plateau = if denom > 0.0 {
-                full_y - y
-            } else {
-                y - full_y
-            };
+            let into_plateau = if denom > 0.0 { full_y - y } else { y - full_y };
             if denom.abs() > 0.001 && into_plateau > 0.0 {
                 let p = (into_plateau / 14.0).clamp(0.0, 1.0);
                 let sp = p * p * (3.0 - 2.0 * p);
                 tint = tint + (plateau_tint - tint) * sp;
             }
             if edge_h > 0.5 {
-                let dist = if denom >= 0.0 {
-                    y - edge_y
-                } else {
-                    edge_y - y
-                };
+                let dist = if denom >= 0.0 { y - edge_y } else { edge_y - y };
                 let e = (dist / edge_h).clamp(0.0, 1.0);
                 let se = e * e * (3.0 - 2.0 * e);
                 tint = 1.0 + (tint - 1.0) * se;

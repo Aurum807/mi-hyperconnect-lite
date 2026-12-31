@@ -546,30 +546,28 @@ pub fn active_storage_mode() -> StorageMode {
 
 pub fn try_config_dir() -> Result<PathBuf> {
     let s = current_storage();
-    if s.is_unavailable() {
-        if let StorageHealth::TargetUnavailable {
+    if s.is_unavailable()
+        && let StorageHealth::TargetUnavailable {
             configured_root,
             reason,
             ..
         } = s.health
-        {
-            anyhow::bail!("数据目录不可用（{}）：{reason}", configured_root.display());
-        }
+    {
+        anyhow::bail!("数据目录不可用（{}）：{reason}", configured_root.display());
     }
     Ok(s.config_dir)
 }
 
 pub fn try_data_dir() -> Result<PathBuf> {
     let s = current_storage();
-    if s.is_unavailable() {
-        if let StorageHealth::TargetUnavailable {
+    if s.is_unavailable()
+        && let StorageHealth::TargetUnavailable {
             configured_root,
             reason,
             ..
         } = s.health
-        {
-            anyhow::bail!("数据目录不可用（{}）：{reason}", configured_root.display());
-        }
+    {
+        anyhow::bail!("数据目录不可用（{}）：{reason}", configured_root.display());
     }
     Ok(s.data_dir)
 }
@@ -741,7 +739,10 @@ mod tests {
         let res_a = resolve_storage_with(&env_a);
         assert_eq!(res_a.mode, StorageMode::Portable);
         assert_eq!(res_a.bootstrap_source, BootstrapSource::ExePortableFlag);
-        assert_eq!(res_a.data_dir, exe_a.join(DEFAULT_PORTABLE_DIR_NAME).join("data"));
+        assert_eq!(
+            res_a.data_dir,
+            exe_a.join(DEFAULT_PORTABLE_DIR_NAME).join("data")
+        );
         assert_eq!(res_a.health, StorageHealth::Healthy);
 
         // Simulate relocating the portable program directory.
@@ -753,7 +754,10 @@ mod tests {
         };
         let res_b = resolve_storage_with(&env_b);
         assert_eq!(res_b.mode, StorageMode::Portable);
-        assert_eq!(res_b.data_dir, exe_b.join(DEFAULT_PORTABLE_DIR_NAME).join("data"));
+        assert_eq!(
+            res_b.data_dir,
+            exe_b.join(DEFAULT_PORTABLE_DIR_NAME).join("data")
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

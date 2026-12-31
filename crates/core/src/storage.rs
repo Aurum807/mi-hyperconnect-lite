@@ -4,8 +4,8 @@ use crate::{
     Result,
     common::{epoch_secs, write_private_file_sync},
     paths::{
-        BOOTSTRAP_FILE_NAME, PORTABLE_FLAG_NAME, PORTABLE_TXT_NAME, StorageBootstrapConfig,
-        StorageMode, STORAGE_MARKER_FILE_NAME, default_portable_dir_name,
+        BOOTSTRAP_FILE_NAME, PORTABLE_FLAG_NAME, PORTABLE_TXT_NAME, STORAGE_MARKER_FILE_NAME,
+        StorageBootstrapConfig, StorageMode, default_portable_dir_name,
         is_safe_relative_portable_dir,
     },
 };
@@ -120,6 +120,8 @@ pub struct MigrationJournal {
     pub promoted_data_paths: Vec<PathBuf>,
     pub files: Vec<MigratedFileEntry>,
     pub created_at_secs: u64,
+    #[serde(default)]
+    pub owner_pid: Option<u32>,
 }
 
 impl MigrationJournal {
@@ -214,7 +216,8 @@ pub fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -305,24 +308,24 @@ pub fn inspect_storage_security(path: &Path) -> StorageSecurityReport {
             .push("检测到网络共享/UNC 路径，已拒绝用于存放加密账号凭证与私钥。".into());
     }
     #[cfg(target_os = "windows")]
-    if !report.is_network_share {
-        if let Some(root) = windows_drive_root(path) {
-            match windows_drive_type(&root) {
-                Some(DRIVE_REMOTE) => {
-                    report.is_network_share = true;
-                    report.warnings.push(
-                        "检测到映射网络驱动器，出于凭据与锁安全性考虑已拒绝作为数据目录。".into(),
-                    );
-                }
-                Some(DRIVE_REMOVABLE) => {
-                    report.is_removable_drive = true;
-                    report.warnings.push(
-                        "检测到移动存储设备：DPAPI 凭证绑定当前电脑与 Windows 用户，拔出磁盘后将无法读取账号状态；FAT32/exFAT 文件系统不支持 NTFS 权限保护，请勿存放于不受信任的共享环境。"
-                            .into(),
-                    );
-                }
-                _ => {}
+    if !report.is_network_share
+        && let Some(root) = windows_drive_root(path)
+    {
+        match windows_drive_type(&root) {
+            Some(DRIVE_REMOTE) => {
+                report.is_network_share = true;
+                report.warnings.push(
+                    "检测到映射网络驱动器，出于凭据与锁安全性考虑已拒绝作为数据目录。".into(),
+                );
             }
+            Some(DRIVE_REMOVABLE) => {
+                report.is_removable_drive = true;
+                report.warnings.push(
+                    "检测到移动存储设备：DPAPI 凭证绑定当前电脑与 Windows 用户，拔出磁盘后将无法读取账号状态；FAT32/exFAT 文件系统不支持 NTFS 权限保护，请勿存放于不受信任的共享环境。"
+                        .into(),
+                );
+            }
+            _ => {}
         }
     }
     if is_public_shared_path(path) {
@@ -444,6 +447,7 @@ pub fn available_disk_space(path: &Path) -> Option<u64> {
         let mut buf = core::mem::MaybeUninit::<StatVfs>::zeroed();
         // SAFETY: `c_path` is NUL-terminated and `buf` is valid writable memory.
         if unsafe { statvfs(c_path.as_ptr(), buf.as_mut_ptr()) } == 0 {
+            // SAFETY: `statvfs` returned 0 and initialized `buf`.
             let st = unsafe { buf.assume_init() };
             Some(st.f_bavail.saturating_mul(st.f_frsize as u64))
         } else {
@@ -488,11 +492,35 @@ pub fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
+/// Canonicalizes `path` if it exists; otherwise canonicalizes its nearest
+/// existing ancestor and appends the remaining lexical components so Windows
+/// 8.3 short paths (e.g. `RUNNER~1`) match long paths for non-existent children.
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    let normalized = normalize_lexical(path);
+    if let Ok(canon) = fs::canonicalize(&normalized) {
+        return canon;
+    }
+    let mut tail = Vec::new();
+    let mut cur = normalized.as_path();
+    while let Some(name) = cur.file_name() {
+        tail.push(name);
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if let Ok(mut canon) = fs::canonicalize(parent) {
+            for seg in tail.into_iter().rev() {
+                canon.push(seg);
+            }
+            return canon;
+        }
+        cur = parent;
+    }
+    normalized
+}
+
 fn path_eq_platform(a: &Path, b: &Path) -> bool {
-    let na = normalize_lexical(a);
-    let nb = normalize_lexical(b);
-    let ca = fs::canonicalize(&na).unwrap_or(na);
-    let cb = fs::canonicalize(&nb).unwrap_or(nb);
+    let ca = canonicalize_best_effort(a);
+    let cb = canonicalize_best_effort(b);
     if cfg!(windows) {
         strip_win_verbatim(&ca).eq_ignore_ascii_case(&strip_win_verbatim(&cb))
     } else {
@@ -512,8 +540,8 @@ fn strip_win_verbatim(p: &Path) -> String {
 
 /// Returns `true` if `candidate` equals `base` or lies strictly inside `base`.
 pub fn is_same_or_descendant(candidate: &Path, base: &Path) -> bool {
-    let nc = fs::canonicalize(candidate).unwrap_or_else(|_| normalize_lexical(candidate));
-    let nb = fs::canonicalize(base).unwrap_or_else(|_| normalize_lexical(base));
+    let nc = canonicalize_best_effort(candidate);
+    let nb = canonicalize_best_effort(base);
     if cfg!(windows) {
         let sc = strip_win_verbatim(&nc).to_ascii_lowercase();
         let sb = strip_win_verbatim(&nb).to_ascii_lowercase();
@@ -548,9 +576,8 @@ fn ensure_no_reparse_in_chain(path: &Path) -> Result<()> {
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => {
-                return Err(err).with_context(|| {
-                    format!("无法检查目标路径属性：{}", ancestor.display())
-                });
+                return Err(err)
+                    .with_context(|| format!("无法检查目标路径属性：{}", ancestor.display()));
             }
         }
     }
@@ -598,8 +625,8 @@ where
         *skipped += 1;
         return Ok(());
     }
-    let entries = fs::read_dir(current)
-        .with_context(|| format!("读取源目录失败：{}", current.display()))?;
+    let entries =
+        fs::read_dir(current).with_context(|| format!("读取源目录失败：{}", current.display()))?;
     for entry in entries {
         let entry = entry?;
         let path = entry.path();
@@ -733,16 +760,17 @@ pub fn validate_migration_target(opts: &MigrationOptions) -> Result<StorageSecur
     let probe_parent = if target_exists {
         opts.target_root.clone()
     } else {
-        nearest_existing_ancestor(&opts.target_root).with_context(|| {
-            format!("无法访问目标目录所在路径：{}", opts.target_root.display())
-        })?
+        nearest_existing_ancestor(&opts.target_root)
+            .with_context(|| format!("无法访问目标目录所在路径：{}", opts.target_root.display()))?
     };
     probe_dir_writable(&probe_parent)?;
 
     // Check available disk space when migrating data.
     if opts.migrate_data {
-        let (_, cfg_bytes, _) =
-            measure_persistent_dir(&opts.source_config_dir, opts.protected_receive_dir.as_deref())?;
+        let (_, cfg_bytes, _) = measure_persistent_dir(
+            &opts.source_config_dir,
+            opts.protected_receive_dir.as_deref(),
+        )?;
         let (_, data_bytes, _) =
             measure_persistent_dir(&opts.source_data_dir, opts.protected_receive_dir.as_deref())?;
         let required = cfg_bytes.saturating_add(data_bytes);
@@ -785,7 +813,8 @@ fn probe_dir_writable(dir: &Path) -> Result<()> {
 }
 
 fn sha256_file_hex(path: &Path) -> Result<(u64, String)> {
-    let mut f = fs::File::open(path).with_context(|| format!("打开文件失败：{}", path.display()))?;
+    let mut f =
+        fs::File::open(path).with_context(|| format!("打开文件失败：{}", path.display()))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     let mut total = 0u64;
@@ -851,10 +880,7 @@ fn is_sensitive_rel_path(rel_path: &str) -> bool {
 }
 
 fn read_backup(path: &Path) -> BootstrapBackup {
-    let previous_bytes = match fs::read(path) {
-        Ok(b) => Some(b),
-        Err(_) => None,
-    };
+    let previous_bytes = fs::read(path).ok();
     BootstrapBackup {
         path: path.to_path_buf(),
         previous_bytes,
@@ -1094,6 +1120,195 @@ fn commit_bootstrap(opts: &MigrationOptions) -> Result<()> {
     }
 }
 
+/// Returns the dedicated cross-process lock file path paired with `journal_path`.
+/// Ends with `.lock` so `is_ephemeral_runtime_entry` always excludes it from migrations.
+pub fn migration_lock_path(journal_path: &Path) -> PathBuf {
+    let mut name = journal_path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from(MIGRATION_JOURNAL_FILE_NAME));
+    name.push(".lock");
+    match journal_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
+        _ => PathBuf::from(name),
+    }
+}
+
+struct MigrationLockGuard {
+    // Keep the file handle open for the entire migration/recovery scope; the OS
+    // kernel releases the exclusive lock automatically on close or process crash,
+    // avoiding unlink/recreate races and stale-lock deadlocks.
+    _file: fs::File,
+}
+
+enum MigrationLockOutcome {
+    Acquired(MigrationLockGuard),
+    Busy,
+    Error(std::io::Error),
+}
+
+fn try_acquire_migration_lock(journal_path: &Path) -> MigrationLockOutcome {
+    let lock_path = migration_lock_path(journal_path);
+    if let Some(parent) = lock_path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(err) = crate::common::ensure_private_dir_sync(parent)
+    {
+        return MigrationLockOutcome::Error(std::io::Error::other(err));
+    }
+    if let Ok(meta) = fs::symlink_metadata(&lock_path)
+        && (is_symlink_or_reparse(&meta) || meta.is_dir())
+    {
+        return MigrationLockOutcome::Error(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "migration lock path is not a regular file: {}",
+                lock_path.display()
+            ),
+        ));
+    }
+
+    #[cfg(target_os = "windows")]
+    let mut file = {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+        const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
+        const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+        const ERROR_SHARING_VIOLATION: u32 = 32;
+        const ERROR_LOCK_VIOLATION: u32 = 33;
+
+        #[repr(C)]
+        struct Overlapped {
+            internal: usize,
+            internal_high: usize,
+            offset: u32,
+            offset_high: u32,
+            h_event: isize,
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn LockFileEx(
+                h_file: isize,
+                dw_flags: u32,
+                dw_reserved: u32,
+                n_number_of_bytes_to_lock_low: u32,
+                n_number_of_bytes_to_lock_high: u32,
+                lp_overlapped: *mut Overlapped,
+            ) -> i32;
+            fn GetLastError() -> u32;
+        }
+
+        let file = match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&lock_path)
+        {
+            Ok(f) => f,
+            Err(err) => {
+                if matches!(
+                    err.raw_os_error(),
+                    Some(x) if x == ERROR_SHARING_VIOLATION as i32 || x == ERROR_LOCK_VIOLATION as i32
+                ) {
+                    return MigrationLockOutcome::Busy;
+                }
+                return MigrationLockOutcome::Error(err);
+            }
+        };
+
+        let mut overlapped = Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            h_event: 0,
+        };
+        // SAFETY: `file.as_raw_handle()` is a valid open file handle owned by `file`,
+        // and `overlapped` is a properly aligned, zero-initialized `OVERLAPPED` struct
+        // matching the Win32 layout on both x64 and ARM64.
+        let locked = unsafe {
+            LockFileEx(
+                file.as_raw_handle() as isize,
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                1,
+                0,
+                &mut overlapped,
+            )
+        };
+        if locked == 0 {
+            // SAFETY: `GetLastError` takes no arguments and reads the calling thread's error code.
+            let code = unsafe { GetLastError() };
+            if code == ERROR_LOCK_VIOLATION || code == ERROR_SHARING_VIOLATION {
+                return MigrationLockOutcome::Busy;
+            }
+            return MigrationLockOutcome::Error(std::io::Error::from_raw_os_error(code as i32));
+        }
+        file
+    };
+
+    #[cfg(not(target_os = "windows"))]
+    let mut file = {
+        use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
+
+        const LOCK_EX: i32 = 2;
+        const LOCK_NB: i32 = 4;
+
+        unsafe extern "C" {
+            fn flock(fd: i32, operation: i32) -> i32;
+        }
+
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600);
+        #[cfg(target_os = "linux")]
+        {
+            #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+            const OPEN_FLAGS: i32 = 0o100000 | 0o2000000; // O_NOFOLLOW | O_CLOEXEC
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            const OPEN_FLAGS: i32 = 0o400000 | 0o2000000; // O_NOFOLLOW | O_CLOEXEC
+            #[cfg(any(
+                target_arch = "arm",
+                target_arch = "aarch64",
+                target_arch = "x86",
+                target_arch = "x86_64",
+            ))]
+            opts.custom_flags(OPEN_FLAGS);
+        }
+        let file = match opts.open(&lock_path) {
+            Ok(f) => f,
+            Err(err) => return MigrationLockOutcome::Error(err),
+        };
+        // SAFETY: `file.as_raw_fd()` is an open descriptor owned by `file` for the duration of the call.
+        let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                return MigrationLockOutcome::Busy;
+            }
+            return MigrationLockOutcome::Error(err);
+        }
+        file
+    };
+
+    // Write owner PID only after holding the exclusive lock so concurrent callers
+    // never race on truncating the lock file.
+    use std::io::{Seek, SeekFrom};
+    let _ = file.set_len(0);
+    let _ = file.seek(SeekFrom::Start(0));
+    let _ = writeln!(file, "{}", std::process::id());
+    let _ = file.flush();
+
+    MigrationLockOutcome::Acquired(MigrationLockGuard { _file: file })
+}
+
 /// Runs the atomic, crash-recoverable migration transaction using explicit paths.
 ///
 /// Pass `fault_hook` only in tests to inject corruption or simulated crashes at
@@ -1106,6 +1321,15 @@ where
     F: FnMut(MigrationFaultPoint, &MigrationJournal) -> Result<()>,
 {
     let security = validate_migration_target(opts)?;
+    let _migration_lock = match try_acquire_migration_lock(&opts.journal_path) {
+        MigrationLockOutcome::Acquired(guard) => guard,
+        MigrationLockOutcome::Busy => {
+            bail!("已有另一个进程正在执行数据目录迁移，请等待当前迁移完成后重试");
+        }
+        MigrationLockOutcome::Error(err) => {
+            return Err(err).context("获取数据目录迁移锁失败");
+        }
+    };
 
     // Gather bootstrap backups before mutating anything.
     let mut bootstrap_backups = Vec::new();
@@ -1149,7 +1373,9 @@ where
             target_root: opts.target_root.clone(),
             target_config_dir: target_cfg_dir.clone(),
             target_data_dir: target_data_dir.clone(),
-            staging_dir: opts.target_root.join(format!(".mi-hc-migrate-staging-{tx_id}")),
+            staging_dir: opts
+                .target_root
+                .join(format!(".mi-hc-migrate-staging-{tx_id}")),
             target_had_marker,
             protected_receive_dir: opts.protected_receive_dir.clone(),
             delete_source_after_verify: false,
@@ -1159,6 +1385,7 @@ where
             promoted_data_paths: Vec::new(),
             files: Vec::new(),
             created_at_secs: epoch_secs(),
+            owner_pid: Some(std::process::id()),
         };
         write_journal(&opts.journal_path, &journal)?;
         if let Err(err) = commit_bootstrap(opts) {
@@ -1184,7 +1411,9 @@ where
     // Standard path (empty target, new target, or ReplaceWithBackup).
     fs::create_dir_all(&opts.target_root)
         .with_context(|| format!("创建目标目录失败：{}", opts.target_root.display()))?;
-    let staging_dir = opts.target_root.join(format!(".mi-hc-migrate-staging-{tx_id}"));
+    let staging_dir = opts
+        .target_root
+        .join(format!(".mi-hc-migrate-staging-{tx_id}"));
     let mut journal = MigrationJournal {
         tx_id: tx_id.clone(),
         stage: MigrationStage::Copying,
@@ -1204,6 +1433,7 @@ where
         promoted_data_paths: Vec::new(),
         files: Vec::new(),
         created_at_secs: epoch_secs(),
+        owner_pid: Some(std::process::id()),
     };
     write_journal(&opts.journal_path, &journal)?;
 
@@ -1385,7 +1615,8 @@ where
     if opts.delete_source_after_verify && opts.migrate_data && !journal.files.is_empty() {
         journal.stage = MigrationStage::CleaningSource;
         let _ = write_journal(&opts.journal_path, &journal);
-        let copied_set: BTreeSet<String> = journal.files.iter().map(|f| f.rel_path.clone()).collect();
+        let copied_set: BTreeSet<String> =
+            journal.files.iter().map(|f| f.rel_path.clone()).collect();
         cleanup_source_persistent(
             &opts.source_config_dir,
             opts.protected_receive_dir.as_deref(),
@@ -1456,6 +1687,7 @@ pub fn migrate_storage(opts: &MigrationOptions) -> Result<MigrationOutcome> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RecoveryResult {
     NoJournal,
+    ActiveMigrationInProgress,
     RolledBack,
     FinalizedCommitted,
     ClearedStale,
@@ -1463,7 +1695,33 @@ pub enum RecoveryResult {
 
 /// Inspects `journal_path` on startup and recovers consistently from crashes or
 /// power loss at any stage of a previous migration transaction.
+///
+/// Acquires the dedicated cross-process migration lock non-blockingly before
+/// inspecting or modifying the journal so a concurrently launched process never
+/// mistakes an in-flight migration for a crashed one (M-02).
 pub fn recover_interrupted_migration_in(journal_path: &Path) -> RecoveryResult {
+    match fs::symlink_metadata(journal_path) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return RecoveryResult::NoJournal;
+        }
+        Err(_) => return RecoveryResult::NoJournal,
+    }
+    let _migration_lock = match try_acquire_migration_lock(journal_path) {
+        MigrationLockOutcome::Acquired(guard) => guard,
+        MigrationLockOutcome::Busy => {
+            tracing::info!(
+                "storage migration lock is currently held by another process; skipping crash recovery"
+            );
+            return RecoveryResult::ActiveMigrationInProgress;
+        }
+        MigrationLockOutcome::Error(err) => {
+            tracing::warn!(
+                "failed acquiring storage migration lock ({err}); skipping crash recovery to avoid clobbering an active migration"
+            );
+            return RecoveryResult::ActiveMigrationInProgress;
+        }
+    };
     let raw = match fs::read(journal_path) {
         Ok(b) => b,
         Err(_) => return RecoveryResult::NoJournal,
@@ -1489,6 +1747,7 @@ pub fn recover_interrupted_migration_in(journal_path: &Path) -> RecoveryResult {
             let _ = fs::remove_file(journal_path);
             tracing::warn!(
                 tx_id = %journal.tx_id,
+                owner_pid = ?journal.owner_pid,
                 "recovered interrupted storage migration by rolling back to previous location"
             );
             RecoveryResult::RolledBack
@@ -1522,6 +1781,7 @@ pub fn recover_interrupted_migration_in(journal_path: &Path) -> RecoveryResult {
                 let _ = fs::remove_file(journal_path);
                 tracing::info!(
                     tx_id = %journal.tx_id,
+                    owner_pid = ?journal.owner_pid,
                     target = %journal.target_root.display(),
                     "finalized committed storage migration after restart"
                 );
@@ -1531,6 +1791,7 @@ pub fn recover_interrupted_migration_in(journal_path: &Path) -> RecoveryResult {
                 let _ = fs::remove_file(journal_path);
                 tracing::warn!(
                     tx_id = %journal.tx_id,
+                    owner_pid = ?journal.owner_pid,
                     "committed storage target missing or corrupted on restart; restored previous location"
                 );
                 RecoveryResult::RolledBack
@@ -1559,8 +1820,13 @@ mod tests {
         fs::create_dir_all(cfg_dir.clone()).unwrap();
         fs::create_dir_all(data_dir.join("accounts").join("12345-pc")).unwrap();
         fs::create_dir_all(data_dir.join("modules").join("mi-mirror")).unwrap();
-        fs::create_dir_all(data_dir.join("modules").join("windows-aarch64").join("mi-camera"))
-            .unwrap();
+        fs::create_dir_all(
+            data_dir
+                .join("modules")
+                .join("windows-aarch64")
+                .join("mi-camera"),
+        )
+        .unwrap();
         fs::create_dir_all(data_dir.join("ffmpeg-cache").join("windows-x86_64")).unwrap();
         fs::create_dir_all(data_dir.join("ffmpeg-cache").join("windows-aarch64")).unwrap();
         fs::create_dir_all(data_dir.join("clipboard-cache")).unwrap();
@@ -1580,12 +1846,21 @@ mod tests {
         .unwrap();
         // Simulated DPAPI ciphertext header must be copied raw without modification.
         fs::write(
-            data_dir.join("accounts").join("12345-pc").join("credentials.json"),
+            data_dir
+                .join("accounts")
+                .join("12345-pc")
+                .join("credentials.json"),
             b"MIHCDP1\0encrypted-blob-bytes",
         )
         .unwrap();
-        fs::write(data_dir.join("modules").join("mi-mirror").join("mi-mirror.exe"), b"x64-bin")
-            .unwrap();
+        fs::write(
+            data_dir
+                .join("modules")
+                .join("mi-mirror")
+                .join("mi-mirror.exe"),
+            b"x64-bin",
+        )
+        .unwrap();
         fs::write(
             data_dir
                 .join("modules")
@@ -1596,12 +1871,18 @@ mod tests {
         )
         .unwrap();
         fs::write(
-            data_dir.join("ffmpeg-cache").join("windows-x86_64").join("ffmpeg.exe"),
+            data_dir
+                .join("ffmpeg-cache")
+                .join("windows-x86_64")
+                .join("ffmpeg.exe"),
             b"ff-x64",
         )
         .unwrap();
         fs::write(
-            data_dir.join("ffmpeg-cache").join("windows-aarch64").join("ffmpeg.exe"),
+            data_dir
+                .join("ffmpeg-cache")
+                .join("windows-aarch64")
+                .join("ffmpeg.exe"),
             b"ff-arm64",
         )
         .unwrap();
@@ -1679,8 +1960,14 @@ mod tests {
         );
         // x64 and ARM64 isolation preserved verbatim.
         assert_eq!(
-            fs::read(target.join("data").join("modules").join("mi-mirror").join("mi-mirror.exe"))
-                .unwrap(),
+            fs::read(
+                target
+                    .join("data")
+                    .join("modules")
+                    .join("mi-mirror")
+                    .join("mi-mirror.exe")
+            )
+            .unwrap(),
             b"x64-bin"
         );
         assert_eq!(
@@ -1789,7 +2076,10 @@ mod tests {
             StorageMode::Custom,
         );
         assert!(validate_migration_target(&conflict).is_err());
-        assert_eq!(fs::read(unrelated.join("important.docx")).unwrap(), b"user-data");
+        assert_eq!(
+            fs::read(unrelated.join("important.docx")).unwrap(),
+            b"user-data"
+        );
 
         // Target == receive_dir refused
         let same_recv = base_opts(
@@ -1859,7 +2149,10 @@ mod tests {
             Ok(())
         });
         assert!(err.is_err());
-        assert_eq!(fs::read(&opts.bootstrap_write_path).unwrap(), b"original-bootstrap");
+        assert_eq!(
+            fs::read(&opts.bootstrap_write_path).unwrap(),
+            b"original-bootstrap"
+        );
         assert!(src_cfg.join("config.json").is_file());
         assert!(src_data.join("accounts").join("index.json").is_file());
         assert!(!target.join("config").exists());
@@ -1884,13 +2177,19 @@ mod tests {
 
         let err = migrate_storage_with(&opts, |point, journal| {
             if point == MigrationFaultPoint::AfterCommitBeforeReloadVerify {
-                fs::write(journal.target_root.join("config").join("config.json"), b"tampered")
-                    .unwrap();
+                fs::write(
+                    journal.target_root.join("config").join("config.json"),
+                    b"tampered",
+                )
+                .unwrap();
             }
             Ok(())
         });
         assert!(err.is_err());
-        assert_eq!(fs::read(&opts.bootstrap_write_path).unwrap(), b"prev-bootstrap");
+        assert_eq!(
+            fs::read(&opts.bootstrap_write_path).unwrap(),
+            b"prev-bootstrap"
+        );
         assert!(src_cfg.join("config.json").is_file());
         assert!(!target.join(STORAGE_MARKER_FILE_NAME).exists());
 
@@ -1937,6 +2236,7 @@ mod tests {
             promoted_data_paths: Vec::new(),
             files: Vec::new(),
             created_at_secs: epoch_secs(),
+            owner_pid: None,
         };
         write_journal(&opts.journal_path, &j_copy).unwrap();
         assert_eq!(
@@ -1972,6 +2272,123 @@ mod tests {
         assert!(!src_cfg.join("config.json").exists());
         assert!(promoted_cfg.is_file());
         assert!(recv_dir.join("个人照片.jpg").is_file());
+
+        let _ = fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn active_migration_lock_blocks_concurrent_recovery_and_second_migration() {
+        let sandbox = temp_sandbox("lock-active");
+        let (src_cfg, src_data, recv_dir) = seed_source(&sandbox.join("src"));
+        let target = sandbox.join("dst");
+        let opts = base_opts(
+            src_cfg,
+            src_data,
+            recv_dir,
+            target.clone(),
+            &sandbox,
+            StorageMode::Custom,
+        );
+        let concurrent_opts = opts.clone();
+        let mut saw_hook = false;
+
+        let outcome = migrate_storage_with(&opts, |point, journal| {
+            if point == MigrationFaultPoint::AfterCopyBeforeVerify {
+                saw_hook = true;
+                assert_eq!(journal.owner_pid, Some(std::process::id()));
+                assert_eq!(
+                    recover_interrupted_migration_in(&concurrent_opts.journal_path),
+                    RecoveryResult::ActiveMigrationInProgress
+                );
+                assert!(
+                    journal.staging_dir.exists(),
+                    "concurrent recovery must not delete in-flight staging dir"
+                );
+                assert!(
+                    concurrent_opts.journal_path.is_file(),
+                    "concurrent recovery must not remove in-flight journal"
+                );
+                assert!(
+                    migrate_storage(&concurrent_opts).is_err(),
+                    "concurrent migration must fail while lock is held"
+                );
+            }
+            Ok(())
+        })
+        .expect("outer migration should complete cleanly");
+
+        assert!(saw_hook);
+        assert!(outcome.copied_files >= 5);
+        assert!(target.join("config").join("config.json").is_file());
+        assert!(!opts.journal_path.exists());
+        let _ = fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn crashed_migration_after_lock_release_recovers_cleanly() {
+        let sandbox = temp_sandbox("lock-crash");
+        let (src_cfg, src_data, recv_dir) = seed_source(&sandbox.join("src"));
+        let target = sandbox.join("dst");
+        let opts = base_opts(
+            src_cfg.clone(),
+            src_data.clone(),
+            recv_dir.clone(),
+            target.clone(),
+            &sandbox,
+            StorageMode::Custom,
+        );
+        let staging = target.join(".mi-hc-migrate-staging-locked");
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("partial.bin"), b"incomplete").unwrap();
+        fs::write(&opts.bootstrap_write_path, b"old-boot").unwrap();
+
+        let journal = MigrationJournal {
+            tx_id: "locked-crash".into(),
+            stage: MigrationStage::Copying,
+            target_mode: StorageMode::Custom,
+            source_config_dir: src_cfg,
+            source_data_dir: src_data,
+            target_root: target.clone(),
+            target_config_dir: target.join("config"),
+            target_data_dir: target.join("data"),
+            staging_dir: staging.clone(),
+            target_had_marker: false,
+            protected_receive_dir: Some(recv_dir),
+            delete_source_after_verify: true,
+            bootstrap_backups: vec![BootstrapBackup {
+                path: opts.bootstrap_write_path.clone(),
+                previous_bytes: Some(b"old-boot".to_vec()),
+            }],
+            portable_flag_backups: Vec::new(),
+            promoted_config_paths: Vec::new(),
+            promoted_data_paths: Vec::new(),
+            files: Vec::new(),
+            created_at_secs: epoch_secs(),
+            owner_pid: Some(std::process::id()),
+        };
+        write_journal(&opts.journal_path, &journal).unwrap();
+
+        let guard = match try_acquire_migration_lock(&opts.journal_path) {
+            MigrationLockOutcome::Acquired(g) => g,
+            _ => panic!("expected to acquire migration lock"),
+        };
+        assert_eq!(
+            recover_interrupted_migration_in(&opts.journal_path),
+            RecoveryResult::ActiveMigrationInProgress
+        );
+        assert!(staging.exists());
+        assert!(opts.journal_path.is_file());
+
+        // Simulate process exit / crash by dropping the OS-held lock guard.
+        drop(guard);
+
+        assert_eq!(
+            recover_interrupted_migration_in(&opts.journal_path),
+            RecoveryResult::RolledBack
+        );
+        assert!(!staging.exists());
+        assert!(!opts.journal_path.exists());
+        assert_eq!(fs::read(&opts.bootstrap_write_path).unwrap(), b"old-boot");
 
         let _ = fs::remove_dir_all(&sandbox);
     }

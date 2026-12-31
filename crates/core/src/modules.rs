@@ -116,13 +116,17 @@ pub const BUILTIN_MODULES: &[ModuleSpec] = &[
         windows_only: true,
         arm64: ModuleArchPackage {
             asset_name: "mi-mirror-win-arm64.zip",
-            download_url: Some("https://github.com/Aurum807/mi-hyperconnect-modules/releases/download/mi-mirror-v1.0.2/mi-mirror-win-arm64.zip"),
+            download_url: Some(
+                "https://github.com/Aurum807/mi-hyperconnect-modules/releases/download/mi-mirror-v1.0.2/mi-mirror-win-arm64.zip",
+            ),
             sha256: Some("1c8a89e85993663524c57469e8441e6965e8b2d92e0be78c50ef0df0c250dd8e"),
             size_bytes: 503986,
             manifest_pin: None,
             supported: true,
             unsupported_reason: None,
-            compatibility_note: Some("ARM64 原生提取器 + 独立 IPC 桥（自动下载 ARM64 架构包）；官方 MiScreenShare.exe 仅提供 x64，将作为隔离 x64 子进程依赖 Windows 11 Prism 仿真运行"),
+            compatibility_note: Some(
+                "ARM64 原生提取器 + 独立 IPC 桥（自动下载 ARM64 架构包）；官方 MiScreenShare.exe 仅提供 x64，将作为隔离 x64 子进程依赖 Windows 11 Prism 仿真运行",
+            ),
         },
     },
     ModuleSpec {
@@ -359,8 +363,8 @@ pub fn find_module(id: &str) -> Option<&'static ModuleSpec> {
 }
 
 /// Modules exposed on the current host platform.
-/// Windows ARM64 v2.7.0 intentionally exposes ONLY `mi-mirror` until the other
-/// experimental phone extensions finish ARM64 testing and public release.
+/// Windows x64 and ARM64 v2.7.0 intentionally expose ONLY `mi-mirror` until the
+/// other experimental phone extensions finish development and public release.
 pub fn visible_modules() -> impl Iterator<Item = &'static ModuleSpec> {
     BUILTIN_MODULES.iter().filter(|m| m.is_visible_on_host())
 }
@@ -561,7 +565,10 @@ fn locate_module_dir(spec: &ModuleSpec) -> Option<(PathBuf, bool)> {
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        let beside_arch = dir.join("modules").join(paths::host_platform()).join(spec.id);
+        let beside_arch = dir
+            .join("modules")
+            .join(paths::host_platform())
+            .join(spec.id);
         if beside_arch.join(MANIFEST_FILE_NAME).is_file()
             && beside_arch.join(spec.entry_file).is_file()
         {
@@ -628,7 +635,9 @@ pub fn inspect_module(id: &str) -> ModuleStatus {
             can_rollback,
         };
     }
-    if preview_pin(spec.id).is_some() && validate_module_dir(&install_dir, spec, crate::APP_VERSION).is_err() {
+    if preview_pin(spec.id).is_some()
+        && validate_module_dir(&install_dir, spec, crate::APP_VERSION).is_err()
+    {
         return ModuleStatus::Incompatible {
             version: manifest.version,
             reason: "模块与当前版本不匹配，请修复或重新安装".into(),
@@ -776,10 +785,7 @@ fn build_http_client(read_timeout: Duration) -> Result<Client> {
         }
     });
     Client::builder()
-        .user_agent(format!(
-            "mi-hyperconnect-lite/{}",
-            crate::APP_VERSION
-        ))
+        .user_agent(format!("mi-hyperconnect-lite/{}", crate::APP_VERSION))
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(read_timeout)
         .redirect(policy)
@@ -818,7 +824,12 @@ fn bundled_upgrade(spec: &'static ModuleSpec, current: &str) -> Option<ModuleRel
         download_url: download_url.into(),
         sha256: sha.into(),
         size_bytes: spec.active_size_bytes(),
-        notes: if online && !use_local_preview(spec) { "从扩展仓库下载匹配版本" } else { "随主程序提供，可离线升级" }.into(),
+        notes: if online && !use_local_preview(spec) {
+            "从扩展仓库下载匹配版本"
+        } else {
+            "随主程序提供，可离线升级"
+        }
+        .into(),
     })
 }
 
@@ -998,9 +1009,12 @@ where
     if let Some(reason) = spec.unsupported_reason_on_host() {
         bail!("模块「{}」{reason}", spec.name);
     }
-    let sha = spec
-        .active_sha256()
-        .with_context(|| format!("当前平台暂未提供 {} 的已校验模块包，请使用本地 ZIP 安装", spec.active_asset_name()))?;
+    let sha = spec.active_sha256().with_context(|| {
+        format!(
+            "当前平台暂未提供 {} 的已校验模块包，请使用本地 ZIP 安装",
+            spec.active_asset_name()
+        )
+    })?;
     let size = spec.active_size_bytes();
     let url = spec.active_download_url().unwrap_or("");
     install_module_from_url(spec, url, sha, size, source, cancel, on_progress).await
@@ -1040,7 +1054,9 @@ impl ModuleSpec {
     }
 
     pub fn is_supported_on_host(&self) -> bool {
-    if !self.is_visible_on_host() { return false; }
+        if !self.is_visible_on_host() {
+            return false;
+        }
         if self.windows_only && !cfg!(target_os = "windows") {
             return false;
         }
@@ -1051,7 +1067,9 @@ impl ModuleSpec {
     }
 
     pub fn unsupported_reason_on_host(&self) -> Option<&'static str> {
-    if !self.is_visible_on_host() { return Some("该扩展仍在测试中，当前版本暂未开放"); }
+        if !self.is_visible_on_host() {
+            return Some("该扩展仍在测试中，当前版本暂未开放");
+        }
         if self.windows_only && !cfg!(target_os = "windows") {
             return Some("仅支持 Windows 平台");
         }
@@ -1356,8 +1374,18 @@ async fn acquire_online_or_mirror(
     let client_ref = &client;
     let download = |src| async move {
         let url = effective_download_url(raw_url, src)?;
-        report(src, ModuleDownloadProgress { source: None, downloaded: 0, total: expected_size });
-        fetch_archive(client_ref, &url, expected_size, digest, &mut |p| report(src, p)).await
+        report(
+            src,
+            ModuleDownloadProgress {
+                source: None,
+                downloaded: 0,
+                total: expected_size,
+            },
+        );
+        fetch_archive(client_ref, &url, expected_size, digest, &mut |p| {
+            report(src, p)
+        })
+        .await
     };
     let first = download(source);
     let second = download(alt);
@@ -1391,7 +1419,11 @@ async fn acquire_online_or_mirror(
                 continue;
             }
         };
-        let label = if src == UpdateSource::GitHub { "GitHub" } else { "国内镜像" };
+        let label = if src == UpdateSource::GitHub {
+            "GitHub"
+        } else {
+            "国内镜像"
+        };
         match result {
             Ok(data) => return Ok(data),
             Err(e) => errors.push(format!("{label}（{e}）")),
@@ -1516,12 +1548,7 @@ pub fn install_module_from_local_zip(id: &str, zip_path: &Path) -> Result<PathBu
         "模块压缩包不存在: {}",
         zip_path.display()
     );
-    install_local_zip_into(
-        spec,
-        zip_path,
-        &paths::modules_dir(),
-        crate::APP_VERSION,
-    )
+    install_local_zip_into(spec, zip_path, &paths::modules_dir(), crate::APP_VERSION)
 }
 
 // Reuse only a host-pinned manifest whose payload and receipt are intact.
@@ -1908,7 +1935,9 @@ mod tests {
 
     #[tokio::test]
     async fn phone_release_bounded_install() -> Result<()> {
-        if !crate::APP_VERSION.contains("-dev.") { return Ok(()); }
+        if !crate::APP_VERSION.contains("-dev.") {
+            return Ok(());
+        }
         assert!(BUILTIN_MODULES[1..].iter().all(use_local_preview));
         let root = std::env::temp_dir().join(format!("rs-bounded-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root)?;
@@ -1916,17 +1945,34 @@ mod tests {
             let started = std::time::Instant::now();
             let mut via = None;
             let bytes = acquire_archive(
-                spec, spec.download_url, UpdateSource::GitHub, spec.size_bytes,
-                spec.sha256, &AtomicBool::new(false), &mut |p| via = p.source,
-            ).await?;
+                spec,
+                spec.download_url,
+                UpdateSource::GitHub,
+                spec.size_bytes,
+                spec.sha256,
+                &AtomicBool::new(false),
+                &mut |p| via = p.source,
+            )
+            .await?;
             assert!(via.is_none(), "preview unexpectedly used a network source");
             println!("{} {:?} {:?}", spec.id, via, started.elapsed());
             assert!(started.elapsed() < Duration::from_secs(6));
             let zip = root.join(spec.asset_name);
             fs::write(&zip, bytes)?;
             assert!(install_local_zip_into(spec, &zip, &root, crate::APP_VERSION)?.is_file());
-            assert!(acquire_archive(spec, spec.download_url, UpdateSource::GitHub, spec.size_bytes,
-                spec.sha256, &AtomicBool::new(true), &mut |_| {}).await.is_err());
+            assert!(
+                acquire_archive(
+                    spec,
+                    spec.download_url,
+                    UpdateSource::GitHub,
+                    spec.size_bytes,
+                    spec.sha256,
+                    &AtomicBool::new(true),
+                    &mut |_| {}
+                )
+                .await
+                .is_err()
+            );
         }
         fs::remove_dir_all(root)?;
         Ok(())
@@ -1941,14 +1987,26 @@ mod tests {
             let started = std::time::Instant::now();
             let mut received = false;
             let bytes = acquire_online_or_mirror(
-                spec, spec.download_url, UpdateSource::GitHub, spec.size_bytes,
-                spec.sha256, &AtomicBool::new(false), &mut |p| {
+                spec,
+                spec.download_url,
+                UpdateSource::GitHub,
+                spec.size_bytes,
+                spec.sha256,
+                &AtomicBool::new(false),
+                &mut |p| {
                     if p.downloaded == 0 || !received {
-                        println!("{} {:?} +{:?} {} bytes", spec.id, p.source, started.elapsed(), p.downloaded);
+                        println!(
+                            "{} {:?} +{:?} {} bytes",
+                            spec.id,
+                            p.source,
+                            started.elapsed(),
+                            p.downloaded
+                        );
                     }
                     received |= p.downloaded > 0;
                 },
-            ).await?;
+            )
+            .await?;
             println!("{} verified in {:?}", spec.id, started.elapsed());
             assert_eq!(bytes.len() as u64, spec.size_bytes);
             let zip = root.join(spec.asset_name);
@@ -2163,7 +2221,11 @@ mod tests {
             official_dependencies: None,
         };
         fs::write(root.join("mi-mirror.exe"), &x64_pe).unwrap();
-        fs::write(root.join(MANIFEST_FILE_NAME), serde_json::to_vec(&man).unwrap()).unwrap();
+        fs::write(
+            root.join(MANIFEST_FILE_NAME),
+            serde_json::to_vec(&man).unwrap(),
+        )
+        .unwrap();
         // A mislabelled x64 PE must be rejected on windows-aarch64.
         assert!(validate_module_dir_for(&root, spec, "2.7.0", "windows-aarch64").is_err());
         let _ = fs::remove_dir_all(&root);
@@ -2186,7 +2248,10 @@ mod tests {
         assert_ne!(mirror.sha256, arm_sha);
 
         for spec in BUILTIN_MODULES {
-            assert_eq!(spec.is_visible_on_host_for("windows-x86_64"), spec.id == MODULE_ID_MIRROR);
+            assert_eq!(
+                spec.is_visible_on_host_for("windows-x86_64"),
+                spec.id == MODULE_ID_MIRROR
+            );
             assert_eq!(
                 spec.is_visible_on_host_for("windows-aarch64"),
                 spec.id == MODULE_ID_MIRROR
@@ -2235,8 +2300,7 @@ mod archive_tests {
         fs::create_dir_all(&root).unwrap();
         let path = root.join(spec.asset_name);
         fs::write(&path, data).unwrap();
-        let installed =
-            install_local_zip_into(spec, &path, &root, crate::APP_VERSION).unwrap();
+        let installed = install_local_zip_into(spec, &path, &root, crate::APP_VERSION).unwrap();
         assert!(installed.is_file());
         let manifest: ModuleManifest =
             serde_json::from_slice(&fs::read(root.join(spec.id).join(MANIFEST_FILE_NAME)).unwrap())

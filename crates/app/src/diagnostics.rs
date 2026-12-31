@@ -988,17 +988,28 @@ fn clip_line(line: &str) -> String {
     // Redact before taking the tail so a split credential cannot lose its key.
     let safe = redact_sensitive(line.trim());
     let chars: Vec<_> = safe.chars().collect();
-    if chars.len() <= 240 { return safe; }
-    format!("{}…{}", chars[..72].iter().collect::<String>(),
-        chars[chars.len()-167..].iter().collect::<String>())
+    if chars.len() <= 240 {
+        return safe;
+    }
+    format!(
+        "{}…{}",
+        chars[..72].iter().collect::<String>(),
+        chars[chars.len() - 167..].iter().collect::<String>()
+    )
 }
 
 // One error can be emitted by the task, the daemon and the UI. Only merge
 // consecutive layers in order, never two tasks or two identical same-layer errors.
 fn transfer_failure(line: &str) -> Option<(u8, &str)> {
-    for (stage, marker) in [(0,"[mishare] task failed:"), (1,"MiShare send failed:"),
-        (2,"发送失败："), (2,"接收失败：")] {
-        if let Some((_, msg)) = line.split_once(marker) { return Some((stage, msg.trim())); }
+    for (stage, marker) in [
+        (0, "[mishare] task failed:"),
+        (1, "MiShare send failed:"),
+        (2, "发送失败："),
+        (2, "接收失败："),
+    ] {
+        if let Some((_, msg)) = line.split_once(marker) {
+            return Some((stage, msg.trim()));
+        }
     }
     let (_, rest) = line.split_once("MiShare receive failed (")?;
     Some((1, rest.split_once("):")?.1.trim()))
@@ -1046,11 +1057,18 @@ pub fn analyze_log_text(
         }
         if let Some((stage, reason)) = transfer_failure(line) {
             let duplicate = previous_failure.is_some_and(|(n, layer, prior)| {
-                stats.lines_scanned - n <= 6 && stage > layer && prior == reason && !reason.is_empty()
+                stats.lines_scanned - n <= 6
+                    && stage > layer
+                    && prior == reason
+                    && !reason.is_empty()
             });
-            if !duplicate { stats.transfers_failed += 1; }
+            if !duplicate {
+                stats.transfers_failed += 1;
+            }
             previous_failure = Some((stats.lines_scanned, stage, reason));
-            if stage != 2 || !duplicate { failure_evidence = clip_line(line); }
+            if stage != 2 || !duplicate {
+                failure_evidence = clip_line(line);
+            }
             if line.contains("[mishare] task failed:")
                 && line.contains("phone closed service channel")
             {
@@ -1108,10 +1126,13 @@ pub fn analyze_log_text(
                 && (line.contains("ERROR") || line.contains("fail") || line.contains("mismatch"))
         {
             stats.auth_error_count += 1;
-            let endpoint = line.split_once(" failed (retry in ")
+            let endpoint = line
+                .split_once(" failed (retry in ")
                 .and_then(|(head, _)| head.rsplit_once("connect "))
                 .map(|(_, label)| label.trim());
-            let entry = auth_groups.entry(endpoint).or_insert((0usize, String::new()));
+            let entry = auth_groups
+                .entry(endpoint)
+                .or_insert((0usize, String::new()));
             entry.0 += 1;
             entry.1 = clip_line(line);
         }
@@ -1205,7 +1226,11 @@ pub fn analyze_log_text(
         });
     }
     for (idx, (endpoint, (count, evidence))) in auth_groups.into_iter().enumerate() {
-        let label = if endpoint.is_some() { format!("连接端点 {}", idx+1) } else { "端点未知".into() };
+        let label = if endpoint.is_some() {
+            format!("连接端点 {}", idx + 1)
+        } else {
+            "端点未知".into()
+        };
         issues.push(DiagnosticIssue {
             severity: Severity::Error,
             title: format!("设备账号证书或身份认证失败（{label}）"),
@@ -1717,12 +1742,25 @@ mod tests {
 
     #[test]
     fn mixed_endpoints_and_duplicate_layers() {
-        let text = format!("WARN connect A (1:2) failed (retry in 2s): {}peer rejected account authentication\nWARN connect B (2:3) failed (retry in 2s): invalid DER signature\n[mishare] task failed: x\nMiShare send failed: x\n发送失败：x\n[mishare] task failed: x", "字".repeat(300));
+        let text = format!(
+            "WARN connect A (1:2) failed (retry in 2s): {}peer rejected account authentication\nWARN connect B (2:3) failed (retry in 2s): invalid DER signature\n[mishare] task failed: x\nMiShare send failed: x\n发送失败：x\n[mishare] task failed: x",
+            "字".repeat(300)
+        );
         let r = analyze_log_text(&text, String::new(), 0, vec![], vec![]);
         assert_eq!(r.stats.transfers_failed, 2);
         assert_eq!(r.stats.auth_error_count, 2);
-        assert_eq!(r.issues.iter().filter(|i| i.title.contains("身份认证失败")).count(), 2);
-        assert!(r.issues.iter().any(|i| i.evidence.ends_with("peer rejected account authentication")));
+        assert_eq!(
+            r.issues
+                .iter()
+                .filter(|i| i.title.contains("身份认证失败"))
+                .count(),
+            2
+        );
+        assert!(
+            r.issues
+                .iter()
+                .any(|i| i.evidence.ends_with("peer rejected account authentication"))
+        );
         assert!(r.issues.iter().any(|i| i.title.contains("原因待确认")));
     }
 

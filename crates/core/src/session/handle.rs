@@ -590,17 +590,23 @@ impl Session {
             crate::protocol::service::CAMERA_COMMAND,
             "com.milink.service:cameraControllerService",
             super::PHONE_PREVIEW,
-        ].map(|name| self.peer_service_data(name).is_some())
+        ]
+        .map(|name| self.peer_service_data(name).is_some())
     }
     pub async fn camera_discovery_channel(&self) -> Result<Channel> {
         let name = crate::protocol::service::CAMERA_METADATA;
         anyhow::ensure!(self.peer_service_data(name).is_some(), "手机未公布硬件服务");
-        self.open_channel(name, super::TRUST_PAIR, self.sdk_platform()).await
+        self.open_channel(name, super::TRUST_PAIR, self.sdk_platform())
+            .await
     }
     pub async fn camera_controller_channel(&self) -> Result<Channel> {
         let name = "com.milink.service:cameraControllerService";
-        anyhow::ensure!(self.peer_service_data(name).is_some(), "手机未公布相机控制服务");
-        self.open_channel(name, super::TRUST_PAIR, self.sdk_platform()).await
+        anyhow::ensure!(
+            self.peer_service_data(name).is_some(),
+            "手机未公布相机控制服务"
+        );
+        self.open_channel(name, super::TRUST_PAIR, self.sdk_platform())
+            .await
     }
     pub async fn request_phone_preview(&self) -> Result<Channel> {
         self.open_channel(super::PHONE_PREVIEW, super::TRUST_PAIR, self.sdk_platform())

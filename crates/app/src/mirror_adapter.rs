@@ -341,7 +341,10 @@ pub async fn run_plugin(
     let token = hex::encode(rand::random::<[u8; 32]>());
     let settings = mi_core::AppConfig::load();
     let mut cmd = Command::new(&launch.entry_path);
-    cmd.env("MI_MIRROR_NAV_PINNED", if settings.mirror_nav_pinned { "1" } else { "0" });
+    cmd.env(
+        "MI_MIRROR_NAV_PINNED",
+        if settings.mirror_nav_pinned { "1" } else { "0" },
+    );
     cmd.env_remove("MI_MIRROR_NAV_STATE");
     if let Some(path) = mi_core::config::publish_mirror_nav(settings.mirror_nav_pinned) {
         cmd.env("MI_MIRROR_NAV_STATE", path);
@@ -358,10 +361,7 @@ pub async fn run_plugin(
         .arg(&launch.log_dir)
         .env(
             "MI_MIRROR_MOUSE",
-            settings
-                .mirror_mouse
-                .map(|v| v.to_string())
-                .join(","),
+            settings.mirror_mouse.map(|v| v.to_string()).join(","),
         )
         .env("MI_MIRROR_IPC_TOKEN", &token)
         .env(

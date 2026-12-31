@@ -74,9 +74,50 @@ fn emit_build_sha() {
     println!("cargo:rustc-env=MI_HC_BUILD_SHA={sha}");
 }
 
+/// Builds a zero-dependency `VS_VERSION_INFO` resource block so Windows
+/// Explorer, task manager, and release checks report consistent version info.
+fn version_info_rc() -> String {
+    let major = std::env::var("CARGO_PKG_VERSION_MAJOR").unwrap_or_else(|_| "0".into());
+    let minor = std::env::var("CARGO_PKG_VERSION_MINOR").unwrap_or_else(|_| "0".into());
+    let patch = std::env::var("CARGO_PKG_VERSION_PATCH").unwrap_or_else(|_| "0".into());
+    let pkg_ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".into());
+    let ver_escaped = pkg_ver.replace('"', "\"\"");
+    format!(
+        r#"1 VERSIONINFO
+FILEVERSION {major},{minor},{patch},0
+PRODUCTVERSION {major},{minor},{patch},0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x00040004L
+FILETYPE 0x00000001L
+FILESUBTYPE 0x0L
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "Aurum807\0"
+      VALUE "FileDescription", "Mi HyperConnect Lite\0"
+      VALUE "FileVersion", "{ver_escaped}\0"
+      VALUE "InternalName", "mi-hyperconnect\0"
+      VALUE "OriginalFilename", "mi-hyperconnect.exe\0"
+      VALUE "ProductName", "Mi HyperConnect Lite\0"
+      VALUE "ProductVersion", "{ver_escaped}\0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0409, 1200
+  END
+END
+"#
+    )
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=assets/app.ico");
     println!("cargo:rerun-if-changed=assets/app.manifest");
+    println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
     emit_build_sha();
 
     // Note: `cfg(target_os)` in a build script describes the *host*, so gate
@@ -94,7 +135,9 @@ fn main() {
             let resource = out.join("app_icon.res");
             let ico = asset_path("app.ico");
             // Resolve the ICO relative to the working directory for non-ASCII checkout paths.
-            std::fs::write(&script, "1 ICON \"app.ico\"\n").expect("write icon script");
+            let mut rc_content = String::from("1 ICON \"app.ico\"\n");
+            rc_content.push_str(&version_info_rc());
+            std::fs::write(&script, rc_content).expect("write icon and version script");
             let target = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap();
             let compiler = find_msvc_tools::find_windows_sdk(&target)
                 .or_else(|| find_msvc_tools::find_windows_sdk("x64"))
@@ -130,6 +173,7 @@ fn main() {
                 // CREATEPROCESS_MANIFEST_RESOURCE_ID (1), RT_MANIFEST (24).
                 rc.push_str(&format!("1 24 \"{}\"\n", rc_path(&manifest)));
             }
+            rc.push_str(&version_info_rc());
             if rc.is_empty() {
                 return;
             }

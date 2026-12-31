@@ -207,10 +207,12 @@ mod tests {
         // SAFETY: synthetic generation values only, no API or pointer access.
         unsafe { completed(0, 41usize as *mut _, g, 1, 0) };
         assert!(rx.try_recv().is_err());
+        // SAFETY: synthetic generation values only, no API or pointer access.
         unsafe { completed(0, token as *mut _, g, 0, 0) };
         let (result, error) = rx.try_recv().unwrap();
         assert!(result == g && error == 0);
         assert!(PENDING.lock().unwrap().is_none());
+        // SAFETY: synthetic generation values only, no API or pointer access.
         unsafe { completed(0, token as *mut _, g, 0, 0) };
         assert!(rx.try_recv().is_err());
     }

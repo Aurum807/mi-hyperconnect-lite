@@ -4,9 +4,7 @@
 //! `SettingsPageAnim` horizontal slide + fade transition (`240 ms`, `ease_out_cubic`)
 //! when navigating between the root menu and the 「妙享桌面」 phone submenu.
 //! Pure Win32 `UpdateLayeredWindow` + `ab_glyph` DIB rendering (zero GPU, ~0.5 MB RAM).
-use crate::tray_state::{
-    TrayAction, TrayDeviceState, TrayHubPage, TrayMenuSnapshot, TrayMirrorCapability,
-};
+use crate::tray_state::{TrayAction, TrayDeviceState, TrayHubPage, TrayMenuSnapshot};
 use mi_core::config::TrayCustomAction;
 
 const MENU_WIDTH_PT: f32 = 176.0;
@@ -107,13 +105,7 @@ fn mirror_content_height(snap: &TrayMenuSnapshot) -> f32 {
 mod imp {
     use super::*;
     use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
-    use std::{
-        cell::RefCell,
-        ffi::OsStr,
-        os::windows::ffi::OsStrExt,
-        sync::Arc,
-        time::Instant,
-    };
+    use std::{cell::RefCell, ffi::OsStr, os::windows::ffi::OsStrExt, sync::Arc, time::Instant};
 
     const WS_POPUP: u32 = 0x8000_0000;
     const WS_EX_TOPMOST: u32 = 0x0000_0008;
@@ -366,8 +358,12 @@ mod imp {
             r"C:\Windows\Fonts\MiSans-Regular.ttf".to_string(),
         ];
         if let Ok(local) = std::env::var("LOCALAPPDATA") {
-            candidates.push(format!(r"{local}\Microsoft\Windows\Fonts\MiSans-Regular.otf"));
-            candidates.push(format!(r"{local}\Microsoft\Windows\Fonts\MiSans-Regular.ttf"));
+            candidates.push(format!(
+                r"{local}\Microsoft\Windows\Fonts\MiSans-Regular.otf"
+            ));
+            candidates.push(format!(
+                r"{local}\Microsoft\Windows\Fonts\MiSans-Regular.ttf"
+            ));
         }
         candidates.push(r"C:\Windows\Fonts\msyh.ttc".to_string());
         candidates.push(r"C:\Windows\Fonts\simhei.ttf".to_string());
@@ -494,7 +490,15 @@ mod imp {
             (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r
         }
 
-        fn draw_card(&mut self, left: f32, top: f32, width: f32, height: f32, radius: f32, border_w: f32) {
+        fn draw_card(
+            &mut self,
+            left: f32,
+            top: f32,
+            width: f32,
+            height: f32,
+            radius: f32,
+            border_w: f32,
+        ) {
             let cx = left + width * 0.5;
             let cy = top + height * 0.5;
             let hw = width * 0.5;
@@ -523,7 +527,17 @@ mod imp {
             }
         }
 
-        fn fill_round_rect(&mut self, l: f32, t: f32, w: f32, h: f32, r: f32, rgb: (u8, u8, u8), alpha: f32) {
+        #[allow(clippy::too_many_arguments)]
+        fn fill_round_rect(
+            &mut self,
+            l: f32,
+            t: f32,
+            w: f32,
+            h: f32,
+            r: f32,
+            rgb: (u8, u8, u8),
+            alpha: f32,
+        ) {
             let x0 = (l.floor() as i32 - 1).max(self.clip_left);
             let x1 = ((l + w).ceil() as i32 + 1).min(self.clip_right);
             let y0 = (t.floor() as i32 - 1).max(self.clip_top);
@@ -532,7 +546,15 @@ mod imp {
             let cy = t + h * 0.5;
             for y in y0..y1 {
                 for x in x0..x1 {
-                    let sd = Self::sd_round_rect(x as f32 + 0.5, y as f32 + 0.5, cx, cy, w * 0.5, h * 0.5, r);
+                    let sd = Self::sd_round_rect(
+                        x as f32 + 0.5,
+                        y as f32 + 0.5,
+                        cx,
+                        cy,
+                        w * 0.5,
+                        h * 0.5,
+                        r,
+                    );
                     let cov = (0.7 - sd).clamp(0.0, 1.0) * alpha;
                     if cov > 0.0 {
                         self.blend_px(x, y, rgb.0, rgb.1, rgb.2, cov);
@@ -548,7 +570,8 @@ mod imp {
             let y1 = ((cy + r + 1.5).ceil() as i32).min(self.clip_bottom);
             for y in y0..y1 {
                 for x in x0..x1 {
-                    let d = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt() - r;
+                    let d =
+                        ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt() - r;
                     let cov = (0.7 - d).clamp(0.0, 1.0) * alpha;
                     if cov > 0.0 {
                         self.blend_px(x, y, rgb.0, rgb.1, rgb.2, cov);
@@ -557,7 +580,17 @@ mod imp {
             }
         }
 
-        fn draw_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, rgb: (u8, u8, u8), alpha: f32) {
+        #[allow(clippy::too_many_arguments)]
+        fn draw_line(
+            &mut self,
+            x0: f32,
+            y0: f32,
+            x1: f32,
+            y1: f32,
+            thickness: f32,
+            rgb: (u8, u8, u8),
+            alpha: f32,
+        ) {
             let dx = x1 - x0;
             let dy = y1 - y0;
             let len_sq = dx * dx + dy * dy;
@@ -574,7 +607,8 @@ mod imp {
                     let px = x as f32 + 0.5;
                     let py = y as f32 + 0.5;
                     let t = (((px - x0) * dx + (py - y0) * dy) / len_sq).clamp(0.0, 1.0);
-                    let dist = ((px - (x0 + t * dx)).powi(2) + (py - (y0 + t * dy)).powi(2)).sqrt() - half;
+                    let dist =
+                        ((px - (x0 + t * dx)).powi(2) + (py - (y0 + t * dy)).powi(2)).sqrt() - half;
                     let cov = (0.65 - dist).clamp(0.0, 1.0) * alpha;
                     if cov > 0.0 {
                         self.blend_px(x, y, rgb.0, rgb.1, rgb.2, cov);
@@ -680,7 +714,10 @@ mod imp {
                 let screen = GetDC(0);
                 let dst = Point { x, y };
                 let src = Point { x: 0, y: 0 };
-                let size = Size { cx: self.w, cy: self.h };
+                let size = Size {
+                    cx: self.w,
+                    cy: self.h,
+                };
                 let blend = BlendFunction {
                     blend_op: AC_SRC_OVER,
                     blend_flags: 0,
@@ -688,15 +725,7 @@ mod imp {
                     alpha_format: AC_SRC_ALPHA,
                 };
                 let _ = UpdateLayeredWindow(
-                    hwnd,
-                    screen,
-                    &dst,
-                    &size,
-                    self.hdc,
-                    &src,
-                    0,
-                    &blend,
-                    ULW_ALPHA,
+                    hwnd, screen, &dst, &size, self.hdc, &src, 0, &blend, ULW_ALPHA,
                 );
                 let _ = ReleaseDC(0, screen);
             }
@@ -798,16 +827,59 @@ mod imp {
                 is_ready,
             );
             if hover_idx == Some(idx) {
-                canvas.fill_round_rect(r.x, r.y + 1.0 * s, r.w, r.h - 2.0 * s, 9.0 * s, (241, 245, 249), alpha);
+                canvas.fill_round_rect(
+                    r.x,
+                    r.y + 1.0 * s,
+                    r.w,
+                    r.h - 2.0 * s,
+                    9.0 * s,
+                    (241, 245, 249),
+                    alpha,
+                );
             }
-            let title = if is_ready { "妙享桌面" } else { "妙享桌面（待配置）" };
-            let text_col = if snap.mirror_active { (21, 128, 61) } else { (15, 23, 42) };
-            canvas.draw_text(font, title, r.x + pad_x, r.y + r.h * 0.5, 15.0 * s, r.w - 36.0 * s, text_col, alpha, TextAlign::Left, false);
+            let title = if is_ready {
+                "妙享桌面"
+            } else {
+                "妙享桌面（待配置）"
+            };
+            let text_col = if snap.mirror_active {
+                (21, 128, 61)
+            } else {
+                (15, 23, 42)
+            };
+            canvas.draw_text(
+                font,
+                title,
+                r.x + pad_x,
+                r.y + r.h * 0.5,
+                15.0 * s,
+                r.w - 36.0 * s,
+                text_col,
+                alpha,
+                TextAlign::Left,
+                false,
+            );
             if is_ready {
                 let cx = r.x + r.w - 12.0 * s;
                 let cy = r.y + r.h * 0.5;
-                canvas.draw_line(cx - 2.5 * s, cy - 3.6 * s, cx + 1.5 * s, cy, 1.5 * s, (100, 116, 139), alpha);
-                canvas.draw_line(cx + 1.5 * s, cy, cx - 2.5 * s, cy + 3.6 * s, 1.5 * s, (100, 116, 139), alpha);
+                canvas.draw_line(
+                    cx - 2.5 * s,
+                    cy - 3.6 * s,
+                    cx + 1.5 * s,
+                    cy,
+                    1.5 * s,
+                    (100, 116, 139),
+                    alpha,
+                );
+                canvas.draw_line(
+                    cx + 1.5 * s,
+                    cy,
+                    cx - 2.5 * s,
+                    cy + 3.6 * s,
+                    1.5 * s,
+                    (100, 116, 139),
+                    alpha,
+                );
                 if snap.mirror_active {
                     canvas.draw_circle(cx - 10.0 * s, cy, 3.0 * s, (22, 163, 74), alpha);
                 }
@@ -825,9 +897,28 @@ mod imp {
             };
             let idx = push_hit(r.clone(), HitAction::OpenSend, false);
             if hover_idx == Some(idx) {
-                canvas.fill_round_rect(r.x, r.y + 1.0 * s, r.w, r.h - 2.0 * s, 9.0 * s, (241, 245, 249), alpha);
+                canvas.fill_round_rect(
+                    r.x,
+                    r.y + 1.0 * s,
+                    r.w,
+                    r.h - 2.0 * s,
+                    9.0 * s,
+                    (241, 245, 249),
+                    alpha,
+                );
             }
-            canvas.draw_text(font, "传文件", r.x + pad_x, r.y + r.h * 0.5, 15.0 * s, r.w - 20.0 * s, (15, 23, 42), alpha, TextAlign::Left, false);
+            canvas.draw_text(
+                font,
+                "传文件",
+                r.x + pad_x,
+                r.y + r.h * 0.5,
+                15.0 * s,
+                r.w - 20.0 * s,
+                (15, 23, 42),
+                alpha,
+                TextAlign::Left,
+                false,
+            );
             y += row_h;
         }
 
@@ -839,23 +930,70 @@ mod imp {
                 w: card_w - hover_pad * 2.0,
                 h: row_h,
             };
-            let keep_open = item.action.is_toggle() || item.action == TrayCustomAction::RefreshDevices;
+            let keep_open =
+                item.action.is_toggle() || item.action == TrayCustomAction::RefreshDevices;
             let idx = push_hit(r.clone(), HitAction::CustomSlot(item.action), keep_open);
             if hover_idx == Some(idx) {
-                canvas.fill_round_rect(r.x, r.y + 1.0 * s, r.w, r.h - 2.0 * s, 9.0 * s, (241, 245, 249), alpha);
+                canvas.fill_round_rect(
+                    r.x,
+                    r.y + 1.0 * s,
+                    r.w,
+                    r.h - 2.0 * s,
+                    9.0 * s,
+                    (241, 245, 249),
+                    alpha,
+                );
             }
-            canvas.draw_text(font, &item.label, r.x + pad_x, r.y + r.h * 0.5, 15.0 * s, r.w - 58.0 * s, (15, 23, 42), alpha, TextAlign::Left, false);
+            canvas.draw_text(
+                font,
+                &item.label,
+                r.x + pad_x,
+                r.y + r.h * 0.5,
+                15.0 * s,
+                r.w - 58.0 * s,
+                (15, 23, 42),
+                alpha,
+                TextAlign::Left,
+                false,
+            );
             if let Some(checked) = item.checked {
-                let state_txt = item.active_hint.as_deref().unwrap_or(if checked { "已开启" } else { "已关闭" });
-                let col = if checked { (37, 99, 235) } else { (100, 116, 139) };
-                canvas.draw_text(font, state_txt, r.x + r.w - pad_x, r.y + r.h * 0.5, 12.0 * s, 52.0 * s, col, alpha, TextAlign::Right, false);
+                let state_txt = item.active_hint.as_deref().unwrap_or(if checked {
+                    "已开启"
+                } else {
+                    "已关闭"
+                });
+                let col = if checked {
+                    (37, 99, 235)
+                } else {
+                    (100, 116, 139)
+                };
+                canvas.draw_text(
+                    font,
+                    state_txt,
+                    r.x + r.w - pad_x,
+                    r.y + r.h * 0.5,
+                    12.0 * s,
+                    52.0 * s,
+                    col,
+                    alpha,
+                    TextAlign::Right,
+                    false,
+                );
             }
             y += row_h;
         }
 
         // Divider
         let div_y = y + DIVIDER_H_PT * 0.5 * s;
-        canvas.draw_line(card_l + 11.0 * s + dx, div_y, card_l + card_w - 11.0 * s + dx, div_y, 1.0 * s, (226, 232, 240), alpha);
+        canvas.draw_line(
+            card_l + 11.0 * s + dx,
+            div_y,
+            card_l + card_w - 11.0 * s + dx,
+            div_y,
+            1.0 * s,
+            (226, 232, 240),
+            alpha,
+        );
         y += DIVIDER_H_PT * s;
 
         // 4. 打开主界面
@@ -868,9 +1006,28 @@ mod imp {
             };
             let idx = push_hit(r.clone(), HitAction::OpenHub, false);
             if hover_idx == Some(idx) {
-                canvas.fill_round_rect(r.x, r.y + 1.0 * s, r.w, r.h - 2.0 * s, 9.0 * s, (241, 245, 249), alpha);
+                canvas.fill_round_rect(
+                    r.x,
+                    r.y + 1.0 * s,
+                    r.w,
+                    r.h - 2.0 * s,
+                    9.0 * s,
+                    (241, 245, 249),
+                    alpha,
+                );
             }
-            canvas.draw_text(font, "打开主界面", r.x + pad_x, r.y + r.h * 0.5, 15.0 * s, r.w - 20.0 * s, (15, 23, 42), alpha, TextAlign::Left, false);
+            canvas.draw_text(
+                font,
+                "打开主界面",
+                r.x + pad_x,
+                r.y + r.h * 0.5,
+                15.0 * s,
+                r.w - 20.0 * s,
+                (15, 23, 42),
+                alpha,
+                TextAlign::Left,
+                false,
+            );
             y += row_h;
         }
 
@@ -884,10 +1041,33 @@ mod imp {
             };
             let idx = push_hit(r.clone(), HitAction::Quit, false);
             if hover_idx == Some(idx) {
-                canvas.fill_round_rect(r.x, r.y + 1.0 * s, r.w, r.h - 2.0 * s, 9.0 * s, (254, 242, 242), alpha);
+                canvas.fill_round_rect(
+                    r.x,
+                    r.y + 1.0 * s,
+                    r.w,
+                    r.h - 2.0 * s,
+                    9.0 * s,
+                    (254, 242, 242),
+                    alpha,
+                );
             }
-            let qcol = if hover_idx == Some(idx) { (185, 28, 28) } else { (71, 85, 105) };
-            canvas.draw_text(font, "退出小米互联轻量版", r.x + pad_x, r.y + r.h * 0.5, 15.0 * s, r.w - 20.0 * s, qcol, alpha, TextAlign::Left, false);
+            let qcol = if hover_idx == Some(idx) {
+                (185, 28, 28)
+            } else {
+                (71, 85, 105)
+            };
+            canvas.draw_text(
+                font,
+                "退出小米互联轻量版",
+                r.x + pad_x,
+                r.y + r.h * 0.5,
+                15.0 * s,
+                r.w - 20.0 * s,
+                qcol,
+                alpha,
+                TextAlign::Left,
+                false,
+            );
         }
     }
 
@@ -932,13 +1112,48 @@ mod imp {
         };
         let back_idx = push_hit(back_r.clone(), HitAction::BackToRoot, true);
         if hover_idx == Some(back_idx) {
-            canvas.fill_round_rect(back_r.x, back_r.y + 2.0 * s, back_r.w, back_r.h - 4.0 * s, 9.0 * s, (241, 245, 249), alpha);
+            canvas.fill_round_rect(
+                back_r.x,
+                back_r.y + 2.0 * s,
+                back_r.w,
+                back_r.h - 4.0 * s,
+                9.0 * s,
+                (241, 245, 249),
+                alpha,
+            );
         }
         let cx = back_r.x + 11.0 * s;
         let cy = back_r.y + back_r.h * 0.5;
-        canvas.draw_line(cx + 2.2 * s, cy - 3.6 * s, cx - 1.8 * s, cy, 1.5 * s, (71, 85, 105), alpha);
-        canvas.draw_line(cx - 1.8 * s, cy, cx + 2.2 * s, cy + 3.6 * s, 1.5 * s, (71, 85, 105), alpha);
-        canvas.draw_text(font, "妙享桌面", back_r.x + 20.0 * s, cy, 15.0 * s, back_r.w - 24.0 * s, (15, 23, 42), alpha, TextAlign::Left, true);
+        canvas.draw_line(
+            cx + 2.2 * s,
+            cy - 3.6 * s,
+            cx - 1.8 * s,
+            cy,
+            1.5 * s,
+            (71, 85, 105),
+            alpha,
+        );
+        canvas.draw_line(
+            cx - 1.8 * s,
+            cy,
+            cx + 2.2 * s,
+            cy + 3.6 * s,
+            1.5 * s,
+            (71, 85, 105),
+            alpha,
+        );
+        canvas.draw_text(
+            font,
+            "妙享桌面",
+            back_r.x + 20.0 * s,
+            cy,
+            15.0 * s,
+            back_r.w - 24.0 * s,
+            (15, 23, 42),
+            alpha,
+            TextAlign::Left,
+            true,
+        );
 
         let ref_r = MenuRect {
             x: card_l + card_w - hover_pad - 40.0 * s + dx,
@@ -947,13 +1162,36 @@ mod imp {
             h: header_h - 8.0 * s,
         };
         let ref_idx = push_hit(ref_r.clone(), HitAction::RefreshDevices, true);
-        let ref_bg = if hover_idx == Some(ref_idx) { (226, 232, 240) } else { (237, 242, 247) };
+        let ref_bg = if hover_idx == Some(ref_idx) {
+            (226, 232, 240)
+        } else {
+            (237, 242, 247)
+        };
         canvas.fill_round_rect(ref_r.x, ref_r.y, ref_r.w, ref_r.h, 8.0 * s, ref_bg, alpha);
-        canvas.draw_text(font, "刷新", ref_r.x + ref_r.w * 0.5, ref_r.y + ref_r.h * 0.5, 12.0 * s, ref_r.w - 6.0 * s, (37, 99, 235), alpha, TextAlign::Center, false);
+        canvas.draw_text(
+            font,
+            "刷新",
+            ref_r.x + ref_r.w * 0.5,
+            ref_r.y + ref_r.h * 0.5,
+            12.0 * s,
+            ref_r.w - 6.0 * s,
+            (37, 99, 235),
+            alpha,
+            TextAlign::Center,
+            false,
+        );
         y += header_h;
 
         let div_y = y + DIVIDER_H_PT * 0.5 * s;
-        canvas.draw_line(card_l + 11.0 * s + dx, div_y, card_l + card_w - 11.0 * s + dx, div_y, 1.0 * s, (226, 232, 240), alpha);
+        canvas.draw_line(
+            card_l + 11.0 * s + dx,
+            div_y,
+            card_l + card_w - 11.0 * s + dx,
+            div_y,
+            1.0 * s,
+            (226, 232, 240),
+            alpha,
+        );
         y += DIVIDER_H_PT * s;
 
         // Active mirror status bar + Stop button
@@ -965,9 +1203,23 @@ mod imp {
                 w: card_w - hover_pad * 2.0,
                 h: bar_h,
             };
-            canvas.fill_round_rect(bar_r.x, bar_r.y, bar_r.w, bar_r.h, 9.0 * s, (230, 247, 237), alpha);
+            canvas.fill_round_rect(
+                bar_r.x,
+                bar_r.y,
+                bar_r.w,
+                bar_r.h,
+                9.0 * s,
+                (230, 247, 237),
+                alpha,
+            );
             let dev_name = snap.mirror_device_name.as_deref().unwrap_or("手机");
-            canvas.draw_circle(bar_r.x + 10.0 * s, bar_r.y + bar_r.h * 0.5, 3.0 * s, (22, 163, 74), alpha);
+            canvas.draw_circle(
+                bar_r.x + 10.0 * s,
+                bar_r.y + bar_r.h * 0.5,
+                3.0 * s,
+                (22, 163, 74),
+                alpha,
+            );
             canvas.draw_text(
                 font,
                 &format!("投屏中：{dev_name}"),
@@ -987,9 +1239,32 @@ mod imp {
                 h: bar_r.h - 6.0 * s,
             };
             let stop_idx = push_hit(stop_r.clone(), HitAction::StopMirror, false);
-            let stop_bg = if hover_idx == Some(stop_idx) { (254, 226, 226) } else { (255, 255, 255) };
-            canvas.fill_round_rect(stop_r.x, stop_r.y, stop_r.w, stop_r.h, 7.0 * s, stop_bg, alpha);
-            canvas.draw_text(font, "结束", stop_r.x + stop_r.w * 0.5, stop_r.y + stop_r.h * 0.5, 12.0 * s, stop_r.w - 6.0 * s, (185, 28, 28), alpha, TextAlign::Center, false);
+            let stop_bg = if hover_idx == Some(stop_idx) {
+                (254, 226, 226)
+            } else {
+                (255, 255, 255)
+            };
+            canvas.fill_round_rect(
+                stop_r.x,
+                stop_r.y,
+                stop_r.w,
+                stop_r.h,
+                7.0 * s,
+                stop_bg,
+                alpha,
+            );
+            canvas.draw_text(
+                font,
+                "结束",
+                stop_r.x + stop_r.w * 0.5,
+                stop_r.y + stop_r.h * 0.5,
+                12.0 * s,
+                stop_r.w - 6.0 * s,
+                (185, 28, 28),
+                alpha,
+                TextAlign::Center,
+                false,
+            );
             y += bar_h + 3.0 * s;
         }
 
@@ -1029,9 +1304,21 @@ mod imp {
                 w: card_w - hover_pad * 2.0,
                 h: dh,
             };
-            let idx = push_hit(r.clone(), HitAction::SelectDevice(dev.endpoint.clone()), false);
+            let idx = push_hit(
+                r.clone(),
+                HitAction::SelectDevice(dev.endpoint.clone()),
+                false,
+            );
             if hover_idx == Some(idx) {
-                canvas.fill_round_rect(r.x, r.y + 1.0 * s, r.w, r.h - 2.0 * s, 9.0 * s, (241, 245, 249), alpha);
+                canvas.fill_round_rect(
+                    r.x,
+                    r.y + 1.0 * s,
+                    r.w,
+                    r.h - 2.0 * s,
+                    9.0 * s,
+                    (241, 245, 249),
+                    alpha,
+                );
             }
             let dot_col = match dev.state {
                 TrayDeviceState::Mirroring | TrayDeviceState::Connected => (22, 163, 74),
@@ -1146,7 +1433,14 @@ mod imp {
         }
 
         let mut canvas = Canvas::new(total_w, total_h)?;
-        canvas.draw_card(pad, pad, card_w, card_h, WINDOW_RADIUS_PT * s, 1.0_f32.max(s * 0.8));
+        canvas.draw_card(
+            pad,
+            pad,
+            card_w,
+            card_h,
+            WINDOW_RADIUS_PT * s,
+            1.0_f32.max(s * 0.8),
+        );
 
         // Clip inner pages strictly to the rounded card rectangle interior.
         let clip_l = (pad + 2.0).floor() as i32;
@@ -1165,14 +1459,62 @@ mod imp {
                 let in_dx = card_w * (1.0 - t);
                 let in_alpha = (t * 1.25).clamp(0.0, 1.0);
                 if from == MenuPage::Root {
-                    render_root_page(&mut canvas, &font, &st.snapshot, pad, pad, card_w, s, out_dx, out_alpha, None, &mut no_hits);
+                    render_root_page(
+                        &mut canvas,
+                        &font,
+                        &st.snapshot,
+                        pad,
+                        pad,
+                        card_w,
+                        s,
+                        out_dx,
+                        out_alpha,
+                        None,
+                        &mut no_hits,
+                    );
                 } else {
-                    render_mirror_page(&mut canvas, &font, &st.snapshot, pad, pad, card_w, s, out_dx, out_alpha, None, &mut no_hits);
+                    render_mirror_page(
+                        &mut canvas,
+                        &font,
+                        &st.snapshot,
+                        pad,
+                        pad,
+                        card_w,
+                        s,
+                        out_dx,
+                        out_alpha,
+                        None,
+                        &mut no_hits,
+                    );
                 }
                 if to == MenuPage::Mirror {
-                    render_mirror_page(&mut canvas, &font, &st.snapshot, pad, pad, card_w, s, in_dx, in_alpha, None, &mut no_hits);
+                    render_mirror_page(
+                        &mut canvas,
+                        &font,
+                        &st.snapshot,
+                        pad,
+                        pad,
+                        card_w,
+                        s,
+                        in_dx,
+                        in_alpha,
+                        None,
+                        &mut no_hits,
+                    );
                 } else {
-                    render_root_page(&mut canvas, &font, &st.snapshot, pad, pad, card_w, s, in_dx, in_alpha, None, &mut no_hits);
+                    render_root_page(
+                        &mut canvas,
+                        &font,
+                        &st.snapshot,
+                        pad,
+                        pad,
+                        card_w,
+                        s,
+                        in_dx,
+                        in_alpha,
+                        None,
+                        &mut no_hits,
+                    );
                 }
             } else {
                 let in_dx = -card_w * 0.30 * (1.0 - t);
@@ -1180,22 +1522,94 @@ mod imp {
                 let out_dx = card_w * t;
                 let out_alpha = (1.0 - t).powf(1.35);
                 if to == MenuPage::Root {
-                    render_root_page(&mut canvas, &font, &st.snapshot, pad, pad, card_w, s, in_dx, in_alpha, None, &mut no_hits);
+                    render_root_page(
+                        &mut canvas,
+                        &font,
+                        &st.snapshot,
+                        pad,
+                        pad,
+                        card_w,
+                        s,
+                        in_dx,
+                        in_alpha,
+                        None,
+                        &mut no_hits,
+                    );
                 } else {
-                    render_mirror_page(&mut canvas, &font, &st.snapshot, pad, pad, card_w, s, in_dx, in_alpha, None, &mut no_hits);
+                    render_mirror_page(
+                        &mut canvas,
+                        &font,
+                        &st.snapshot,
+                        pad,
+                        pad,
+                        card_w,
+                        s,
+                        in_dx,
+                        in_alpha,
+                        None,
+                        &mut no_hits,
+                    );
                 }
                 if from == MenuPage::Mirror {
-                    render_mirror_page(&mut canvas, &font, &st.snapshot, pad, pad, card_w, s, out_dx, out_alpha, None, &mut no_hits);
+                    render_mirror_page(
+                        &mut canvas,
+                        &font,
+                        &st.snapshot,
+                        pad,
+                        pad,
+                        card_w,
+                        s,
+                        out_dx,
+                        out_alpha,
+                        None,
+                        &mut no_hits,
+                    );
                 } else {
-                    render_root_page(&mut canvas, &font, &st.snapshot, pad, pad, card_w, s, out_dx, out_alpha, None, &mut no_hits);
+                    render_root_page(
+                        &mut canvas,
+                        &font,
+                        &st.snapshot,
+                        pad,
+                        pad,
+                        card_w,
+                        s,
+                        out_dx,
+                        out_alpha,
+                        None,
+                        &mut no_hits,
+                    );
                 }
             }
             st.hits.clear();
         } else {
             if st.page == MenuPage::Root {
-                render_root_page(&mut canvas, &font, &st.snapshot, pad, pad, card_w, s, 0.0, 1.0, st.hover_idx, &mut new_hits);
+                render_root_page(
+                    &mut canvas,
+                    &font,
+                    &st.snapshot,
+                    pad,
+                    pad,
+                    card_w,
+                    s,
+                    0.0,
+                    1.0,
+                    st.hover_idx,
+                    &mut new_hits,
+                );
             } else {
-                render_mirror_page(&mut canvas, &font, &st.snapshot, pad, pad, card_w, s, 0.0, 1.0, st.hover_idx, &mut new_hits);
+                render_mirror_page(
+                    &mut canvas,
+                    &font,
+                    &st.snapshot,
+                    pad,
+                    pad,
+                    card_w,
+                    s,
+                    0.0,
+                    1.0,
+                    st.hover_idx,
+                    &mut new_hits,
+                );
             }
             st.hits = new_hits.unwrap_or_default();
         }
@@ -1382,9 +1796,9 @@ mod imp {
             }
             WM_ACTIVATE if (wp & 0xFFFF) == WA_INACTIVE => {
                 let should_hide = STATE.with(|s| {
-                    s.try_borrow()
-                        .ok()
-                        .is_some_and(|st| st.visible && st.shown_at.elapsed() >= std::time::Duration::from_millis(120))
+                    s.try_borrow().ok().is_some_and(|st| {
+                        st.visible && st.shown_at.elapsed() >= std::time::Duration::from_millis(120)
+                    })
                 });
                 if should_hide {
                     hide_menu_safe();
@@ -1393,9 +1807,9 @@ mod imp {
             }
             WM_KILLFOCUS => {
                 let should_hide = STATE.with(|s| {
-                    s.try_borrow()
-                        .ok()
-                        .is_some_and(|st| st.visible && st.shown_at.elapsed() >= std::time::Duration::from_millis(120))
+                    s.try_borrow().ok().is_some_and(|st| {
+                        st.visible && st.shown_at.elapsed() >= std::time::Duration::from_millis(120)
+                    })
                 });
                 if should_hide {
                     hide_menu_safe();
@@ -1404,7 +1818,9 @@ mod imp {
             }
             WM_KEYDOWN if wp == VK_ESCAPE => {
                 let is_mirror = STATE.with(|s| {
-                    s.try_borrow().ok().is_some_and(|st| st.page == MenuPage::Mirror)
+                    s.try_borrow()
+                        .ok()
+                        .is_some_and(|st| st.page == MenuPage::Mirror)
                 });
                 if is_mirror {
                     start_page_transition_safe(MenuPage::Root);
@@ -1579,6 +1995,7 @@ mod imp {
             let mut pt = Point::default();
             // Prefer physical cursor coordinates from GetCursorPos; fall back to
             // tray-icon hint only if the query fails.
+            // SAFETY: `pt` is valid writable stack storage matching Win32 `POINT`.
             let (ax, ay) = if unsafe { GetCursorPos(&mut pt) } != 0 {
                 (pt.x, pt.y)
             } else {
@@ -1673,6 +2090,7 @@ pub use imp::TrayMenuHost;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tray_state::TrayMirrorCapability;
 
     #[test]
     fn menu_heights_adapt_dynamically_to_module_and_custom_slots() {

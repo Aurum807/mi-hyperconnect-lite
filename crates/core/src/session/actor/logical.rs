@@ -327,7 +327,9 @@ impl PhysicalActor {
                 .any(|other| other.upgrade.is_client());
         let (local_ip, peer_ip) = self.route_for(c.physical);
         let prefer_p2p = self.session.prefer_p2p_upgrade()
-            && crate::transport::p2p_win::policy_permits_query(self.session.inner.options.wlan_occupied);
+            && crate::transport::p2p_win::policy_permits_query(
+                self.session.inner.options.wlan_occupied,
+            );
         let peer_is_hotspot_gw = current_link == crate::session::LinkKind::Lan
             && prefer_p2p
             && crate::discovery::is_peer_default_gateway(local_ip, peer_ip);

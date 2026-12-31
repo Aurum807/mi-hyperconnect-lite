@@ -986,6 +986,13 @@ fn should_takeover_running_daemon_for(
     current_arch: &str,
     current_exe: Option<&Path>,
 ) -> bool {
+    let cur_arch = normalize_arch(current_arch);
+    let run_arch = detect_running_daemon_arch(running);
+    // Never allow an emulated x64 process to displace a running native ARM64 daemon,
+    // regardless of version number (M-01).
+    if cur_arch == Some("x86_64") && run_arch == Some("aarch64") {
+        return false;
+    }
     let same_exe = match (running.exe_path.as_deref(), current_exe) {
         (Some(running_exe), Some(cur_exe)) => paths_refer_to_same_exe(running_exe, cur_exe),
         _ => false,
@@ -1001,9 +1008,7 @@ fn should_takeover_running_daemon_for(
             // Allow native Windows ARM64 to take over a same-version emulated x64 daemon,
             // while refusing the reverse (x64 must never displace native ARM64).
             if mi_core::updater::same_local_version(current_version, running_ver) {
-                return !same_exe
-                    && normalize_arch(current_arch) == Some("aarch64")
-                    && detect_running_daemon_arch(running) == Some("x86_64");
+                return !same_exe && cur_arch == Some("aarch64") && run_arch == Some("x86_64");
             }
             false
         }
@@ -1016,7 +1021,12 @@ fn should_takeover_running_daemon(
     current_version: &str,
     current_exe: Option<&Path>,
 ) -> bool {
-    should_takeover_running_daemon_for(running, current_version, std::env::consts::ARCH, current_exe)
+    should_takeover_running_daemon_for(
+        running,
+        current_version,
+        std::env::consts::ARCH,
+        current_exe,
+    )
 }
 
 fn is_dev_build_path(path: &Path) -> bool {
@@ -1383,7 +1393,8 @@ pub fn takeover_older_daemon_if_needed() -> bool {
         return false;
     }
     let running_arch = detect_running_daemon_arch(&ep);
-    let cross_arch = running_arch.is_some_and(|ra| Some(ra) != normalize_arch(std::env::consts::ARCH));
+    let cross_arch =
+        running_arch.is_some_and(|ra| Some(ra) != normalize_arch(std::env::consts::ARCH));
     tracing::info!(
         running_version = ?ep.version,
         running_arch = ?running_arch,
@@ -1443,7 +1454,10 @@ pub fn takeover_older_daemon_if_needed() -> bool {
         {
             remove_endpoint();
         }
-        if !preview && !cross_arch && let Some(ref old_exe) = verified_old_exe {
+        if !preview
+            && !cross_arch
+            && let Some(ref old_exe) = verified_old_exe
+        {
             #[cfg(target_os = "windows")]
             {
                 let remaining_targets: Vec<(u32, PathBuf)> =
@@ -1928,7 +1942,10 @@ mod tests {
                 ..older.clone()
             };
             for path in [&old_path, &new_path] {
-                assert_eq!(should_takeover_running_daemon(&endpoint, next, Some(path)), expected);
+                assert_eq!(
+                    should_takeover_running_daemon(&endpoint, next, Some(path)),
+                    expected
+                );
             }
         }
         // Same executable path: allow takeover only when running version is strictly older.
@@ -1968,8 +1985,16 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let x64_exe = dir.join("x64.exe");
         let arm64_exe = dir.join("arm64.exe");
-        std::fs::write(&x64_exe, make_minimal_pe(mi_core::pe::IMAGE_FILE_MACHINE_AMD64)).unwrap();
-        std::fs::write(&arm64_exe, make_minimal_pe(mi_core::pe::IMAGE_FILE_MACHINE_ARM64)).unwrap();
+        std::fs::write(
+            &x64_exe,
+            make_minimal_pe(mi_core::pe::IMAGE_FILE_MACHINE_AMD64),
+        )
+        .unwrap();
+        std::fs::write(
+            &arm64_exe,
+            make_minimal_pe(mi_core::pe::IMAGE_FILE_MACHINE_ARM64),
+        )
+        .unwrap();
 
         let running_x64 = IpcEndpoint {
             port: 12345,
@@ -2030,7 +2055,7 @@ mod tests {
         ));
         let legacy_arm64 = IpcEndpoint {
             arch: None,
-            ..running_arm64
+            ..running_arm64.clone()
         };
         assert!(!should_takeover_running_daemon_for(
             &legacy_arm64,
@@ -2057,6 +2082,53 @@ mod tests {
             "2.7.0-dev.21",
             "x86_64",
             Some(&x64_exe)
+        ));
+
+        // M-01: Emulated x64 must NEVER displace a running native ARM64 daemon,
+        // even when x64 carries a strictly newer version or ARM64 lacks a version field.
+        assert!(!should_takeover_running_daemon_for(
+            &running_arm64,
+            "2.7.1",
+            "x86_64",
+            Some(&x64_exe)
+        ));
+        assert!(!should_takeover_running_daemon_for(
+            &legacy_arm64,
+            "2.7.1",
+            "x86_64",
+            Some(&x64_exe)
+        ));
+        let unversioned_arm64 = IpcEndpoint {
+            version: None,
+            ..running_arm64.clone()
+        };
+        assert!(!should_takeover_running_daemon_for(
+            &unversioned_arm64,
+            "2.7.1",
+            "x86_64",
+            Some(&x64_exe)
+        ));
+
+        // Do not downgrade a newer running x64 daemon to an older ARM64 build.
+        let newer_x64 = IpcEndpoint {
+            version: Some("2.7.1".into()),
+            arch: Some("x86_64".into()),
+            exe_path: Some(x64_exe.clone()),
+            ..running_arm64.clone()
+        };
+        assert!(!should_takeover_running_daemon_for(
+            &newer_x64,
+            "2.7.0",
+            "aarch64",
+            Some(&arm64_exe)
+        ));
+
+        // Same-arch upgrade from ARM64 2.7.0 to ARM64 2.7.1 still proceeds.
+        assert!(should_takeover_running_daemon_for(
+            &running_arm64,
+            "2.7.1",
+            "aarch64",
+            Some(&arm64_exe)
         ));
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -2129,7 +2201,10 @@ mod tests {
         let token = "0123456789abcdef0123456789abcdef".to_owned();
         let mut snap = DaemonSnapshot::default();
         for i in 0..120 {
-            snap.apply(&DaemonEvent::Log(format!("backlog-log-line-{i}: {}", "x".repeat(120))));
+            snap.apply(&DaemonEvent::Log(format!(
+                "backlog-log-line-{i}: {}",
+                "x".repeat(120)
+            )));
         }
         let snapshot = Arc::new(Mutex::new(snap));
         let (cmd_tx, mut cmd_rx) = tmpsc::channel(8);

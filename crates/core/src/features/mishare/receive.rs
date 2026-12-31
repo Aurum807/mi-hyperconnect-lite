@@ -909,7 +909,15 @@ impl ReceiveLanes {
         key: [u8; 16],
         transfer_active: tokio::sync::watch::Receiver<bool>,
     ) -> Result<Self> {
-        Self::open_with_window(listener, allowed_peers, local_proxies, key, transfer_active, SETUP_TIMEOUT).await
+        Self::open_with_window(
+            listener,
+            allowed_peers,
+            local_proxies,
+            key,
+            transfer_active,
+            SETUP_TIMEOUT,
+        )
+        .await
     }
 
     async fn open_with_window(
@@ -1125,11 +1133,22 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let (activate, rx) = tokio::sync::watch::channel(false);
         let _first = TcpStream::connect(addr).await.unwrap();
-        let lanes = ReceiveLanes::open_with_window(listener, vec![Ipv4Addr::LOCALHOST], vec![],
-            [0;16], rx, Duration::from_millis(200)).await.unwrap();
+        let lanes = ReceiveLanes::open_with_window(
+            listener,
+            vec![Ipv4Addr::LOCALHOST],
+            vec![],
+            [0; 16],
+            rx,
+            Duration::from_millis(200),
+        )
+        .await
+        .unwrap();
         tokio::time::sleep(Duration::from_millis(350)).await;
         activate.send_replace(true);
-        let _second = timeout(Duration::from_secs(1), TcpStream::connect(addr)).await.unwrap().unwrap();
+        let _second = timeout(Duration::from_secs(1), TcpStream::connect(addr))
+            .await
+            .unwrap()
+            .unwrap();
         drop(lanes);
     }
 
@@ -1137,14 +1156,20 @@ mod tests {
     async fn last_reader_exit_releases_receiver_without_setup_timeout() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let (activate, rx) = tokio::sync::watch::channel(false);
-        let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
-        let mut lanes = ReceiveLanes::open(listener, vec![Ipv4Addr::LOCALHOST], vec![], [0;16], rx)
-            .await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let mut lanes =
+            ReceiveLanes::open(listener, vec![Ipv4Addr::LOCALHOST], vec![], [0; 16], rx)
+                .await
+                .unwrap();
         activate.send_replace(true);
         drop(client);
         timeout(Duration::from_secs(2), async {
             while lanes.chunks.recv().await.is_some() {}
-        }).await.expect("listener must release sender when all readers exit");
+        })
+        .await
+        .expect("listener must release sender when all readers exit");
     }
 
     #[tokio::test]

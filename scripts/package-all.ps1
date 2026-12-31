@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "2.7.0-dev.20",
+    [string]$Version = "2.7.0",
     [string]$Target = "",
     [string]$Toolchain = "",
     [string]$OutDir = "",
