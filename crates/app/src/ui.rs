@@ -94,7 +94,7 @@ pub fn local_release_info(version: &str) -> ReleaseInfo {
 ## Windows ARM64、便携模式与传输优化
 - 新增 Windows ARM64 原生版本（PE 0xAA64）及架构隔离缓存与防跨架构覆盖校验（实体机仍待真机验证）。
 - 新增便携模式与自定义数据目录，支持 6 阶段可恢复迁移、跨进程迁移文件锁与拔出恢复提示。
-- 加快换网后设备发现重绑与旧网卡连接取消，高速传输新增「优先保留当前 Wi-Fi / 允许切换 Wi-Fi」选项。
+- 加快换网后设备发现重绑与旧网卡连接取消；高速传输新增实验性 STA + P2P 并发支持，优先保留现有 Wi-Fi 连接。
 - 手机发电脑支持首条合规 TCP 通道即继续请求、其余并行建连（最多 8 条），并优化 PixPin 等截图剪贴板读取。
 - 新版启动自动接管旧版后台（禁止仿真 x64 顶替原生 ARM64），应用内更新成功后自动展示一次更新日志。
 
@@ -2746,6 +2746,7 @@ impl MiApp {
                     1 => "已选 1 项",
                     _ => "已选 2 项",
                 };
+                #[cfg(windows)]
                 let mut start_fw = false;
                 paint_animated_group_card(
                     ui,
@@ -2940,6 +2941,7 @@ impl MiApp {
                         }
                     },
                 );
+                #[cfg(windows)]
                 if start_fw && allow_interact {
                     self.start_firewall_config(ctx);
                 }

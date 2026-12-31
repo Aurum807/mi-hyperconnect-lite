@@ -159,7 +159,7 @@ jobs:
           } finally { $fs.Dispose() }
           Write-Host "PE Machine for $exe = $machine (expected ${{ matrix.expected_pe_machine }})"
           if ($machine -ne "${{ matrix.expected_pe_machine }}") {
-            throw "PE Machine mismatch for $exe: got $machine, expected ${{ matrix.expected_pe_machine }}"
+            throw "PE Machine mismatch for ${exe}: got $machine, expected ${{ matrix.expected_pe_machine }}"
           }
           if (Get-Command dumpbin.exe -ErrorAction SilentlyContinue) {
             dumpbin.exe /headers $exe | Select-String "machine|magic|resource"

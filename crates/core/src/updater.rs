@@ -2084,7 +2084,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(x64_info.asset.is_none());
-        let dest = std::env::temp_dir().join(format!("mi-upd-no-fallback-{}", uuid::Uuid::new_v4()));
+        let dest =
+            std::env::temp_dir().join(format!("mi-upd-no-fallback-{}", uuid::Uuid::new_v4()));
         let err = download_release_asset(
             &x64_info,
             UpdateSource::GitHub,
@@ -2118,12 +2119,7 @@ mod tests {
         // 7. GitHub Direct and China Mirror preserve identical architecture selection logic.
         for (os, arch, expected_asset, expected_arm_feed) in [
             ("windows", "x86_64", "mi-hyperconnect-win64.zip", false),
-            (
-                "windows",
-                "aarch64",
-                "mi-hyperconnect-win-arm64.zip",
-                true,
-            ),
+            ("windows", "aarch64", "mi-hyperconnect-win-arm64.zip", true),
         ] {
             let (gh_url, gh_asset, gh_feed) =
                 select_update_endpoint(os, arch, UpdateSource::GitHub).unwrap();

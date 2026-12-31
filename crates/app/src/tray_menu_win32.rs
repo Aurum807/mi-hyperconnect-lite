@@ -4,7 +4,10 @@
 //! `SettingsPageAnim` horizontal slide + fade transition (`240 ms`, `ease_out_cubic`)
 //! when navigating between the root menu and the 「妙享桌面」 phone submenu.
 //! Pure Win32 `UpdateLayeredWindow` + `ab_glyph` DIB rendering (zero GPU, ~0.5 MB RAM).
-use crate::tray_state::{TrayAction, TrayDeviceState, TrayHubPage, TrayMenuSnapshot};
+#![cfg_attr(not(target_os = "windows"), allow(dead_code))]
+use crate::tray_state::TrayMenuSnapshot;
+#[cfg(target_os = "windows")]
+use crate::tray_state::{TrayAction, TrayDeviceState, TrayHubPage};
 use mi_core::config::TrayCustomAction;
 
 const MENU_WIDTH_PT: f32 = 176.0;
@@ -17,7 +20,6 @@ const HEADER_ROW_H_PT: f32 = 28.0;
 const DIVIDER_H_PT: f32 = 5.0;
 const PAGE_ANIM_SECS: f32 = 0.24;
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TextAlign {
     Left,
