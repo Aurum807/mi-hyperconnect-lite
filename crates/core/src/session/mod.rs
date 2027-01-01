@@ -10,7 +10,7 @@ use std::{
     net::Ipv4Addr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize},
     },
     time::Duration,
 };
@@ -156,6 +156,7 @@ struct SessionInner {
     commands: mpsc::Sender<Command>,
     events: broadcast::Sender<SessionEvent>,
     peer_short: Mutex<String>,
+    peer_device_type: AtomicU32,
     peer_lan: Mutex<Option<PeerLanInfo>>,
     peer_lan_port: Mutex<Option<u16>>,
     peer_services: Mutex<BTreeMap<String, Vec<u8>>>,

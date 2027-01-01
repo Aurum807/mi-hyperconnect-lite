@@ -16,7 +16,7 @@ use std::{
     net::Ipv4Addr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -85,7 +85,7 @@ impl Session {
     }
 
     /// Accepts an inbound authenticated Lyra session over an already-accepted LAN KCP link
-    /// (used for experimental LAN PC-to-PC transfers).
+    /// (shared by phone/tablet inbound sessions and experimental LAN PC-to-PC transfers).
     pub fn accept_lan(
         account: &Account,
         local_ip: Ipv4Addr,
@@ -158,6 +158,7 @@ impl Session {
                 commands,
                 events,
                 peer_short: Mutex::new(String::new()),
+                peer_device_type: AtomicU32::new(endpoint.device_type),
                 peer_lan: Mutex::new(None),
                 peer_lan_port: Mutex::new(None),
                 peer_services: Mutex::new(BTreeMap::new()),
@@ -270,6 +271,16 @@ impl Session {
     }
     pub fn peer_short_id(&self) -> String {
         crate::common::lock_or_recover(&self.inner.peer_short, "session.peer_short").clone()
+    }
+    /// Device type reported by the peer during the authenticated Physical handshake.
+    /// Until that handshake completes this returns the endpoint hint used to open the link.
+    pub fn peer_device_type(&self) -> u32 {
+        self.inner.peer_device_type.load(Ordering::Acquire)
+    }
+    pub(crate) fn set_peer_device_type(&self, device_type: u32) {
+        self.inner
+            .peer_device_type
+            .store(device_type, Ordering::Release);
     }
     #[allow(dead_code)]
     fn peer_lan_info(&self) -> Option<crate::session::PeerLanInfo> {

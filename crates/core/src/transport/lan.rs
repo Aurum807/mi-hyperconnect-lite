@@ -69,7 +69,8 @@ pub struct IncomingLanLink {
     pub link: LanLink,
 }
 
-/// Shared UDP/KCP listener demuxing inbound LAN PC-to-PC peers onto per-peer [`LanLink`]s.
+/// Shared UDP/KCP listener demuxing inbound LAN peers (phones/tablets and
+/// opt-in PC-to-PC peers) onto per-peer [`LanLink`]s.
 /// Stops listening immediately when dropped.
 pub struct LanListener {
     local_port: u16,

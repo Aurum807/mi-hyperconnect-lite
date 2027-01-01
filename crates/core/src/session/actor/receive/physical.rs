@@ -126,6 +126,7 @@ impl PhysicalActor {
                 .transition(crate::session::SessionState::PhysicalSynced);
             let peer_dev = sync.device.unwrap_or_default();
             self.peer_type = peer_dev.device_type() as u32;
+            self.session.set_peer_device_type(self.peer_type);
             self.peer_short = String::from_utf8_lossy(peer_dev.short_id()).into_owned();
             if let Some(name) = peer_dev.name.as_deref()
                 && !name.is_empty()
@@ -155,6 +156,7 @@ impl PhysicalActor {
                 .transition(crate::session::SessionState::PhysicalSynced);
             let peer_dev = sync.device.unwrap_or_default();
             self.peer_type = peer_dev.device_type() as u32;
+            self.session.set_peer_device_type(self.peer_type);
             self.peer_short = String::from_utf8_lossy(peer_dev.short_id()).into_owned();
             self.phase("AccountPair same-account authentication");
             self.network_full = self.start_logical(

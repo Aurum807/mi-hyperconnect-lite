@@ -6120,7 +6120,7 @@ self.start_official_extract(
             c1,
             pad,
             "启用局域网 PC 互传",
-            "关闭时零端口监听、零 mDNS 广播，对手机互传零影响",
+            "仅控制电脑之间的互传；手机发现电脑与手机互传始终可用",
             &mut self.config.lan_pc_transfer_enabled,
             "sub_tg_lan_pc",
         );
@@ -6144,9 +6144,7 @@ self.start_official_extract(
             FontId::proportional(13.0),
             TEXT_PRIMARY,
         );
-        let listen_val = if !self.config.lan_pc_transfer_enabled {
-            ("未启用（零监听）".to_owned(), TEXT_MUTED)
-        } else if let Some(port) = self.lan_pc_listening_port {
+        let listen_val = if let Some(port) = self.lan_pc_listening_port {
             (format!("● 监听中 · UDP 端口 {port}"), GREEN_TEXT)
         } else if self.account.is_none() {
             ("等待登录小米账号后启动".to_owned(), AMBER)
@@ -6200,7 +6198,7 @@ self.start_official_extract(
         ui.add_space(8.0);
 
         // Card 3: Safety & mechanism notes
-        let (c3, _) = ui.allocate_exact_size(Vec2::new(width, 136.0), Sense::hover());
+        let (c3, _) = ui.allocate_exact_size(Vec2::new(width, 154.0), Sense::hover());
         ui.painter()
             .rect_filled(c3, CornerRadius::same(16), CARD_BG);
         ui.painter().rect_stroke(
@@ -6221,7 +6219,8 @@ self.start_official_extract(
             "2. 采用动态 UDP 端口与 Lyra 同账号双向证书认证，拒绝公网来源。",
             "3. 自动按设备 ID 决定连接发起方避免双连冲突，且跳过 Wi-Fi 直连",
             "   切网流程，避免双 Windows 电脑抢连 P2P 导致断网。",
-            "4. 关闭开关或退出程序会立即释放端口并发送 RFC 6762 Goodbye。",
+            "4. 关闭开关仅停止电脑间互传，手机发现电脑与手机互传不受影响。",
+            "5. 退出程序会释放端口并发送 RFC 6762 Goodbye。",
         ];
         for (i, line) in notes.into_iter().enumerate() {
             ui.painter().text(
