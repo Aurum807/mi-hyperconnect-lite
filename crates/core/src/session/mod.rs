@@ -54,6 +54,9 @@ pub(crate) enum SdkPlatform {
 
 #[derive(Clone, Debug)]
 pub struct ConnectOptions {
+    /// Dedicated, separately provisioned OTHER_PC identity. Never advertise
+    /// or attempt a direct link on a session made with this policy.
+    pub lan_only_receiver: bool,
     pub device_name: String,
     pub market_name: Option<String>,
     pub capabilities: CastCapabilities,
@@ -77,6 +80,7 @@ pub struct ConnectOptions {
 impl Default for ConnectOptions {
     fn default() -> Self {
         Self {
+            lan_only_receiver: false,
             device_name: crate::DEFAULT_DEVICE_NAME.into(),
             market_name: None,
             capabilities: CastCapabilities {
@@ -99,10 +103,42 @@ impl Default for ConnectOptions {
     }
 }
 
+impl ConnectOptions {
+    /// Advertise LAN transfers only, using a separately registered OTHER_PC profile.
+    pub fn lan_receiver(device_name: impl Into<String>) -> Self {
+        Self {
+            lan_only_receiver: true,
+            device_name: device_name.into(),
+            ..Self::default()
+        }
+    }
+
+    fn validate_link(&self, device_type: u32, kind: LinkKind) -> crate::Result<()> {
+        if self.lan_only_receiver {
+            anyhow::ensure!(
+                device_type == crate::Account::OTHER_PC_DEVICE_TYPE,
+                "LAN receiver requires a separately registered OTHER_PC account"
+            );
+            anyhow::ensure!(
+                kind == LinkKind::Lan
+                    && self.wifi_capabilities.is_none()
+                    && self.p2p_device_address.is_none()
+                    && !self.prefer_p2p_upgrade,
+                "LAN receiver cannot advertise or use Wi-Fi Direct"
+            );
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum SessionEvent {
     State(SessionState),
     Phase(String),
+    /// Medium requested by the sender. This does not imply that a transfer completed.
+    IncomingFileRequest {
+        medium: Option<u64>,
+    },
     /// A stage failed; consumers should surface the concrete reason.
     Failed {
         stage: String,

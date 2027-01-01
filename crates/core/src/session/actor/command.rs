@@ -104,6 +104,10 @@ impl PhysicalActor {
 
     pub(super) fn begin_link_upgrade(&mut self, query: Vec<u8>, timeout: Duration) -> Result<u32> {
         ensure!(
+            !self.session.inner.options.lan_only_receiver,
+            "LAN-only session"
+        );
+        ensure!(
             self.transport.is_active() && !self.secondary_ready,
             "link upgrade requires an authenticated active session without an attached secondary link"
         );
@@ -231,6 +235,10 @@ impl PhysicalActor {
         params: crate::session::UpgradePhysicalParams,
         reply: &mut Option<tokio::sync::oneshot::Sender<Result<()>>>,
     ) -> Result<()> {
+        ensure!(
+            !self.session.inner.options.lan_only_receiver,
+            "LAN-only session"
+        );
         let crate::session::UpgradePhysicalParams {
             io,
             medium,

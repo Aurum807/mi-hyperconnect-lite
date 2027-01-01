@@ -40,6 +40,7 @@ impl Session {
         mut cancelled: tokio::sync::watch::Receiver<bool>,
     ) -> Result<Self> {
         ensure!(!*cancelled.borrow(), "connection cancelled");
+        options.validate_link(account.device_type, crate::LinkKind::Lan)?;
         let link = tokio::select! {
             biased;
             _ = wait_cancelled(&mut cancelled) => anyhow::bail!("connection cancelled"),
@@ -131,6 +132,7 @@ impl Session {
         let log_id = format!("{:08x}", rand::random::<u32>());
         let lifecycle = crate::session::Lifecycle::new(events.clone(), log_id.clone());
         let kind = link.kind();
+        options.validate_link(account.device_type, kind)?;
         let link_id = link.id();
         tracing::info!(
             target: "session",
@@ -233,6 +235,7 @@ impl Session {
     }
     /// Dynamically toggles high-speed Wi-Fi Direct / P2P upgrade on this live session.
     pub fn set_prefer_p2p_upgrade(&self, enabled: bool) {
+        let enabled = enabled && !self.inner.options.lan_only_receiver;
         self.inner
             .prefer_p2p_upgrade
             .store(enabled, Ordering::Release);

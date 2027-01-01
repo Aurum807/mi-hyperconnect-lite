@@ -135,7 +135,7 @@ impl MiShare {
                 ),
                 "MiShare requires a LAN or Wi-Fi Direct link"
             );
-            this.send_express(paths, &context).await
+            this.send_express(paths, &context, TRANSFER_SERVICE).await
         })
     }
 
@@ -371,7 +371,7 @@ async fn prepare_outgoing(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::safe_name;
 
     #[test]
@@ -518,7 +518,10 @@ mod tests {
         Certificate::from_der(&cert_der).unwrap()
     }
 
-    fn make_same_account_pc_pair(root: &std::path::Path) -> (crate::Account, crate::Account) {
+    pub(crate) fn make_same_account_pc_pair(
+        root: &std::path::Path,
+        a_type: u32,
+    ) -> (crate::Account, crate::Account) {
         use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
         use p256::{ecdsa::SigningKey, elliptic_curve::Generate};
         use sha2::{Digest, Sha256};
@@ -527,23 +530,20 @@ mod tests {
         let ca_cn = format!("lyra-account-{uid}");
         let cert2 = build_signed_test_cert(&ca_cn, &ca_cn, ca_key.verifying_key(), &ca_key, 1);
 
-        let make_pc = |slug: &str, dev_id: &str, serial: u8| -> crate::Account {
+        let make_pc = |slug: &str, dev_id: &str, serial: u8, device_type: u32| -> crate::Account {
             let dir = root.join(slug);
             std::fs::create_dir_all(&dir).unwrap();
             let pkey = SigningKey::generate();
             let dev_hash = URL_SAFE_NO_PAD.encode(Sha256::digest(dev_id.as_bytes()));
             let acc_hash =
                 URL_SAFE_NO_PAD.encode(Sha256::digest(format!("{dev_hash}{uid}").as_bytes()));
-            let cn = format!(
-                "lyra.{acc_hash}.{dev_hash}.{}",
-                crate::Account::PC_DEVICE_TYPE
-            );
+            let cn = format!("lyra.{acc_hash}.{dev_hash}.{device_type}");
             let cert3 = build_signed_test_cert(&cn, &ca_cn, pkey.verifying_key(), &ca_key, serial);
             crate::Account {
                 directory: dir,
                 uid: uid.into(),
                 device_id: dev_id.into(),
-                device_type: crate::Account::PC_DEVICE_TYPE,
+                device_type,
                 region: crate::ServiceRegion::Cn,
                 pkey,
                 cert2: cert2.clone(),
@@ -551,16 +551,35 @@ mod tests {
             }
         };
         (
-            make_pc("pc-a", "pc-a-device-id-001", 2),
-            make_pc("pc-b", "pc-b-device-id-002", 3),
+            make_pc("pc-a", "pc-a-device-id-001", 2, a_type),
+            make_pc(
+                "pc-b",
+                "pc-b-device-id-002",
+                3,
+                crate::Account::PC_DEVICE_TYPE,
+            ),
         )
     }
 
     #[tokio::test]
     async fn pc_to_pc_loopback_transfers_file_end_to_end() {
+        transfer_loopback(false).await;
+    }
+
+    #[tokio::test]
+    async fn lan_only_receiver_sends_and_receives_on_same_session() {
+        transfer_loopback(true).await;
+    }
+
+    async fn transfer_loopback(lan_only: bool) {
         let tmp = std::env::temp_dir().join(format!("mhc-pc2pc-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&tmp).unwrap();
-        let (acc_a, acc_b) = make_same_account_pc_pair(&tmp);
+        let a_type = if lan_only {
+            crate::Account::OTHER_PC_DEVICE_TYPE
+        } else {
+            crate::Account::PC_DEVICE_TYPE
+        };
+        let (acc_a, acc_b) = make_same_account_pc_pair(&tmp, a_type);
 
         let mut listener =
             crate::transport::lan::LanListener::bind(std::net::Ipv4Addr::LOCALHOST, 0)
@@ -581,7 +600,7 @@ mod tests {
                 incoming.local_ip,
                 incoming.peer,
                 "PC-A".into(),
-                crate::Account::PC_DEVICE_TYPE,
+                a_type,
                 incoming.link,
                 opts,
             )
@@ -603,6 +622,7 @@ mod tests {
             instance: format!("mihc-{}", acc_b.short_id()),
         };
         let opts_a = crate::ConnectOptions {
+            lan_only_receiver: lan_only,
             device_name: "PC-A".into(),
             prefer_p2p_upgrade: false,
             timeout: std::time::Duration::from_secs(10),
@@ -612,6 +632,11 @@ mod tests {
             .await
             .expect("PC-A connect to PC-B");
         let (sess_b, _listener) = accept_task.await.expect("PC-B accept task");
+        if lan_only {
+            sess_a.set_prefer_p2p_upgrade(true);
+            assert!(!sess_a.prefer_p2p_upgrade());
+            assert_eq!(sess_a.link_kind(), Some(crate::LinkKind::Lan));
+        }
 
         // Prepare a test file on PC-A and receive directory on PC-B.
         let src_file = tmp.join("hello-pc2pc.bin");
@@ -653,15 +678,31 @@ mod tests {
         let recv_dir_a = tmp.join("received-a");
         std::fs::create_dir_all(&recv_dir_a).unwrap();
 
-        let recv_task_a = mishare_a.receive_files_with_policy(
-            recv_dir_a.clone(),
-            true,
-            super::ReceivePolicy::AutoAccept,
-        );
+        let policy = if lan_only {
+            super::ReceivePolicy::Confirm(std::sync::Arc::new(|files| {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let _ = tx.send(files.len() == 1 && files[0].name == "reply-from-pcb.bin");
+                rx
+            }))
+        } else {
+            super::ReceivePolicy::AutoAccept
+        };
+        let recv_task_a = mishare_a.receive_files_with_policy(recv_dir_a.clone(), true, policy);
         let recv_join_a = tokio::spawn(async move { recv_task_a.wait().await });
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
-        let send_task_b = mishare_b.send_files(vec![src_file_b]);
+        let mut incoming_events = sess_a.events();
+        let send_task_b = if lan_only {
+            // Phones may still target this service even though the OTHER_PC
+            // receiver does not publish it. Exercise that exact inbound route.
+            super::MiShare::spawn(move |context| async move {
+                mishare_b
+                    .send_express(vec![src_file_b], &context, super::PC_TRANSFER_SERVICE)
+                    .await
+            })
+        } else {
+            mishare_b.send_files(vec![src_file_b])
+        };
         let send_res_b =
             tokio::time::timeout(std::time::Duration::from_secs(20), send_task_b.wait())
                 .await
@@ -675,6 +716,17 @@ mod tests {
         let received_a = recv_res_a.expect("PC-A receive_files succeeded");
         assert_eq!(received_a.files.len(), 1);
         assert_eq!(std::fs::read(&received_a.files[0].path).unwrap(), payload_b);
+        if lan_only {
+            let mut accepted = false;
+            while let Ok(ev) = incoming_events.try_recv() {
+                if let crate::session::SessionEvent::IncomingFileRequest { medium } = ev {
+                    assert_ne!(medium, Some(crate::transport::link::MEDIUM_P2P));
+                    accepted = true;
+                }
+            }
+            assert!(accepted, "missing inbound pcmanager request");
+            assert_eq!(sess_a.link_kind(), Some(crate::LinkKind::Lan));
+        }
 
         let _ = sess_a.close().await;
         let _ = sess_b.close().await;
