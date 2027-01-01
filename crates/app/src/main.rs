@@ -213,11 +213,13 @@ fn main() -> Result<()> {
             let sess = mi_core::Session::connect(
                 &account,
                 &ep,
-                mi_core::ConnectOptions {
-                    device_name: config.device_name,
-                    prefer_p2p_upgrade: config.high_speed_transfer,
-                    ..Default::default()
-                },
+                daemon::build_lan_connect_options(
+                    account.profile(),
+                    config.device_name,
+                    mi_core::config::is_pc_device_type(ep.device_type),
+                    config.high_speed_transfer,
+                    None,
+                ),
             )
             .await?;
             let mishare = mi_core::mishare::MiShare::new(sess.clone(), cli_device_name);
@@ -615,6 +617,10 @@ fn run_daemon_host(config: AppConfig) {
             {
                 let mut tr = tracker_ev.lock().unwrap_or_else(|e| e.into_inner());
                 match ev {
+                    DaemonEvent::AccountUpdated(record) => {
+                        tr.set_profile(record.as_ref().map(|r| r.profile).unwrap_or_default());
+                        push_tray = true;
+                    }
                     DaemonEvent::DevicesUpdated(list) => {
                         tr.set_devices(list.clone());
                         push_tray = true;

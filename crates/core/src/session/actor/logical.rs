@@ -316,6 +316,21 @@ impl PhysicalActor {
             request.medium,
             upgrade_query.is_some()
         ));
+        if self.session.inner.options.lan_only_receiver
+            && matches!(
+                c.service.as_str(),
+                crate::protocol::service::MISHARE_TRANSFER
+                    | crate::protocol::service::PC_MISHARE_TRANSFER
+            )
+        {
+            let _ =
+                self.session
+                    .inner
+                    .events
+                    .send(crate::session::SessionEvent::IncomingFileRequest {
+                        medium: request.medium,
+                    });
+        }
         let current_link = self.link_kind_for(c.physical);
         let can_upgrade = current_link != crate::session::LinkKind::Direct
             && !self.secondary_ready
@@ -851,6 +866,12 @@ mod tests {
 
     #[test]
     fn inbound_p2p_decision_respects_lan_first_and_hotspot_gateway() {
+        for medium in [crate::session::MEDIUM_LAN, crate::session::MEDIUM_LAN1] {
+            assert_eq!(
+                decide_inbound_p2p(true, LinkKind::Lan, Some(medium), false, false),
+                InboundP2pDecision::None
+            );
+        }
         assert_eq!(
             decide_inbound_p2p(true, LinkKind::Lan, Some(MEDIUM_P2P), false, false,),
             InboundP2pDecision::SkipLanFirst

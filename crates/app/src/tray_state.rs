@@ -314,6 +314,7 @@ fn map_ext_quick_state(
 /// Stateful tracker consolidating discovery, connection, mirror, extension,
 /// and config events into consistent `TrayMenuSnapshot` values.
 pub struct TrayStateTracker {
+    profile: mi_core::DeviceProfile,
     show_tray_icon: bool,
     open_mode: TrayOpenMode,
     custom_slots: [TrayCustomAction; 2],
@@ -338,6 +339,7 @@ pub struct TrayStateTracker {
 impl TrayStateTracker {
     pub fn from_config(cfg: &AppConfig) -> Self {
         let mut tracker = Self {
+            profile: mi_core::DeviceProfile::Pc,
             show_tray_icon: cfg.show_tray_icon,
             open_mode: cfg.tray_open_mode,
             custom_slots: mi_core::config::sanitize_tray_custom_slots(cfg.tray_custom_slots),
@@ -358,6 +360,10 @@ impl TrayStateTracker {
         };
         tracker.refresh_modules();
         tracker
+    }
+
+    pub fn set_profile(&mut self, profile: mi_core::DeviceProfile) {
+        self.profile = profile;
     }
 
     pub fn apply_config(&mut self, cfg: &AppConfig) {
@@ -476,8 +482,17 @@ impl TrayStateTracker {
             mirror_device_key: self.mirror_device_key.clone(),
             mirror_device_name: self.mirror_device_name.clone(),
             mirror_devices,
-            custom_slots: self.custom_slots,
-            high_speed_transfer: self.high_speed_transfer,
+            custom_slots: self.custom_slots.map(|action| {
+                if self.profile == mi_core::DeviceProfile::OtherPc
+                    && action == TrayCustomAction::HighSpeedTransfer
+                {
+                    TrayCustomAction::None
+                } else {
+                    action
+                }
+            }),
+            high_speed_transfer: self.profile == mi_core::DeviceProfile::Pc
+                && self.high_speed_transfer,
             auto_start: self.auto_start,
             clipboard_sync_enabled: self.clipboard_sync_enabled,
             auto_accept_incoming: self.auto_accept_incoming,
@@ -750,6 +765,37 @@ mod tests {
         let s3 = tracker.build_snapshot();
         assert_eq!(s3.mirror_devices.len(), 1);
         assert_eq!(s3.mirror_devices[0].state, TrayDeviceState::Connected);
+    }
+
+    #[test]
+    fn lan_profile_masks_only_the_direct_transfer_shortcut() {
+        let cfg = AppConfig {
+            tray_custom_slots: [
+                TrayCustomAction::HighSpeedTransfer,
+                TrayCustomAction::ClipboardSync,
+            ],
+            high_speed_transfer: true,
+            ..Default::default()
+        };
+        let mut tracker = TrayStateTracker::from_config(&cfg);
+        for profile in [
+            mi_core::DeviceProfile::OtherPc,
+            mi_core::DeviceProfile::Pc,
+            mi_core::DeviceProfile::OtherPc,
+        ] {
+            tracker.set_profile(profile);
+            tracker.apply_config(&cfg);
+            let snap = tracker.build_snapshot();
+            assert_eq!(
+                snap.high_speed_transfer,
+                profile == mi_core::DeviceProfile::Pc
+            );
+            assert_eq!(
+                snap.custom_slots[0] == TrayCustomAction::HighSpeedTransfer,
+                profile == mi_core::DeviceProfile::Pc
+            );
+            assert_eq!(snap.custom_slots[1], TrayCustomAction::ClipboardSync);
+        }
     }
 
     #[test]

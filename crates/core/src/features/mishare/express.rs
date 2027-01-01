@@ -15,8 +15,8 @@ use tokio::{
 };
 
 use super::{
-    MiShare, Outgoing, TRANSFER_SERVICE, TaskContext, TransferEvent, TransferSummary,
-    TransferredFile, prepare_outgoing,
+    MiShare, Outgoing, TaskContext, TransferEvent, TransferSummary, TransferredFile,
+    prepare_outgoing,
 };
 use crate::{
     Result,
@@ -44,6 +44,7 @@ impl MiShare {
         &self,
         paths: Vec<PathBuf>,
         context: &TaskContext,
+        transfer_service: &'static str,
     ) -> Result<TransferSummary> {
         let start = Instant::now();
         context.emit(TransferEvent::WaitingForPhone);
@@ -75,7 +76,7 @@ impl MiShare {
                 biased;
                 _ = context.cancelled() => bail!("file transfer task cancelled"),
                 result = self.session.open_channel_with_data(
-                    TRANSFER_SERVICE,
+                    transfer_service,
                     crate::session::TRUST_MISHARE,
                     self.session.sdk_platform(),
                     &initial_link,

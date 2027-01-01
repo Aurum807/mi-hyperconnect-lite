@@ -80,13 +80,17 @@ pub(super) fn network_device(
             "miLyraShare",
             Vec::new(),
         ));
-        services.push(device_service("pcmanager", "miLyraShare", Vec::new()));
-        services.push(device_service(
-            "pcmanager",
-            "miLyraShareTransfer",
-            Vec::new(),
-        ));
-        services.push(device_service("pcmanager", "miShareBasic", Vec::new()));
+        // Keep the inbound pcmanager service handlers. Only its advertisements
+        // change: HyperOS can still use pcmanager:miLyraShareTransfer over LAN.
+        if !o.lan_only_receiver {
+            services.push(device_service("pcmanager", "miLyraShare", Vec::new()));
+            services.push(device_service(
+                "pcmanager",
+                "miLyraShareTransfer",
+                Vec::new(),
+            ));
+            services.push(device_service("pcmanager", "miShareBasic", Vec::new()));
+        }
     }
     if o.publish_notifications {
         services.push(device_service(
@@ -135,4 +139,81 @@ pub(super) fn network_device(
         lan_ip: (!local_ip.is_unspecified()).then(|| local_ip.to_string().into_bytes()),
         wifi_ssid: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Account, LinkKind};
+
+    #[test]
+    fn lan_receiver_checks_identity_and_disallows_direct_options() {
+        let mut opts = ConnectOptions::lan_receiver("Receiver");
+        let other = Account::OTHER_PC_DEVICE_TYPE;
+        assert!(opts.validate_link(other, LinkKind::Lan).is_ok());
+        assert!(
+            opts.validate_link(Account::PC_DEVICE_TYPE, LinkKind::Lan)
+                .is_err()
+        );
+        assert!(opts.validate_link(other, LinkKind::Direct).is_err());
+        opts.prefer_p2p_upgrade = true;
+        assert!(opts.validate_link(other, LinkKind::Lan).is_err());
+        opts.prefer_p2p_upgrade = false;
+        opts.wifi_capabilities = Some(WifiCapabilities::gc_capable());
+        assert!(opts.validate_link(other, LinkKind::Lan).is_err());
+        opts.wifi_capabilities = None;
+        opts.p2p_device_address = Some("test".into());
+        assert!(opts.validate_link(other, LinkKind::Lan).is_err());
+    }
+
+    #[test]
+    fn lan_receiver_advertisement_and_stock_pc_are_distinct() {
+        let temp = std::env::temp_dir().join(format!("lan-advert-{}", uuid::Uuid::new_v4()));
+        let (other, normal) =
+            crate::mishare::tests::make_same_account_pc_pair(&temp, Account::OTHER_PC_DEVICE_TYPE);
+        let opts = ConnectOptions::lan_receiver("Receiver");
+        let sync = physical_device(
+            &other,
+            &opts.device_name,
+            other.device_type,
+            MEDIUM_LAN,
+            opts.wifi_capabilities.as_ref(),
+        );
+        assert_eq!(sync.device_type, Some(21));
+        assert_eq!(sync.supported_medium, Some(MEDIUM_LAN));
+        assert!(sync.wifi_proto.is_none());
+        let ip = std::net::Ipv4Addr::LOCALHOST;
+        let net = network_device(&other, &opts, ip).unwrap();
+        assert_eq!(net.device_type, Some(21));
+        assert_eq!(net.supported_medium, Some(MEDIUM_LAN | MEDIUM_LAN1));
+        assert!(net.services.iter().any(|s| s.app.as_deref()
+            == Some("com.miui.mishare.connectivity")
+            && s.name.as_deref() == Some("miLyraShare")
+            && s.status == Some(1)));
+        let pc_share = |d: &NetworkDevice| {
+            d.services
+                .iter()
+                .filter(|s| {
+                    s.app.as_deref() == Some("pcmanager")
+                        && s.name.as_deref().is_some_and(|n| n.contains("Share"))
+                })
+                .count()
+        };
+        assert_eq!(pc_share(&net), 0);
+        assert!(
+            net.services
+                .iter()
+                .any(|s| s.app.as_deref() == Some("pcmanager")
+                    && s.name.as_deref() == Some("universalClipboard"))
+        );
+        let stock = ConnectOptions {
+            wifi_capabilities: Some(WifiCapabilities::gc_capable()),
+            ..Default::default()
+        };
+        let net = network_device(&normal, &stock, ip).unwrap();
+        assert_eq!(net.device_type, Some(4));
+        assert_eq!(pc_share(&net), 3);
+        assert_eq!(net.supported_medium.unwrap() & MEDIUM_P2P, MEDIUM_P2P);
+        std::fs::remove_dir_all(temp).unwrap();
+    }
 }
