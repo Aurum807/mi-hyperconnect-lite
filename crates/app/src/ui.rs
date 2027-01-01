@@ -12,7 +12,7 @@ use egui::{
     Vec2, ViewportCommand,
 };
 use mi_core::{
-    AccountRecord, AppConfig, UpdateSource,
+    AccountRecord, AppConfig, DeviceProfile, UpdateSource,
     config::TrayOpenMode,
     discovery::DeviceEndpoint,
     paths,
@@ -51,7 +51,7 @@ const DIVIDER: Color32 = Color32::from_rgb(226, 232, 240);
 const WINDOW_RADIUS: u8 = 16;
 
 pub const WIN_W: f32 = 448.0;
-pub const WIN_H_LOGIN: f32 = 536.0;
+pub const WIN_H_LOGIN: f32 = 612.0;
 pub const WIN_H_SETTINGS: f32 = 888.0;
 pub const WIN_H_LAUNCH: f32 = 564.0;
 pub const WIN_H_SEND: f32 = 496.0;
@@ -278,6 +278,8 @@ pub struct MiApp {
     avatar_loaded_path: Option<PathBuf>,
     qr_tex: Option<TextureHandle>,
     show_qr_panel: bool,
+    // Selection for the next QR only. The active session follows account.profile.
+    login_profile: DeviceProfile,
     qr_status: String,
     session_status: String,
     lan_pc_listening_port: Option<u16>,
@@ -443,7 +445,7 @@ impl MiApp {
         } else {
             (
                 None,
-                "点击下方按钮生成二维码，使用小米手机/平板扫码登录".into(),
+                "使用小米手机或平板扫码，并在设备上确认".into(),
                 "等待启动".into(),
                 Vec::new(),
             )
@@ -589,6 +591,7 @@ impl MiApp {
             avatar_loaded_path: None,
             qr_tex: None,
             show_qr_panel: false,
+            login_profile: DeviceProfile::Pc,
             qr_status,
             session_status: ipc_fallback_err.clone().unwrap_or(session_status),
             lan_pc_listening_port: None,
@@ -743,6 +746,9 @@ impl MiApp {
     }
 
     fn navigate(&mut self, ctx: &egui::Context, next: Screen, hub_mode: bool) {
+        if self.screen == Screen::Login && next != Screen::Login {
+            self.cancel_pending_qr();
+        }
         self.screen = next;
         self.settings_sub_page = SettingsSubPage::Main;
         self.settings_page_anim = None;
@@ -977,22 +983,36 @@ impl MiApp {
             match ev {
                 DaemonEvent::AccountUpdated(rec) => {
                     pending_avatar = rec.as_ref().and_then(|r| r.avatar_path.clone());
-                    let account_changed = self.account.as_ref().map(|a| a.id.as_str())
-                        != rec.as_ref().map(|a| a.id.as_str());
+                    let account_changed = self.account.as_ref().map(|a| (&a.id, a.profile))
+                        != rec.as_ref().map(|a| (&a.id, a.profile));
                     if account_changed {
                         handle_account_updated_send_state(
                             &mut self.send_awaiting_result,
                             &mut self.send_awaiting_since,
                         );
                     }
-                    if rec.is_some() {
+                    let profile = rec.as_ref().map(|a| a.profile).unwrap_or_default();
+                    self.tray_tracker.set_profile(profile);
+                    if let Some(tray) = &mut self.tray {
+                        tray.update_snapshot(self.tray_tracker.build_snapshot());
+                    }
+                    // A background avatar refresh for the current profile must not
+                    // discard the QR for a different, pending profile.
+                    if account_changed || (rec.is_some() && profile == self.login_profile) {
+                        self.login_profile = profile;
                         self.show_qr_panel = false;
                         // Release QR texture immediately after login (fixes AUDIT 1.3).
                         self.qr_tex = None;
                     }
                     self.account = rec;
                 }
-                DaemonEvent::QrReady { png_bytes } => {
+                DaemonEvent::QrReady { profile, png_bytes } => {
+                    if profile != self.login_profile
+                        || !self.show_qr_panel
+                        || self.screen != Screen::Login
+                    {
+                        continue;
+                    }
                     if let Ok(img) = mi_core::common::decode_image_limited(&png_bytes) {
                         let rgba = img.to_rgba8();
                         let size = [rgba.width() as usize, rgba.height() as usize];
@@ -1001,7 +1021,11 @@ impl MiApp {
                             Some(ctx.load_texture("xiaomi-qr", color, TextureOptions::LINEAR));
                     }
                 }
-                DaemonEvent::QrStatus(s) => self.qr_status = s,
+                DaemonEvent::QrStatus(s) => {
+                    if self.show_qr_panel {
+                        self.qr_status = s;
+                    }
+                }
                 DaemonEvent::DevicesUpdated(list) => {
                     self.devices = list.clone();
                     self.tray_tracker.set_devices(list);
@@ -1238,6 +1262,9 @@ impl MiApp {
     }
 
     fn close_or_hide(&mut self, ctx: &egui::Context) {
+        if self.screen == Screen::Login {
+            self.cancel_pending_qr();
+        }
         self.persist_window_pos_sync(ctx);
         let is_remote = self.daemon.as_ref().is_some_and(|d| d.is_remote_ipc);
         if is_remote || self.ipc_blocked {
@@ -1435,9 +1462,66 @@ impl MiApp {
         }
     }
 
+    fn cancel_pending_qr(&mut self) {
+        if self.show_qr_panel
+            && let Some(daemon) = &self.daemon
+        {
+            let _ = daemon.send_reliable(
+                DaemonCommand::CancelQrLogin,
+                std::time::Duration::from_millis(150),
+            );
+        }
+        self.qr_tex = None;
+        self.show_qr_panel = false;
+        self.login_profile = self.account.as_ref().map(|a| a.profile).unwrap_or_default();
+    }
+
+    fn select_login_profile(&mut self, profile: DeviceProfile) {
+        self.cancel_pending_qr();
+        self.login_profile = profile;
+        self.qr_status = "生成二维码后，使用小米手机或平板扫码确认".into();
+    }
+
+    fn request_login_qr(&mut self) {
+        let Some(daemon) = &self.daemon else { return };
+        let cmd = match self.login_profile {
+            DeviceProfile::Pc => DaemonCommand::StartQrLogin,
+            DeviceProfile::OtherPc => DaemonCommand::StartLanQrLogin,
+        };
+        if daemon.send_reliable(cmd, std::time::Duration::from_millis(150)) {
+            self.show_qr_panel = true;
+            self.qr_tex = None;
+        } else {
+            self.qr_status = "后台暂时无响应，请稍后重试".into();
+        }
+    }
+
     fn render_login(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, width: f32) {
         self.render_step_bar(ui, ctx, width);
-        ui.add_space(16.0);
+        ui.add_space(12.0);
+        if let Some(profile) = receiver_mode_selector(ui, width, self.login_profile) {
+            self.select_login_profile(profile);
+        }
+        let switching = self
+            .account
+            .as_ref()
+            .is_some_and(|r| r.profile != self.login_profile);
+        let hint = if switching {
+            "重新扫码后才会切换设备身份，请先完成正在进行的传输。"
+        } else if self.login_profile == DeviceProfile::OtherPc {
+            "手机和平板通过当前局域网传文件，电脑不切换 Wi-Fi。"
+        } else {
+            "优先使用局域网，可在文件传输设置中开启 Wi-Fi 直连。"
+        };
+        let (hint_row, _) = ui.allocate_exact_size(Vec2::new(width, 23.0), Sense::hover());
+        ui.painter().text(
+            hint_row.center(),
+            Align2::CENTER_CENTER,
+            hint,
+            FontId::proportional(12.0),
+            TEXT_MUTED,
+        );
+        ui.add_space(8.0);
 
         // Main centered soft card matching step-1-login.png (smoother rounded corners)
         let card_h = 264.0_f32;
@@ -1460,6 +1544,7 @@ impl MiApp {
 
         if let Some(acc) = self.account.clone()
             && !self.show_qr_panel
+            && !switching
         {
             child_ui.add_space(10.0);
             let av_size = 76.0_f32;
@@ -1579,25 +1664,30 @@ impl MiApp {
                 Vec2::new(180.0, 32.0),
             )
             .clicked()
-                && let Some(d) = &self.daemon
             {
-                self.qr_tex = None;
-                let _ = d.tx.try_send(DaemonCommand::StartQrLogin);
+                self.request_login_qr();
             }
         }
 
-        // Centered quiet links: 切换账号 · 退出登录 · 刷新
         ui.add_space(16.0);
-        if let Some(clicked) = centered_link_bar(ui, width, &["切换账号", "退出登录", "刷新"])
+        if self.account.is_none() {
+            let (row, _) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::hover());
+            ui.painter().text(
+                row.center(),
+                Align2::CENTER_CENTER,
+                "请使用与手机、平板相同的小米账号",
+                FontId::proportional(12.0),
+                TEXT_MUTED,
+            );
+        } else if switching || self.show_qr_panel {
+            if centered_link_bar(ui, width, &["取消切换"]).is_some() {
+                self.cancel_pending_qr();
+            }
+        } else if let Some(clicked) =
+            centered_link_bar(ui, width, &["切换账号", "退出登录", "刷新"])
         {
             match clicked {
-                0 => {
-                    self.qr_tex = None;
-                    self.show_qr_panel = true;
-                    if let Some(d) = &self.daemon {
-                        let _ = d.tx.try_send(DaemonCommand::StartQrLogin);
-                    }
-                }
+                0 => self.request_login_qr(),
                 1 => {
                     self.avatar_tex = None;
                     self.avatar_loaded_path = None;
@@ -1617,8 +1707,14 @@ impl MiApp {
 
         // Primary full-width CTA button
         ui.add_space(18.0);
-        if primary_button(ui, "下一步：偏好设置 →", width, 46.0).clicked() {
-            self.navigate(ctx, Screen::Settings, false);
+        let completed = self.config.setup_completed;
+        let next = if completed {
+            "返回功能与设置"
+        } else {
+            "下一步：偏好设置 →"
+        };
+        if primary_button(ui, next, width, 46.0).clicked() {
+            self.navigate(ctx, Screen::Settings, completed);
         }
 
         ui.add_space(12.0);
@@ -2216,6 +2312,11 @@ impl MiApp {
         let interactive_max_y = scroll_origin.y + avail_h - cta_corner_overlap_h - 18.0;
         let mut dirty = false;
         let mut nav_target: Option<SettingsSubPage> = None;
+        let mut open_login = false;
+        let lan_only = self
+            .account
+            .as_ref()
+            .is_some_and(|a| a.profile == DeviceProfile::OtherPc);
         let mut refresh_mods_on_nav = false;
         let mut start_camera_repair = false;
         let notify_ready = is_module_installed_ready(&self.cached_module_state("mi-notify"));
@@ -2310,6 +2411,7 @@ impl MiApp {
                 );
 
                 // Group 2: 文件传输
+                let show_direct_options = !lan_only && self.config.high_speed_transfer;
                 let (ft_open, ft_t) = settings_group_animated(
                     ui,
                     width,
@@ -2318,10 +2420,12 @@ impl MiApp {
                     allow_interact,
                     interactive_min_y,
                     interactive_max_y,
-                    if cfg!(windows) && self.config.high_speed_transfer {
-                        10
-                    } else {
+                    if lan_only {
                         8
+                    } else if cfg!(windows) && show_direct_options {
+                        11
+                    } else {
+                        9
                     },
                 );
                 let unit_raw_t = ui.ctx().animate_bool_with_time(
@@ -2344,22 +2448,17 @@ impl MiApp {
                 #[cfg(windows)]
                 let hs_raw_t = ui.ctx().animate_bool_with_time(
                     egui::Id::new("high_speed_options_reveal"),
-                    self.config.high_speed_transfer,
-                    if self.config.high_speed_transfer {
-                        0.36
-                    } else {
-                        0.28
-                    },
+                    show_direct_options,
+                    if show_direct_options { 0.36 } else { 0.28 },
                 );
                 #[cfg(windows)]
-                let hs_t0 =
-                    staggered_subrow_progress(hs_raw_t, 0, 2, self.config.high_speed_transfer);
+                let hs_t0 = staggered_subrow_progress(hs_raw_t, 0, 2, show_direct_options);
                 #[cfg(windows)]
-                let hs_t1 =
-                    staggered_subrow_progress(hs_raw_t, 1, 2, self.config.high_speed_transfer);
+                let hs_t1 = staggered_subrow_progress(hs_raw_t, 1, 2, show_direct_options);
                 let ft_rows = [
                     (42.0, 42.0, 1.0),
-                    (52.0, 52.0, 1.0),
+                    (42.0, 42.0, 1.0),
+                    (if lan_only { 0.0 } else { 52.0 }, 52.0, 1.0),
                     #[cfg(windows)]
                     (42.0 * hs_t0, 42.0, hs_t0),
                     #[cfg(windows)]
@@ -2383,13 +2482,12 @@ impl MiApp {
                     interactive_min_y,
                     interactive_max_y,
                     |i, rui, r, interactive| match (cfg!(windows), i) {
-                        (true, 2) | (true, 3) => {
+                        (true, 3) | (true, 4) => {
                             #[cfg(windows)]
                             {
-                                if i == 2 {
-                                    let enabled = interactive
-                                        && self.config.high_speed_transfer
-                                        && hs_t0 >= 0.85;
+                                if i == 3 {
+                                    let enabled =
+                                        interactive && show_direct_options && hs_t0 >= 0.85;
                                     dirty |= paint_child_toggle_row(
                                         rui,
                                         r,
@@ -2401,9 +2499,8 @@ impl MiApp {
                                         enabled,
                                     );
                                 } else {
-                                    let enabled = interactive
-                                        && self.config.high_speed_transfer
-                                        && hs_t1 >= 0.85;
+                                    let enabled =
+                                        interactive && show_direct_options && hs_t1 >= 0.85;
                                     let hint = if self.config.native_wfd {
                                         "并发失败时切到手机热点，可能断网，传完尝试恢复"
                                     } else {
@@ -2434,7 +2531,24 @@ impl MiApp {
                                 interactive,
                             );
                         }
-                        (false, 1) | (true, 1) => {
+                        (_, 1) => {
+                            open_login |= paint_nav_row_opt(
+                                rui,
+                                r,
+                                pad,
+                                "手机与平板传输模式",
+                                "切换模式需重新扫码登录",
+                                if lan_only {
+                                    "纯局域网"
+                                } else {
+                                    "标准模式"
+                                },
+                                lan_only,
+                                "nav_transfer_profile",
+                                interactive,
+                            );
+                        }
+                        (_, 2) => {
                             dirty |= paint_toggle_row_opt(
                                 rui,
                                 r,
@@ -2450,7 +2564,7 @@ impl MiApp {
                                 interactive,
                             );
                         }
-                        (false, 2) | (true, 4) => {
+                        (false, 3) | (true, 5) => {
                             if paint_nav_row_opt(
                                 rui,
                                 r,
@@ -2465,7 +2579,7 @@ impl MiApp {
                                 nav_target = Some(SettingsSubPage::LanPcTransfer);
                             }
                         }
-                        (false, 3) | (true, 5) => {
+                        (false, 4) | (true, 6) => {
                             dirty |= paint_toggle_row_opt(
                                 rui,
                                 r,
@@ -2477,7 +2591,7 @@ impl MiApp {
                                 interactive,
                             );
                         }
-                        (false, 4) | (true, 6) => {
+                        (false, 5) | (true, 7) => {
                             dirty |= paint_toggle_row_opt(
                                 rui,
                                 r,
@@ -2489,7 +2603,7 @@ impl MiApp {
                                 interactive,
                             );
                         }
-                        (false, 5) | (true, 7) => {
+                        (false, 6) | (true, 8) => {
                             dirty |= paint_speed_unit_row(
                                 rui,
                                 r,
@@ -2498,7 +2612,7 @@ impl MiApp {
                                 interactive && unit_raw_t >= 0.85,
                             );
                         }
-                        (false, 6) | (true, 8) => {
+                        (false, 7) | (true, 9) => {
                             dirty |= paint_toggle_row_opt(
                                 rui,
                                 r,
@@ -3159,6 +3273,9 @@ impl MiApp {
         }
         if start_camera_repair && allow_interact {
             self.start_module_install(ctx, "mi-camera", None);
+        }
+        if allow_interact && open_login {
+            self.navigate(ctx, Screen::Login, false);
         }
         if allow_interact && let Some(target) = nav_target {
             if refresh_mods_on_nav {
@@ -9394,6 +9511,9 @@ impl eframe::App for MiApp {
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if self.screen == Screen::Login {
+            self.cancel_pending_qr();
+        }
         self.progressive_blur.destroy(gl);
         if !self.preview_mode
             && self.pos_dirty_at.take().is_some()
@@ -10648,6 +10768,53 @@ fn paint_child_toggle_row(
     changed
 }
 
+fn receiver_mode_selector(
+    ui: &mut egui::Ui,
+    width: f32,
+    current: DeviceProfile,
+) -> Option<DeviceProfile> {
+    let (track, _) = ui.allocate_exact_size(Vec2::new(width, 38.0), Sense::hover());
+    ui.painter()
+        .rect_filled(track, CornerRadius::same(10), STEP_TRACK_BG);
+    let mut selected = None;
+    let w = (width - 10.0) * 0.5;
+    for (i, profile) in [DeviceProfile::Pc, DeviceProfile::OtherPc]
+        .into_iter()
+        .enumerate()
+    {
+        let cell = Rect::from_min_size(
+            track.left_top() + Vec2::new(4.0 + (w + 2.0) * i as f32, 4.0),
+            Vec2::new(w, 30.0),
+        );
+        let resp = ui
+            .interact(cell, ui.id().with(("receiver_mode", i)), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let active = current == profile;
+        if active || resp.hovered() {
+            ui.painter().rect_filled(
+                cell,
+                CornerRadius::same(8),
+                if active { BLUE } else { CARD_BG },
+            );
+        }
+        ui.painter().text(
+            cell.center(),
+            Align2::CENTER_CENTER,
+            if profile == DeviceProfile::OtherPc {
+                "纯局域网接收"
+            } else {
+                "标准模式"
+            },
+            FontId::proportional(13.5),
+            if active { Color32::WHITE } else { TEXT_PRIMARY },
+        );
+        if resp.clicked() && !active {
+            selected = Some(profile);
+        }
+    }
+    selected
+}
+
 fn primary_button(ui: &mut egui::Ui, label: &str, width: f32, height: f32) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -11614,6 +11781,90 @@ fn resolve_device_name_ime_state(was_composing: bool, events: &[egui::Event]) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_selection_is_pending_until_a_matching_login() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = MiApp::new(
+            &cc,
+            AppConfig::default(),
+            Screen::Login,
+            None,
+            Some(1),
+            vec![],
+            SendUiMode::InApp,
+        );
+        app.rounded_applied = true;
+        app.native_titlebar = false;
+        let (tx, mut commands) = tokio::sync::mpsc::channel(32);
+        let (events, rx) = std::sync::mpsc::channel();
+        app.daemon = Some(crate::daemon::DaemonHandle {
+            tx,
+            rx,
+            is_remote_ipc: true,
+            shutdown_flushed: None,
+            ipc_out_tx: None,
+        });
+        let mut record = app.account.clone().unwrap();
+        // Use a synthetic one-pixel PNG, never an account or a live QR.
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(1, 1)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        let qr = |profile| DaemonEvent::QrReady {
+            profile,
+            png_bytes: bytes.get_ref().clone(),
+        };
+        assert_eq!(record.profile, DeviceProfile::Pc);
+        app.select_login_profile(DeviceProfile::OtherPc);
+        app.request_login_qr();
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(DaemonCommand::StartLanQrLogin)
+        ));
+        events
+            .send(DaemonEvent::AccountUpdated(Some(record.clone())))
+            .unwrap();
+        app.drain_events(&ctx);
+        assert!(app.show_qr_panel);
+        assert_eq!(app.account.as_ref().unwrap().profile, DeviceProfile::Pc);
+        events.send(qr(DeviceProfile::Pc)).unwrap();
+        app.drain_events(&ctx);
+        assert!(app.qr_tex.is_none());
+        events.send(qr(DeviceProfile::OtherPc)).unwrap();
+        app.drain_events(&ctx);
+        assert!(app.qr_tex.is_some());
+        app.cancel_pending_qr();
+        events.send(qr(DeviceProfile::OtherPc)).unwrap();
+        app.drain_events(&ctx);
+        assert!(app.qr_tex.is_none());
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(DaemonCommand::CancelQrLogin)
+        ));
+        assert_eq!(app.login_profile, DeviceProfile::Pc);
+        assert!(!app.show_qr_panel);
+
+        for profile in [DeviceProfile::OtherPc, DeviceProfile::Pc] {
+            app.select_login_profile(profile);
+            app.request_login_qr();
+            let command = commands.try_recv().unwrap();
+            assert!(matches!(
+                (profile, command),
+                (DeviceProfile::OtherPc, DaemonCommand::StartLanQrLogin)
+                    | (DeviceProfile::Pc, DaemonCommand::StartQrLogin)
+            ));
+            record.profile = profile;
+            events
+                .send(DaemonEvent::AccountUpdated(Some(record.clone())))
+                .unwrap();
+            app.drain_events(&ctx);
+            assert_eq!(app.account.as_ref().unwrap().profile, profile);
+            assert_eq!(app.login_profile, profile);
+            assert!(!app.show_qr_panel);
+        }
+    }
 
     #[test]
     fn active_mirror_row_reserves_button_and_wraps() {

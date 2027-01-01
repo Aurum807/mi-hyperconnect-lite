@@ -36,6 +36,7 @@ type PeerKey = (Ipv4Addr, u16);
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum DaemonCommand {
     StartQrLogin,
+    StartLanQrLogin,
     CancelQrLogin,
     Logout,
     RefreshDevices,
@@ -199,6 +200,8 @@ impl TransferSpeedTracker {
 pub enum DaemonEvent {
     AccountUpdated(Option<AccountRecord>),
     QrReady {
+        #[serde(default)]
+        profile: DeviceProfile,
         png_bytes: Vec<u8>,
     },
     QrStatus(String),
@@ -942,10 +945,10 @@ const MIEXPRESS_TCP_CONNECT_TIMEOUT: &str =
 
 fn append_high_speed_transfer_hint(
     err: &str,
-    high_speed_transfer: bool,
+    suppress_speed_hint: bool,
     peer_is_default_gateway: bool,
 ) -> String {
-    if high_speed_transfer
+    if suppress_speed_hint
         || peer_is_default_gateway
         || !err.contains(SDK_MEDIA_ASSOCIATION_TIMEOUT)
         || err.contains("高速传输")
@@ -959,7 +962,7 @@ fn append_high_speed_transfer_hint(
 /// triage guidance while preserving the existing high-speed-transfer hint.
 fn append_inbound_timeout_hint(
     err: &str,
-    high_speed_transfer: bool,
+    suppress_speed_hint: bool,
     peer_is_default_gateway: bool,
 ) -> String {
     if err.contains(MIEXPRESS_TCP_CONNECT_TIMEOUT) && !err.contains("入站 TCP") {
@@ -969,7 +972,7 @@ fn append_inbound_timeout_hint(
     }
     if err.contains(SDK_MEDIA_ASSOCIATION_TIMEOUT) {
         let base =
-            append_high_speed_transfer_hint(err, high_speed_transfer, peer_is_default_gateway);
+            append_high_speed_transfer_hint(err, suppress_speed_hint, peer_is_default_gateway);
         if !base.contains("入站 UDP") {
             let detail = if err.contains("unexpected source IP") {
                 "入站 UDP 来源与会话不符，请检查多网卡、热点切换和代理路由"
@@ -1010,22 +1013,24 @@ fn auth_backoff_keeps_network_retry_fast() {
 
 /// Annotate an SDK association or MiExpress TCP timeout with actionable
 /// inbound troubleshooting hints (#15/#18/#20). The gateway lookup only runs
-/// for `SDK media association timed out` when high-speed transfer is off.
+/// when a standard PC could actually enable high-speed transfer.
 fn error_with_high_speed_transfer_hint(
     err: &str,
+    profile: DeviceProfile,
     high_speed_transfer: bool,
     local_ip: Ipv4Addr,
     peer_ip: Ipv4Addr,
 ) -> String {
+    let suppress_speed_hint = profile == DeviceProfile::OtherPc || high_speed_transfer;
     if err.contains(MIEXPRESS_TCP_CONNECT_TIMEOUT) {
-        return append_inbound_timeout_hint(err, high_speed_transfer, false);
+        return append_inbound_timeout_hint(err, suppress_speed_hint, false);
     }
     if !err.contains(SDK_MEDIA_ASSOCIATION_TIMEOUT) {
         return err.to_owned();
     }
     let peer_is_gateway =
-        !high_speed_transfer && discovery::is_peer_default_gateway(local_ip, peer_ip);
-    append_inbound_timeout_hint(err, high_speed_transfer, peer_is_gateway)
+        !suppress_speed_hint && discovery::is_peer_default_gateway(local_ip, peer_ip);
+    append_inbound_timeout_hint(err, suppress_speed_hint, peer_is_gateway)
 }
 
 /// How one enabled period of a per-peer clipboard task ended.
@@ -1284,19 +1289,57 @@ fn merge_devices_for_ui(lan_map: &BTreeMap<String, DeviceEndpoint>) -> Vec<Devic
     dedup.into_values().collect()
 }
 
-/// Builds `ConnectOptions` for a LAN peer.
+fn active_profile(active: &Option<(AccountRecord, Account)>) -> DeviceProfile {
+    active
+        .as_ref()
+        .map(|(rec, _)| rec.profile)
+        .unwrap_or_default()
+}
+
+fn apply_wlan_policy(profile: DeviceProfile, cfg: &AppConfig) {
+    let enabled = profile == DeviceProfile::Pc && cfg.high_speed_transfer;
+    mi_core::transport::p2p_win::set_native_wfd(enabled && cfg.native_wfd);
+    mi_core::transport::p2p_win::set_softap_switch(enabled && cfg.allow_softap_switch);
+}
+
+// The default cloud metadata advertises additional media, including P2P.
+// The LAN receiver publishes its configured name in local discovery only.
+fn sync_standard_device_name(account: &Account, name: String) {
+    if account.profile() != DeviceProfile::Pc {
+        return;
+    }
+    let account = account.clone();
+    tokio::spawn(async move {
+        match tokio::time::timeout(
+            Duration::from_secs(10),
+            account.sync_cloud_device_name(&name),
+        )
+        .await
+        {
+            Ok(Ok(_)) => tracing::info!("cloud device name synced"),
+            Ok(Err(err)) => tracing::debug!("cloud name sync failed: {err:#}"),
+            Err(_) => tracing::debug!("cloud name sync timed out"),
+        }
+    });
+}
+
+/// Builds connection options from the authenticated profile and peer type.
 ///
-/// For non-PC peers (phones/tablets) with a usable local WLAN adapter, always
+/// In standard PC mode, for phones/tablets with a usable local WLAN adapter, always
 /// advertise `WifiCapabilities::gc_capable()` and `p2p_device_address` in
 /// `PhysicalSync` so HyperOS devices do not immediately abort `miLyraShareTransfer`
 /// with `Close(36018)` (BUG-1), while gating actual P2P upgrades strictly on
 /// `prefer_p2p_upgrade = high_speed_transfer`.
-fn build_lan_connect_options(
+pub(crate) fn build_lan_connect_options(
+    profile: DeviceProfile,
     device_name: String,
     is_pc_peer: bool,
     high_speed_transfer: bool,
     wlan: Option<&mi_core::transport::p2p_win::WlanAdapterInfo>,
 ) -> ConnectOptions {
+    if profile == DeviceProfile::OtherPc && !is_pc_peer {
+        return ConnectOptions::lan_receiver(device_name);
+    }
     let advertise_gc = !is_pc_peer && wlan.is_some();
     let allow_p2p = !is_pc_peer && high_speed_transfer;
     ConnectOptions {
@@ -1323,10 +1366,16 @@ async fn connect_with_p2p(
     device_name: String,
     high_speed_transfer: bool,
 ) -> (DeviceEndpoint, Result<Session, String>) {
-    let wlan = tokio::task::spawn_blocking(mi_core::transport::p2p_win::detect_windows_wlan)
-        .await
-        .ok()
-        .flatten();
+    let profile = acc.profile();
+    let is_pc_peer = mi_core::config::is_pc_device_type(ep.device_type);
+    let wlan = if profile == DeviceProfile::OtherPc && !is_pc_peer {
+        None
+    } else {
+        tokio::task::spawn_blocking(mi_core::transport::p2p_win::detect_windows_wlan)
+            .await
+            .ok()
+            .flatten()
+    };
     if let Some(ref w) = wlan
         && let Some(wired_ip) = mi_core::discovery::prefer_other_interface_in_subnet(
             ep.ip,
@@ -1342,17 +1391,23 @@ async fn connect_with_p2p(
         );
         ep.local_ip = wired_ip;
     }
-    let is_pc_peer = mi_core::config::is_pc_device_type(ep.device_type);
-    let allow_p2p = !is_pc_peer && high_speed_transfer;
-    let opts =
-        build_lan_connect_options(device_name, is_pc_peer, high_speed_transfer, wlan.as_ref());
-    tracing::info!(
-        target: "session",
-        "[session] connect_with_p2p peer={} is_pc={} high_speed={} advertise_gc={}",
-        ep.name,
+    let opts = build_lan_connect_options(
+        profile,
+        device_name,
         is_pc_peer,
         high_speed_transfer,
-        opts.wifi_capabilities.is_some()
+        wlan.as_ref(),
+    );
+    let allow_p2p = opts.prefer_p2p_upgrade;
+    tracing::info!(
+        target: "session",
+        "[session] connect_with_p2p peer={} is_pc={} high_speed={} advertise_gc={} profile={} lan_only={}",
+        ep.name,
+        is_pc_peer,
+        allow_p2p,
+        opts.wifi_capabilities.is_some(),
+        profile.label(),
+        opts.lan_only_receiver
     );
     let res = Session::connect(acc, &ep, opts)
         .await
@@ -1720,10 +1775,7 @@ where
                 // toggle and targeted device allow-list).
                 let (clip_policy_tx, clip_policy_rx) =
                     tokio::sync::watch::channel(ClipboardSyncPolicy::from_config(&initial_config));
-                mi_core::transport::p2p_win::set_native_wfd(initial_config.high_speed_transfer && initial_config.native_wfd);
-                mi_core::transport::p2p_win::set_softap_switch(
-                    initial_config.high_speed_transfer && initial_config.allow_softap_switch,
-                );
+                apply_wlan_policy(DeviceProfile::Pc, &initial_config);
                 let cfg = Arc::new(Mutex::new(initial_config));
                 let (cfg_save_tx, mut cfg_save_rx) = tmpsc::channel::<ConfigSaveMsg>(32);
                 let mut cfg_save_tx = Some(cfg_save_tx);
@@ -1952,6 +2004,7 @@ where
                             rec.display_name(),
                             rec.profile.label()
                         )));
+                        apply_wlan_policy(rec.profile, &lock_unpoisoned(&cfg));
                         emit(DaemonEvent::AccountUpdated(Some(rec.clone())));
                         let uid = rec.user_id.clone();
                         let rid = rec.id.clone();
@@ -1982,24 +2035,7 @@ where
                                 }
                             }
                         });
-                        let acc_cloud = acc.clone();
-                        let dev_name_cloud = lock_unpoisoned(&cfg).device_name.clone();
-                        tokio::spawn(async move {
-                            match tokio::time::timeout(
-                                Duration::from_secs(10),
-                                acc_cloud.sync_cloud_device_name(&dev_name_cloud),
-                            )
-                            .await
-                            {
-                                Ok(Ok(resp)) => tracing::info!(
-                                    "cloud updateDevice synced device_name={dev_name_cloud} resp={resp}"
-                                ),
-                                Ok(Err(err)) => tracing::debug!(
-                                    "cloud updateDevice skipped/failed on startup: {err:#}"
-                                ),
-                                Err(_) => tracing::debug!("cloud updateDevice timed out on startup"),
-                            }
-                        });
+                        sync_standard_device_name(&acc, lock_unpoisoned(&cfg).device_name.clone());
                         active_account = Some((rec, acc));
                     }
                     Ok(None) => emit(DaemonEvent::AccountUpdated(None)),
@@ -2220,6 +2256,16 @@ where
                         let mut disconnected = None;
                         loop {
                             match peer.events.try_recv() {
+                                Ok(SessionEvent::IncomingFileRequest { medium }) => {
+                                    use mi_core::transport::link::{MEDIUM_LAN, MEDIUM_LAN1, MEDIUM_P2P};
+                                    let hint = match medium {
+                                        Some(MEDIUM_LAN) => "收到文件请求 · LAN 128",
+                                        Some(MEDIUM_LAN1) => "收到文件请求 · LAN1 256",
+                                        Some(MEDIUM_P2P) => "对端请求 P2P 32，纯局域网模式将保留当前网络",
+                                        _ => "收到文件请求，未识别传输通道",
+                                    };
+                                    emit(DaemonEvent::Log(format!("{} · {hint}", peer.endpoint.name)));
+                                }
                                 Ok(SessionEvent::Disconnected(reason)) => {
                                     disconnected = Some(reason);
                                 }
@@ -2393,6 +2439,7 @@ where
                                     }
                                     let err = error_with_high_speed_transfer_hint(
                                         &err,
+                                        active_profile(&active_account),
                                         lock_unpoisoned(&cfg).high_speed_transfer,
                                         ep.local_ip,
                                         ep.ip,
@@ -2589,33 +2636,22 @@ where
                                 cb_state.last_img_hash.store(0, Ordering::Release);
                                 cb_state.reset_baseline();
                                 connecting.clear();
+                                apply_wlan_policy(rec.profile, &lock_unpoisoned(&cfg));
+                                // A running PC listener must no longer advertise the previous identity.
+                                if let Some(listener) = &lan_listener {
+                                    let name = lock_unpoisoned(&cfg).device_name.clone();
+                                    mdns_watcher.set_advertisement(Some(build_mdns_advertisement_on_port(
+                                        &acc, &name, listener.local_port(),
+                                    )));
+                                }
                                 emit(DaemonEvent::AccountUpdated(Some(rec.clone())));
                                 emit(DaemonEvent::QrStatus("登录成功，设备证书已签发。".into()));
                                 emit(DaemonEvent::Log(format!(
                                     "账号已登录：{} ({})",
                                     rec.display_name(),
-                                    acc.short_id()
+                                    rec.profile.label()
                                 )));
-                                let acc_cloud = acc.clone();
-                                let dev_name_cloud = lock_unpoisoned(&cfg).device_name.clone();
-                                tokio::spawn(async move {
-                                    match tokio::time::timeout(
-                                        Duration::from_secs(10),
-                                        acc_cloud.sync_cloud_device_name(&dev_name_cloud),
-                                    )
-                                    .await
-                                    {
-                                        Ok(Ok(_)) => tracing::info!(
-                                            "cloud updateDevice synced device_name={dev_name_cloud}"
-                                        ),
-                                        Ok(Err(err)) => tracing::debug!(
-                                            "cloud updateDevice failed after login: {err:#}"
-                                        ),
-                                        Err(_) => tracing::debug!(
-                                            "cloud updateDevice timed out after login"
-                                        ),
-                                    }
-                                });
+                                sync_standard_device_name(&acc, lock_unpoisoned(&cfg).device_name.clone());
                                 active_account = Some((rec, acc.clone()));
                                 connect_backoff.clear();
                                 if service_running && lock_unpoisoned(&cfg).lan_pc_transfer_enabled && lan_listener.is_none() {
@@ -3032,7 +3068,13 @@ where
                         }
                         Some(cmd) = cmd_rx.recv() => {
                             match cmd {
-                                DaemonCommand::StartQrLogin => {
+                                DaemonCommand::StartQrLogin | DaemonCommand::StartLanQrLogin => {
+                                    // Capture the profile once. Only the guarded QR commit may change it.
+                                    let profile = if matches!(cmd, DaemonCommand::StartLanQrLogin) {
+                                        DeviceProfile::OtherPc
+                                    } else {
+                                        DeviceProfile::Pc
+                                    };
                                     if let Some(h) = qr_abort.take() {
                                         h.abort();
                                     }
@@ -3064,7 +3106,7 @@ where
                                                 return;
                                             }
                                         };
-                                        emit_q(DaemonEvent::QrReady { png_bytes: qr.qr_bytes.clone() });
+                                        emit_q(DaemonEvent::QrReady { profile, png_bytes: qr.qr_bytes.clone() });
                                         emit_q(DaemonEvent::QrStatus("请使用小米手机/平板扫码并在设备上确认".into()));
                                         match qr.wait().await {
                                             Ok(creds) => {
@@ -3073,7 +3115,7 @@ where
                                                     .complete_login_guarded(
                                                         staging.path(),
                                                         &creds,
-                                                        DeviceProfile::Pc,
+                                                        profile,
                                                         &gate_q,
                                                         |g| g.epoch == qr_epoch && g.qr_gen == my_qr_gen,
                                                         |g, rec, acc| {
@@ -3207,6 +3249,7 @@ where
                                     let mut index_ok = true;
                                     let mut remove_ok = true;
                                     let mut dir_removed = true;
+                                    apply_wlan_policy(DeviceProfile::Pc, &lock_unpoisoned(&cfg));
                                     let mut logout_ids: Vec<String> = Vec::new();
                                     if let Some((rec, acc)) = active_account.take() {
                                         // Best-effort cloud unbind (`dm/lyra/deleteDevice`) before
@@ -3486,6 +3529,7 @@ where
                                                     }
                                                     let e = error_with_high_speed_transfer_hint(
                                                         &e,
+                                                        acc.profile(),
                                                         lock_unpoisoned(&cfg_s)
                                                             .high_speed_transfer,
                                                         ep.local_ip,
@@ -3644,6 +3688,7 @@ where
                                         if let Some(err_msg) = err {
                                             let err_msg = error_with_high_speed_transfer_hint(
                                                 &err_msg,
+                                                acc.profile(),
                                                 lock_unpoisoned(&cfg_s).high_speed_transfer,
                                                 ep.local_ip,
                                                 ep.ip,
@@ -3694,10 +3739,10 @@ where
                                             prev_sync,
                                             clean.clipboard_sync_enabled,
                                         );
-                                        let hs = clean.high_speed_transfer;
-                                        mi_core::transport::p2p_win::set_native_wfd(hs && clean.native_wfd);
-                                        mi_core::transport::p2p_win::set_softap_switch(hs && clean.allow_softap_switch);
-                                        let hs_changed = prev_high_speed != hs;
+                                        let profile = active_profile(&active_account);
+                                        let hs = profile == DeviceProfile::Pc && clean.high_speed_transfer;
+                                        apply_wlan_policy(profile, &clean);
+                                        let hs_changed = profile == DeviceProfile::Pc && prev_high_speed != hs;
                                         let next_policy = ClipboardSyncPolicy::from_config(&clean);
                                         let policy_change =
                                             (prev_policy != next_policy).then_some(next_policy);
@@ -3804,26 +3849,7 @@ where
                                     if let (Some((_, next_name)), Some((_, acc))) =
                                         (&device_name_change, &active_account)
                                     {
-                                        let acc_cloud = acc.clone();
-                                        let next_name_cloud = next_name.clone();
-                                        tokio::spawn(async move {
-                                            match tokio::time::timeout(
-                                                Duration::from_secs(10),
-                                                acc_cloud.sync_cloud_device_name(&next_name_cloud),
-                                            )
-                                            .await
-                                            {
-                                                Ok(Ok(resp)) => tracing::info!(
-                                                    "cloud updateDevice synced renamed device_name={next_name_cloud} resp={resp}"
-                                                ),
-                                                Ok(Err(err)) => tracing::warn!(
-                                                    "cloud updateDevice failed after rename: {err:#}"
-                                                ),
-                                                Err(_) => tracing::warn!(
-                                                    "cloud updateDevice timed out after rename"
-                                                ),
-                                            }
-                                        });
+                                        sync_standard_device_name(acc, next_name.clone());
                                     }
                                     // Reconcile LAN PC-to-PC listener & mDNS advertisement.
                                     if lan_pc_now && service_running {
@@ -3967,6 +3993,9 @@ where
                                     let mut next = lock_unpoisoned(&cfg).clone();
                                     match action {
                                         mi_core::TrayCustomAction::HighSpeedTransfer => {
+                                            if active_profile(&active_account) == DeviceProfile::OtherPc {
+                                                continue;
+                                            }
                                             next.high_speed_transfer = !next.high_speed_transfer;
                                         }
                                         mi_core::TrayCustomAction::AutoStart => {
@@ -5279,6 +5308,7 @@ where
                         }
                         let err = error_with_high_speed_transfer_hint(
                             err,
+                            sess_r.account().profile(),
                             lock_unpoisoned(&cfg_r).high_speed_transfer,
                             local_ip_r,
                             peer_ip_r,
@@ -7752,6 +7782,20 @@ mod tests {
     }
 
     #[test]
+    fn lan_only_timeouts_keep_udp_guidance_without_suggesting_direct_mode() {
+        for saved_speed in [false, true] {
+            let hint = error_with_high_speed_transfer_hint(
+                SDK_MEDIA_ASSOCIATION_TIMEOUT,
+                DeviceProfile::OtherPc,
+                saved_speed,
+                Ipv4Addr::LOCALHOST,
+                Ipv4Addr::LOCALHOST,
+            );
+            assert!(hint.contains("入站 UDP") && !hint.contains("高速传输"));
+        }
+    }
+
+    #[test]
     fn high_speed_hint_only_for_association_timeout_off_hotspot() {
         let err = "SDK media association timed out";
         let hinted = append_high_speed_transfer_hint(err, false, false);
@@ -7808,6 +7852,65 @@ mod tests {
     }
 
     #[test]
+    fn lan_receiver_ignores_persisted_speed_and_wlan() {
+        let wlan = mi_core::transport::p2p_win::WlanAdapterInfo {
+            interface_name: "WLAN".into(),
+            mac_address: "02:00:00:00:00:01".into(),
+            connected_ssid: Some("Local".into()),
+        };
+        for high_speed in [false, true] {
+            for radio in [None, Some(&wlan)] {
+                let opts = build_lan_connect_options(
+                    DeviceProfile::OtherPc,
+                    "LAN".into(),
+                    false,
+                    high_speed,
+                    radio,
+                );
+                assert!(opts.lan_only_receiver && opts.publish_mishare);
+                assert!(!opts.prefer_p2p_upgrade && !opts.wlan_occupied);
+                assert!(opts.wifi_capabilities.is_none() && opts.p2p_device_address.is_none());
+                let normal = build_lan_connect_options(
+                    DeviceProfile::Pc,
+                    "PC".into(),
+                    false,
+                    high_speed,
+                    radio,
+                );
+                assert!(!normal.lan_only_receiver);
+                assert_eq!(normal.prefer_p2p_upgrade, high_speed);
+                let pc = build_lan_connect_options(
+                    DeviceProfile::OtherPc,
+                    "LAN".into(),
+                    true,
+                    high_speed,
+                    radio,
+                );
+                assert!(!pc.lan_only_receiver && !pc.prefer_p2p_upgrade);
+            }
+        }
+    }
+
+    #[test]
+    fn qr_ipc_preserves_standard_login_and_tags_the_lan_response() {
+        assert!(matches!(
+            serde_json::from_str::<DaemonCommand>(r#""StartQrLogin""#).unwrap(),
+            DaemonCommand::StartQrLogin
+        ));
+        let decode = |json: &str| match serde_json::from_str::<DaemonEvent>(json).unwrap() {
+            DaemonEvent::QrReady { profile, .. } => profile,
+            _ => panic!("expected QR"),
+        };
+        assert_eq!(decode(r#"{"QrReady":{"png_bytes":[]}}"#), DeviceProfile::Pc);
+        let json = serde_json::to_string(&DaemonEvent::QrReady {
+            profile: DeviceProfile::OtherPc,
+            png_bytes: vec![1],
+        })
+        .unwrap();
+        assert_eq!(decode(&json), DeviceProfile::OtherPc);
+    }
+
+    #[test]
     fn connect_options_advertises_gc_capable_even_when_high_speed_disabled_for_phones() {
         let wlan = mi_core::transport::p2p_win::WlanAdapterInfo {
             interface_name: "WLAN 3".into(),
@@ -7816,7 +7919,8 @@ mod tests {
         };
         // Phone + WLAN + high_speed_transfer=false: advertise gc_capable to prevent 36018,
         // while keeping prefer_p2p_upgrade=false so LAN stays primary (BUG-1).
-        let phone_lan = build_lan_connect_options("MyPC".into(), false, false, Some(&wlan));
+        let phone_lan =
+            build_lan_connect_options(DeviceProfile::Pc, "MyPC".into(), false, false, Some(&wlan));
         assert!(phone_lan.wifi_capabilities.is_some());
         assert_eq!(
             phone_lan.p2p_device_address.as_deref(),
@@ -7825,13 +7929,15 @@ mod tests {
         assert!(!phone_lan.prefer_p2p_upgrade);
 
         // Phone + WLAN + high_speed_transfer=true: both gc_capable and prefer_p2p_upgrade enabled.
-        let phone_p2p = build_lan_connect_options("MyPC".into(), false, true, Some(&wlan));
+        let phone_p2p =
+            build_lan_connect_options(DeviceProfile::Pc, "MyPC".into(), false, true, Some(&wlan));
         assert!(phone_p2p.wifi_capabilities.is_some());
         assert!(phone_p2p.prefer_p2p_upgrade);
         assert!(phone_p2p.wlan_occupied);
 
         // PC peer + WLAN: never advertise P2P or gc_capable.
-        let pc_peer = build_lan_connect_options("MyPC".into(), true, true, Some(&wlan));
+        let pc_peer =
+            build_lan_connect_options(DeviceProfile::Pc, "MyPC".into(), true, true, Some(&wlan));
         assert!(pc_peer.wifi_capabilities.is_none());
         assert!(pc_peer.p2p_device_address.is_none());
         assert!(!pc_peer.prefer_p2p_upgrade);
