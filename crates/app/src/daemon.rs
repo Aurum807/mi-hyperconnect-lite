@@ -1275,6 +1275,12 @@ fn build_mdns_advertisement_on_port(
     }
 }
 
+/// The shared LAN listener receives phone/tablet sessions even while the
+/// experimental PC-to-PC switch is off. Only discovered PC peers stay opt-in.
+fn should_accept_inbound_lan_peer(discovered_type: Option<u32>, lan_pc_enabled: bool) -> bool {
+    !discovered_type.is_some_and(mi_core::config::is_pc_device_type) || lan_pc_enabled
+}
+
 fn merge_devices_for_ui(lan_map: &BTreeMap<String, DeviceEndpoint>) -> Vec<DeviceEndpoint> {
     let mut dedup: BTreeMap<PeerKey, DeviceEndpoint> = BTreeMap::new();
     for ep in lan_map.values() {
@@ -2434,7 +2440,7 @@ where
                             }
                         } => {
                             let lan_pc_enabled = lock_unpoisoned(&cfg).lan_pc_transfer_enabled;
-                            if !service_running || !lan_pc_enabled {
+                            if !service_running {
                                 continue;
                             }
                             let Some((_, acc)) = &active_account else {
@@ -2446,7 +2452,7 @@ where
                             };
                             if sessions.values().any(|p| p.endpoint.ip == peer_ip) {
                                 tracing::debug!(
-                                    "ignoring duplicate inbound LAN PC connection from already-connected peer {peer_ip}"
+                                    "ignoring duplicate inbound LAN connection from already-connected peer {peer_ip}"
                                 );
                                 continue;
                             }
@@ -2454,6 +2460,17 @@ where
                                 .values()
                                 .find(|d| d.ip == peer_ip)
                                 .cloned();
+                            // The shared listener/advertisement is required for phone
+                            // discovery, but PC peers remain opt-in.
+                            if !should_accept_inbound_lan_peer(
+                                discovered.as_ref().map(|d| d.device_type),
+                                lan_pc_enabled,
+                            ) {
+                                tracing::debug!(
+                                    "ignoring inbound LAN PC connection while lan_pc_transfer_enabled=false: {peer_ip}"
+                                );
+                                continue;
+                            }
                             let peer_name = discovered
                                 .as_ref()
                                 .map(|d| d.name.clone())
@@ -2477,10 +2494,11 @@ where
                             connecting.insert(key);
                             let dev_name = lock_unpoisoned(&cfg).device_name.clone();
                             let acc_c = acc.clone();
+                            let cfg_c = cfg.clone();
                             let tx_c = connect_done_tx.clone();
                             let emit_in = emit.clone();
                             let epoch = account_epoch;
-                            let ep = DeviceEndpoint {
+                            let mut ep = DeviceEndpoint {
                                 local_ip: incoming.local_ip,
                                 ip: peer_ip,
                                 port: canonical_port,
@@ -2508,7 +2526,21 @@ where
                                 ) {
                                     Ok((sess, waiting)) => {
                                         match tokio::time::timeout(Duration::from_secs(15), waiting).await {
-                                            Ok(Ok(Ok(()))) => Ok(sess),
+                                            Ok(Ok(Ok(()))) => {
+                                                let learned_type = sess.peer_device_type();
+                                                ep.device_type = learned_type;
+                                                let pc_enabled_now = lock_unpoisoned(&cfg_c)
+                                                    .lan_pc_transfer_enabled;
+                                                if !should_accept_inbound_lan_peer(
+                                                    Some(learned_type),
+                                                    pc_enabled_now,
+                                                ) {
+                                                    let _ = sess.close().await;
+                                                    Err("inbound LAN PC session rejected while PC-to-PC transfer is disabled".into())
+                                                } else {
+                                                    Ok(sess)
+                                                }
+                                            }
                                             Ok(Ok(Err(e))) => {
                                                 let _ = sess.close().await;
                                                 let msg = format!("{e:#}");
@@ -2521,11 +2553,11 @@ where
                                             }
                                             Ok(Err(_)) => {
                                                 let _ = sess.close().await;
-                                                Err("inbound LAN PC session closed before auth".into())
+                                                Err("inbound LAN session closed before auth".into())
                                             }
                                             Err(_) => {
                                                 let _ = sess.close().await;
-                                                Err("inbound LAN PC session auth timed out".into())
+                                                Err("inbound LAN session auth timed out".into())
                                             }
                                         }
                                     }
@@ -2618,7 +2650,10 @@ where
                                 });
                                 active_account = Some((rec, acc.clone()));
                                 connect_backoff.clear();
-                                if service_running && lock_unpoisoned(&cfg).lan_pc_transfer_enabled && lan_listener.is_none() {
+                                // Phone discovery depends on this listener and its mDNS
+                                // advertisement, so keep it available regardless of the
+                                // experimental PC-to-PC setting.
+                                if service_running && lan_listener.is_none() {
                                     match mi_core::transport::lan::LanListener::bind(Ipv4Addr::UNSPECIFIED, 0).await {
                                         Ok(listener) => {
                                             let port = listener.local_port();
@@ -2632,11 +2667,11 @@ where
                                                 advertising: true,
                                             });
                                             emit(DaemonEvent::Log(format!(
-                                                "局域网 PC 互传监听已启动（UDP 端口 {port}），已广播本机服务。"
+                                                "局域网入站监听已启动（UDP 端口 {port}），已广播本机，手机可发现电脑。"
                                             )));
                                         }
                                         Err(err) => {
-                                            tracing::warn!("启动局域网 PC 互传监听失败: {err:#}");
+                                            tracing::warn!("启动局域网入站监听失败: {err:#}");
                                         }
                                     }
                                 }
@@ -2892,7 +2927,6 @@ where
                                         && !p2p_busy
                                         && !has_direct
                                         && service_running
-                                        && lock_unpoisoned(&cfg).lan_pc_transfer_enabled
                                         && let Some((_, acc)) = &active_account
                                         && lan_listener
                                             .as_ref()
@@ -2920,7 +2954,7 @@ where
                                                     advertising: true,
                                                 });
                                                 emit(DaemonEvent::Log(format!(
-                                                    "网络接口变更，局域网 PC 互传监听已重新绑定物理网卡（UDP 端口 {port}）。"
+                                                    "网络接口变更，局域网入站监听已重新绑定物理网卡并更新 mDNS 广播（UDP 端口 {port}）。"
                                                 )));
                                             }
                                             Err(err) => {
@@ -2930,7 +2964,7 @@ where
                                                     advertising: false,
                                                 });
                                                 tracing::warn!(
-                                                    "网络变更后重新绑定局域网 PC 互传监听失败: {err:#}"
+                                                    "网络变更后重新绑定局域网入站监听失败: {err:#}"
                                                 );
                                             }
                                         }
@@ -3670,6 +3704,7 @@ where
                                         high_speed_now,
                                         clip_policy_change,
                                         lan_pc_now,
+                                        lan_pc_was,
                                         device_name_change,
                                     ) = {
                                         let disk = read_disk_config();
@@ -3702,6 +3737,7 @@ where
                                         let policy_change =
                                             (prev_policy != next_policy).then_some(next_policy);
                                         let lan_pc = clean.lan_pc_transfer_enabled;
+                                        let prev_lan_pc = g.lan_pc_transfer_enabled;
                                         let device_name_change = (prev_device_name
                                             != clean.device_name)
                                             .then(|| {
@@ -3719,6 +3755,7 @@ where
                                             (hs, hs_changed),
                                             policy_change,
                                             lan_pc,
+                                            prev_lan_pc,
                                             device_name_change,
                                         )
                                     };
@@ -3825,47 +3862,12 @@ where
                                             }
                                         });
                                     }
-                                    // Reconcile LAN PC-to-PC listener & mDNS advertisement.
-                                    if lan_pc_now && service_running {
-                                        if let Some((_, acc)) = &active_account {
-                                            if lan_listener.is_none() {
-                                                match mi_core::transport::lan::LanListener::bind(
-                                                    Ipv4Addr::UNSPECIFIED,
-                                                    0,
-                                                )
-                                                .await
-                                                {
-                                                    Ok(listener) => {
-                                                        let port = listener.local_port();
-                                                        let dev_name =
-                                                            lock_unpoisoned(&cfg).device_name.clone();
-                                                        mdns_watcher.set_advertisement(Some(
-                                                            build_mdns_advertisement_on_port(
-                                                                acc, &dev_name, port,
-                                                            ),
-                                                        ));
-                                                        lan_listener = Some(listener);
-                                                        emit(DaemonEvent::LanPcStatus {
-                                                            listening_port: Some(port),
-                                                            advertising: true,
-                                                        });
-                                                        emit(DaemonEvent::Log(format!(
-                                                            "局域网 PC 互传已开启：UDP 端口 {port} 监听中并已广播本机。"
-                                                        )));
-                                                        mdns_watcher.refresh();
-                                                    }
-                                                    Err(err) => {
-                                                        tracing::warn!(
-                                                            "启动局域网 PC 互传监听失败: {err:#}"
-                                                        );
-                                                        emit(DaemonEvent::Log(format!(
-                                                            "局域网 PC 互传启动失败：{err:#}"
-                                                        )));
-                                                    }
-                                                }
-                                            } else if let (Some(listener), Some((_, next_name))) =
-                                                (&lan_listener, &device_name_change)
-                                            {
+                                    // Keep the shared LAN listener and mDNS advertisement
+                                    // alive for phone discovery regardless of the PC-to-PC
+                                    // setting. Rebind only if it is unexpectedly missing.
+                                    if let Some((_, acc)) = &active_account {
+                                        if let Some(listener) = lan_listener.as_ref() {
+                                            if let Some((_, next_name)) = &device_name_change {
                                                 mdns_watcher.set_advertisement(Some(
                                                     build_mdns_advertisement_on_port(
                                                         acc,
@@ -3874,17 +3876,54 @@ where
                                                     ),
                                                 ));
                                             }
+                                        } else if service_running {
+                                            match mi_core::transport::lan::LanListener::bind(
+                                                Ipv4Addr::UNSPECIFIED,
+                                                0,
+                                            )
+                                            .await
+                                            {
+                                                Ok(listener) => {
+                                                    let port = listener.local_port();
+                                                    let dev_name = lock_unpoisoned(&cfg)
+                                                        .device_name
+                                                        .clone();
+                                                    mdns_watcher.set_advertisement(Some(
+                                                        build_mdns_advertisement_on_port(
+                                                            acc, &dev_name, port,
+                                                        ),
+                                                    ));
+                                                    lan_listener = Some(listener);
+                                                    emit(DaemonEvent::LanPcStatus {
+                                                        listening_port: Some(port),
+                                                        advertising: true,
+                                                    });
+                                                    emit(DaemonEvent::Log(format!(
+                                                        "局域网入站监听已启动（UDP 端口 {port}），已广播本机，手机可发现电脑。"
+                                                    )));
+                                                    mdns_watcher.refresh();
+                                                }
+                                                Err(err) => {
+                                                    tracing::warn!(
+                                                        "启动局域网入站监听失败: {err:#}"
+                                                    );
+                                                    emit(DaemonEvent::Log(format!(
+                                                        "局域网入站监听启动失败：{err:#}"
+                                                    )));
+                                                }
+                                            }
                                         }
-                                    } else if !lan_pc_now {
-                                        let had_listener = lan_listener.take().is_some();
-                                        if had_listener {
-                                            mdns_watcher.set_advertisement(None);
-                                            emit(DaemonEvent::LanPcStatus {
-                                                listening_port: None,
-                                                advertising: false,
-                                            });
+                                    }
+                                    if lan_pc_now && !lan_pc_was && service_running {
+                                        // Query advertisers immediately when PC-to-PC is enabled.
+                                        if lan_listener.is_some() {
+                                            mdns_watcher.refresh();
+                                        }
+                                    }
+                                    if !lan_pc_now {
+                                        if lan_pc_was {
                                             emit(DaemonEvent::Log(
-                                                "局域网 PC 互传已关闭，已停止入站监听并发送 mDNS Goodbye。".into(),
+                                                "局域网 PC 互传已关闭，已停止接受其他电脑连接；手机发现与互传不受影响。".into(),
                                             ));
                                         }
                                         // Remove discovered PC endpoints and close PC sessions.
@@ -4226,7 +4265,7 @@ where
                                         mdns_watcher.refresh();
                                     }
                                     if let Some((_, acc)) = &active_account {
-                                        if lock_unpoisoned(&cfg).lan_pc_transfer_enabled && lan_listener.is_none() {
+                                        if lan_listener.is_none() {
                                             match mi_core::transport::lan::LanListener::bind(
                                                 Ipv4Addr::UNSPECIFIED,
                                                 0,
@@ -4248,12 +4287,12 @@ where
                                                         advertising: true,
                                                     });
                                                     emit(DaemonEvent::Log(format!(
-                                                        "局域网 PC 互传监听已启动（UDP 端口 {port}），已广播本机服务。"
+                                                        "局域网入站监听已启动（UDP 端口 {port}），已广播本机，手机可发现电脑。"
                                                     )));
                                                 }
                                                 Err(err) => {
                                                     tracing::warn!(
-                                                        "启动局域网 PC 互传监听失败: {err:#}"
+                                                        "启动局域网入站监听失败: {err:#}"
                                                     );
                                                 }
                                             }
@@ -7735,6 +7774,23 @@ mod tests {
         assert!(!obsolete_lan_attempt(a, &[a, b]));
         assert!(!obsolete_lan_attempt(a, &[]));
         assert!(!obsolete_lan_attempt(Ipv4Addr::UNSPECIFIED, &[b]));
+    }
+
+    #[test]
+    fn inbound_phone_lan_sessions_are_not_gated_by_pc_transfer() {
+        // Phone/tablet peers must remain reachable while PC-to-PC is off.
+        assert!(should_accept_inbound_lan_peer(Some(3), false));
+        // PC peers stay opt-in and are accepted once the setting is enabled.
+        assert!(!should_accept_inbound_lan_peer(
+            Some(Account::PC_DEVICE_TYPE),
+            false
+        ));
+        assert!(should_accept_inbound_lan_peer(
+            Some(Account::PC_DEVICE_TYPE),
+            true
+        ));
+        // Unknown peers can only proceed to the same-account authentication.
+        assert!(should_accept_inbound_lan_peer(None, false));
     }
 
     #[test]
