@@ -218,6 +218,8 @@ pub enum DaemonEvent {
     SessionState(String),
     TransferUpdated(Option<TransferSnapshot>),
     ClipboardToast {
+        #[serde(default)]
+        icon_only: bool,
         direction: String,
         preview: String,
         #[serde(default)]
@@ -1403,6 +1405,13 @@ impl SharedClipboardState {
 #[inline]
 fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// Snapshot both flags under one lock and release it before invoking the event sink.
+fn clipboard_popup_style(cfg: &Mutex<AppConfig>) -> Option<bool> {
+    let cfg = lock_unpoisoned(cfg);
+    cfg.show_clipboard_popup
+        .then_some(cfg.clipboard_popup_icon_only)
 }
 
 /// Spawns a restartable async task with exponential backoff on panic (and optionally on
@@ -5531,8 +5540,9 @@ where
                                     emit(DaemonEvent::Log(format!(
                                         "已同步来自 {peer_label} 的文本剪贴板。"
                                     )));
-                                    if lock_unpoisoned(&cfg).show_clipboard_popup {
+                                    if let Some(icon_only) = clipboard_popup_style(&cfg) {
                                         emit(DaemonEvent::ClipboardToast {
+                                            icon_only,
                                             direction: format!("{peer_label} → 电脑"),
                                             preview,
                                             kind: "text".into(),
@@ -5686,8 +5696,9 @@ where
                                     emit(DaemonEvent::Log(format!(
                                         "已同步来自 {peer_label} 的图片剪贴板。"
                                     )));
-                                    if lock_unpoisoned(&cfg).show_clipboard_popup {
+                                    if let Some(icon_only) = clipboard_popup_style(&cfg) {
                                         emit(DaemonEvent::ClipboardToast {
+                                            icon_only,
                                             direction: format!("{peer_label} → 电脑"),
                                             preview: format!("图片 · {w}×{h}"),
                                             kind: "image".into(),
@@ -5709,8 +5720,9 @@ where
                                 emit(DaemonEvent::Log(format!(
                                     "收到来自 {peer_label} 的 {count} 个剪贴板文件。"
                                 )));
-                                if lock_unpoisoned(&cfg).show_clipboard_popup {
+                                if let Some(icon_only) = clipboard_popup_style(&cfg) {
                                     emit(DaemonEvent::ClipboardToast {
+                                        icon_only,
                                         direction: format!("{peer_label} → 电脑"),
                                         preview: if count > 1 {
                                             format!("{first_name} 等 {count} 个文件")
@@ -6063,9 +6075,10 @@ async fn central_clipboard_watcher_loop<F>(
                         emit(DaemonEvent::Log(format!(
                             "已同步文本剪贴板至 {target_label}。"
                         )));
-                        if lock_unpoisoned(&cfg).show_clipboard_popup {
+                        if let Some(icon_only) = clipboard_popup_style(&cfg) {
                             let (preview, meta) = clip_text_preview(&txt);
                             emit(DaemonEvent::ClipboardToast {
+                                icon_only,
                                 direction: format!("电脑 → {target_label}"),
                                 preview,
                                 kind: "text".into(),
@@ -6203,8 +6216,9 @@ async fn central_clipboard_watcher_loop<F>(
                         emit(DaemonEvent::Log(format!(
                             "已同步图片剪贴板至 {target_label}。"
                         )));
-                        if lock_unpoisoned(&cfg).show_clipboard_popup {
+                        if let Some(icon_only) = clipboard_popup_style(&cfg) {
                             emit(DaemonEvent::ClipboardToast {
+                                icon_only,
                                 direction: format!("电脑 → {target_label}"),
                                 preview: format!("图片 · {w}×{he}"),
                                 kind: "image".into(),
@@ -6892,6 +6906,16 @@ mod win_clip {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_popup_master_switch_takes_precedence() {
+        let cfg = Mutex::new(AppConfig::default());
+        assert_eq!(clipboard_popup_style(&cfg), Some(false));
+        lock_unpoisoned(&cfg).clipboard_popup_icon_only = true;
+        assert_eq!(clipboard_popup_style(&cfg), Some(true));
+        lock_unpoisoned(&cfg).show_clipboard_popup = false;
+        assert_eq!(clipboard_popup_style(&cfg), None);
+    }
 
     #[test]
     fn mirror_home_is_not_a_second_create() {

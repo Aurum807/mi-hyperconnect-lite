@@ -43,6 +43,7 @@ impl std::fmt::Debug for OfferResponder {
 #[derive(Clone, Debug)]
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub struct ClipboardToastPayload {
+    pub icon_only: bool,
     pub direction: String,
     pub preview: String,
     pub kind: String,
@@ -1872,14 +1873,94 @@ mod imp {
         }
     }
 
+    // Rounded strokes in a 24-unit coordinate system, independent of system fonts.
+    fn draw_sync_icon(cv: &mut Canvas, outgoing: bool, image: bool) {
+        let s = cv.w as f32 / 24.0;
+        let color = if outgoing {
+            (32, 111, 234)
+        } else {
+            (0, 143, 111)
+        };
+        cv.fill_round_rect(0.0, 0.0, 24.0 * s, 24.0 * s, 12.0 * s, color);
+        let white = (255, 255, 255);
+        if image {
+            cv.fill_round_rect_bordered(
+                4.0 * s,
+                7.5 * s,
+                10.5 * s,
+                9.0 * s,
+                s,
+                color,
+                Some(white),
+                1.4 * s,
+            );
+            cv.fill_round_rect(6.0 * s, 9.5 * s, 2.0 * s, 2.0 * s, s, white);
+        }
+        let mut stroke = |x: f32, y: f32, u: f32, v: f32| {
+            let dx = u - x;
+            let dy = v - y;
+            let radius = if image { 0.75 } else { 1.0 };
+            for j in 0..cv.h {
+                for i in 0..cv.w {
+                    let px = (i as f32 + 0.5) / s - x;
+                    let py = (j as f32 + 0.5) / s - y;
+                    let t = ((px * dx + py * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+                    let distance = (px - t * dx).hypot(py - t * dy);
+                    cv.blend_px(i, j, 255, 255, 255, 0.5 + (radius - distance) * s);
+                }
+            }
+        };
+        if image {
+            stroke(5.0, 15.0, 8.0, 12.5);
+            stroke(8.0, 12.5, 9.5, 14.0);
+            stroke(9.5, 14.0, 11.5, 11.0);
+            stroke(11.5, 11.0, 14.0, 14.0);
+        }
+        let (x, half, wing) = if image {
+            (18.5, 3.5, 2.0)
+        } else {
+            (12.0, 6.0, 5.0)
+        };
+        let sign = if outgoing { 1.0 } else { -1.0 };
+        let tip = 12.0 - sign * half;
+        stroke(x, tip, x, 24.0 - tip);
+        stroke(x, tip, x - wing, tip + sign * wing);
+        stroke(x, tip, x + wing, tip + sign * wing);
+    }
+
     fn render_clipboard(
         hwnd: isize,
-        font: Option<&FontArc>,
+        fonts: &mut FontState,
         payload: &ClipboardToastPayload,
         bottom_offset: i32,
     ) {
         let (wa, s) = work_area_and_scale();
         let pad = (12.0 * s).round() as i32;
+        if payload.icon_only {
+            let size = (24.0 * s).round() as i32;
+            // SAFETY: The desktop DC is released even if canvas allocation fails.
+            let screen = unsafe { GetDC(0) };
+            let canvas = Canvas::new(screen, size, size);
+            unsafe {
+                let _ = ReleaseDC(0, screen);
+            }
+            if let Some(mut cv) = canvas {
+                draw_sync_icon(
+                    &mut cv,
+                    payload.direction.starts_with("电脑 → "),
+                    payload.kind == "image",
+                );
+                let x = (wa.right - size - pad).max(wa.left);
+                let y = (wa.bottom - size - pad - bottom_offset).max(wa.top);
+                cv.present(hwnd, x, y);
+                // SAFETY: The popup belongs to this thread.
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                }
+            }
+            return;
+        }
+        let font = fonts.get_or_load();
         let max_card_w = safe_card_width(wa.right - wa.left, 404, 580, s) as f32;
         let min_card_w = (404.0 * s).min(max_card_w);
         let radius = 12.0 * s;
@@ -2299,11 +2380,11 @@ mod imp {
                                     active_confirm.is_some(),
                                     s,
                                 );
-                                let font = font_state.get_or_load();
-                                render_clipboard(cb_hwnd, font, &payload, offset);
+                                render_clipboard(cb_hwnd, &mut font_state, &payload, offset);
                                 cb_visible = true;
                                 cb_last_offset = offset;
-                                cb_hide_at = Some(Instant::now() + Duration::from_millis(3600));
+                                let timeout = if payload.icon_only { 950 } else { 3600 };
+                                cb_hide_at = Some(Instant::now() + Duration::from_millis(timeout));
                                 last_clipboard_payload = Some(payload);
                             }
                             Ok(PopupUpdate::ConfirmOffer {
@@ -2466,8 +2547,7 @@ mod imp {
                             || prev_cf_visible != active_confirm.is_some()
                             || desired_offset != cb_last_offset
                         {
-                            let font = font_state.get_or_load();
-                            render_clipboard(cb_hwnd, font, payload, desired_offset);
+                            render_clipboard(cb_hwnd, &mut font_state, payload, desired_offset);
                             cb_last_offset = desired_offset;
                         }
                     }
