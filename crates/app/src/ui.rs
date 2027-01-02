@@ -486,6 +486,7 @@ impl MiApp {
                                     }
                                 }
                                 DaemonEvent::ClipboardToast {
+                                    icon_only,
                                     direction,
                                     preview,
                                     kind,
@@ -495,6 +496,7 @@ impl MiApp {
                                     let _ = popup_sink.send(
                                         crate::popup_win32::PopupUpdate::Clipboard(
                                             crate::popup_win32::ClipboardToastPayload {
+                                                icon_only: *icon_only,
                                                 direction: direction.clone(),
                                                 preview: preview.clone(),
                                                 kind: kind.clone(),
@@ -3368,7 +3370,9 @@ impl MiApp {
         let mut dirty = false;
 
         // Card 1: Base clipboard toggles
-        let (c1, _) = ui.allocate_exact_size(Vec2::new(width, row_h * 2.0 + 4.0), Sense::hover());
+        let show_style = self.config.show_clipboard_popup;
+        let rows = if show_style { 3.0 } else { 2.0 };
+        let (c1, _) = ui.allocate_exact_size(Vec2::new(width, row_h * rows + 4.0), Sense::hover());
         ui.painter()
             .rect_filled(c1, CornerRadius::same(16), CARD_BG);
         ui.painter().rect_stroke(
@@ -3410,6 +3414,26 @@ impl MiApp {
             &mut self.config.show_clipboard_popup,
             "sub_tg_clip_popup",
         );
+
+        if show_style {
+            let r2 = r1.translate(Vec2::new(0.0, row_h));
+            ui.painter().line_segment(
+                [
+                    Pos2::new(r2.left() + pad, r2.top()),
+                    Pos2::new(r2.right() - pad, r2.top()),
+                ],
+                Stroke::new(1.0_f32, DIVIDER),
+            );
+            dirty |= paint_toggle_row(
+                ui,
+                r2,
+                pad,
+                "仅显示图标",
+                "蓝色 ↑ 发送，绿色 ↓ 接收，隐藏内容预览",
+                &mut self.config.clipboard_popup_icon_only,
+                "sub_tg_clip_icon_only",
+            );
+        }
 
         ui.add_space(8.0);
 

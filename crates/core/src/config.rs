@@ -218,6 +218,7 @@ pub struct AppConfig {
     pub transfer_speed_unit: TransferSpeedUnit,
     pub show_transfer_size: bool,
     pub show_clipboard_popup: bool,
+    pub clipboard_popup_icon_only: bool,
     pub auto_open_folder_on_receive: bool,
     pub show_shell_menu: bool,
     pub native_titlebar: bool,
@@ -324,6 +325,7 @@ impl Default for AppConfig {
             transfer_speed_unit: TransferSpeedUnit::MbPerSec,
             show_transfer_size: false,
             show_clipboard_popup: true,
+            clipboard_popup_icon_only: false,
             auto_open_folder_on_receive: false,
             show_shell_menu: true,
             native_titlebar: default_native_titlebar(),
@@ -782,6 +784,17 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_icon_only_is_opt_in_and_persists() {
+        let mut cfg: AppConfig = serde_json::from_str(r#"{"show_clipboard_popup":true}"#).unwrap();
+        assert!(!cfg.clipboard_popup_icon_only);
+        cfg.clipboard_popup_icon_only = true;
+        let json = serde_json::to_string(&cfg).unwrap();
+        let saved: AppConfig = serde_json::from_str(&json).unwrap();
+        assert!(saved.clipboard_popup_icon_only);
+        assert!(saved.show_clipboard_popup);
+    }
 
     #[test]
     fn old_config_json_defaults_new_v222_fields() {

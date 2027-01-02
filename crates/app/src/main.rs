@@ -675,6 +675,7 @@ fn run_daemon_host(config: AppConfig) {
                     }
                 }
                 DaemonEvent::ClipboardToast {
+                    icon_only,
                     direction,
                     preview,
                     kind,
@@ -683,6 +684,7 @@ fn run_daemon_host(config: AppConfig) {
                 } => {
                     let _ = popup_ev.send(popup_win32::PopupUpdate::Clipboard(
                         popup_win32::ClipboardToastPayload {
+                            icon_only: *icon_only,
                             direction: direction.clone(),
                             preview: preview.clone(),
                             kind: kind.clone(),
